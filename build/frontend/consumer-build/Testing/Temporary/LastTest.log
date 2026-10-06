@@ -1,0 +1,19 @@
+Start testing: Oct 06 09:01 +08
+----------------------------------------------------------
+1/1 Testing: independent_frontend
+1/1 Test: independent_frontend
+Command: "/home/entity27th/taipan/build/frontend/consumer-build/frontend_consumer"
+Directory: /home/entity27th/taipan/build/frontend/consumer-build
+"independent_frontend" start time: Oct 06 09:01 +08
+Output:
+----------------------------------------------------------
+independent frontend consumer passed
+<end of output>
+Test time =   0.01 sec
+----------------------------------------------------------
+Test Passed.
+"independent_frontend" end time: Oct 06 09:01 +08
+"independent_frontend" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Oct 06 09:01 +08

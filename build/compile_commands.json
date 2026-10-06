@@ -1,0 +1,92 @@
+[
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -o CMakeFiles/taipan_scalar_tests.dir/tests/scalar.cpp.o -c /home/entity27th/taipan/tests/scalar.cpp",
+  "file": "/home/entity27th/taipan/tests/scalar.cpp",
+  "output": "/home/entity27th/taipan/build/CMakeFiles/taipan_scalar_tests.dir/tests/scalar.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -o CMakeFiles/taipan_branch_tests.dir/tests/branch.cpp.o -c /home/entity27th/taipan/tests/branch.cpp",
+  "file": "/home/entity27th/taipan/tests/branch.cpp",
+  "output": "/home/entity27th/taipan/build/CMakeFiles/taipan_branch_tests.dir/tests/branch.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -o CMakeFiles/taipan_none_tests.dir/tests/none.cpp.o -c /home/entity27th/taipan/tests/none.cpp",
+  "file": "/home/entity27th/taipan/tests/none.cpp",
+  "output": "/home/entity27th/taipan/build/CMakeFiles/taipan_none_tests.dir/tests/none.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o frontend/CMakeFiles/taipan_frontend.dir/src/frontend.cpp.o -c /home/entity27th/taipan/frontend/src/frontend.cpp",
+  "file": "/home/entity27th/taipan/frontend/src/frontend.cpp",
+  "output": "/home/entity27th/taipan/build/frontend/CMakeFiles/taipan_frontend.dir/src/frontend.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o frontend/CMakeFiles/taipan_frontend.dir/src/syntax/lexer.cpp.o -c /home/entity27th/taipan/frontend/src/syntax/lexer.cpp",
+  "file": "/home/entity27th/taipan/frontend/src/syntax/lexer.cpp",
+  "output": "/home/entity27th/taipan/build/frontend/CMakeFiles/taipan_frontend.dir/src/syntax/lexer.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o frontend/CMakeFiles/taipan_frontend.dir/src/syntax/parser.cpp.o -c /home/entity27th/taipan/frontend/src/syntax/parser.cpp",
+  "file": "/home/entity27th/taipan/frontend/src/syntax/parser.cpp",
+  "output": "/home/entity27th/taipan/build/frontend/CMakeFiles/taipan_frontend.dir/src/syntax/parser.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o frontend/CMakeFiles/taipan_frontend.dir/src/semantic/semantic.cpp.o -c /home/entity27th/taipan/frontend/src/semantic/semantic.cpp",
+  "file": "/home/entity27th/taipan/frontend/src/semantic/semantic.cpp",
+  "output": "/home/entity27th/taipan/build/frontend/CMakeFiles/taipan_frontend.dir/src/semantic/semantic.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/frontend/include -std=c++23 -o frontend/CMakeFiles/taipan_frontend_tests.dir/tests/frontend.cpp.o -c /home/entity27th/taipan/frontend/tests/frontend.cpp",
+  "file": "/home/entity27th/taipan/frontend/tests/frontend.cpp",
+  "output": "/home/entity27th/taipan/build/frontend/CMakeFiles/taipan_frontend_tests.dir/tests/frontend.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/cc -I/home/entity27th/taipan/runtime/include -fPIC -o runtime/CMakeFiles/taipan_runtime.dir/src/io.c.o -c /home/entity27th/taipan/runtime/src/io.c",
+  "file": "/home/entity27th/taipan/runtime/src/io.c",
+  "output": "/home/entity27th/taipan/build/runtime/CMakeFiles/taipan_runtime.dir/src/io.c.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -DTAIPAN_HOST_CRTBEGIN=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtbeginS.o\\\" -DTAIPAN_HOST_CRTEND=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtendS.o\\\" -DTAIPAN_HOST_CRTI=\\\"/usr/lib/crti.o\\\" -DTAIPAN_HOST_CRTN=\\\"/usr/lib/crtn.o\\\" -DTAIPAN_HOST_DYNAMIC_LINKER=\\\"/usr/lib/ld-linux-x86-64.so.2\\\" -DTAIPAN_HOST_LIBC=\\\"/usr/lib/libc.so\\\" -DTAIPAN_HOST_LIBGCC=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/libgcc.a\\\" -DTAIPAN_HOST_SCRT1=\\\"/usr/lib/Scrt1.o\\\" -DTAIPAN_NATIVE_ELF_LINK -DTAIPAN_RUNTIME_LIB=\\\"/home/entity27th/taipan/build/runtime/libtaipan_runtime.a\\\" -I/home/entity27th/taipan/runtime/include -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o compiler/CMakeFiles/taipan_core.dir/src/ir/tir.cpp.o -c /home/entity27th/taipan/compiler/src/ir/tir.cpp",
+  "file": "/home/entity27th/taipan/compiler/src/ir/tir.cpp",
+  "output": "/home/entity27th/taipan/build/compiler/CMakeFiles/taipan_core.dir/src/ir/tir.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -DTAIPAN_HOST_CRTBEGIN=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtbeginS.o\\\" -DTAIPAN_HOST_CRTEND=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtendS.o\\\" -DTAIPAN_HOST_CRTI=\\\"/usr/lib/crti.o\\\" -DTAIPAN_HOST_CRTN=\\\"/usr/lib/crtn.o\\\" -DTAIPAN_HOST_DYNAMIC_LINKER=\\\"/usr/lib/ld-linux-x86-64.so.2\\\" -DTAIPAN_HOST_LIBC=\\\"/usr/lib/libc.so\\\" -DTAIPAN_HOST_LIBGCC=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/libgcc.a\\\" -DTAIPAN_HOST_SCRT1=\\\"/usr/lib/Scrt1.o\\\" -DTAIPAN_NATIVE_ELF_LINK -DTAIPAN_RUNTIME_LIB=\\\"/home/entity27th/taipan/build/runtime/libtaipan_runtime.a\\\" -I/home/entity27th/taipan/runtime/include -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o compiler/CMakeFiles/taipan_core.dir/src/analysis/memory.cpp.o -c /home/entity27th/taipan/compiler/src/analysis/memory.cpp",
+  "file": "/home/entity27th/taipan/compiler/src/analysis/memory.cpp",
+  "output": "/home/entity27th/taipan/build/compiler/CMakeFiles/taipan_core.dir/src/analysis/memory.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -DTAIPAN_HOST_CRTBEGIN=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtbeginS.o\\\" -DTAIPAN_HOST_CRTEND=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtendS.o\\\" -DTAIPAN_HOST_CRTI=\\\"/usr/lib/crti.o\\\" -DTAIPAN_HOST_CRTN=\\\"/usr/lib/crtn.o\\\" -DTAIPAN_HOST_DYNAMIC_LINKER=\\\"/usr/lib/ld-linux-x86-64.so.2\\\" -DTAIPAN_HOST_LIBC=\\\"/usr/lib/libc.so\\\" -DTAIPAN_HOST_LIBGCC=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/libgcc.a\\\" -DTAIPAN_HOST_SCRT1=\\\"/usr/lib/Scrt1.o\\\" -DTAIPAN_NATIVE_ELF_LINK -DTAIPAN_RUNTIME_LIB=\\\"/home/entity27th/taipan/build/runtime/libtaipan_runtime.a\\\" -I/home/entity27th/taipan/runtime/include -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o compiler/CMakeFiles/taipan_core.dir/src/backend/llvm/llvm.cpp.o -c /home/entity27th/taipan/compiler/src/backend/llvm/llvm.cpp",
+  "file": "/home/entity27th/taipan/compiler/src/backend/llvm/llvm.cpp",
+  "output": "/home/entity27th/taipan/build/compiler/CMakeFiles/taipan_core.dir/src/backend/llvm/llvm.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -DTAIPAN_HOST_CRTBEGIN=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtbeginS.o\\\" -DTAIPAN_HOST_CRTEND=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtendS.o\\\" -DTAIPAN_HOST_CRTI=\\\"/usr/lib/crti.o\\\" -DTAIPAN_HOST_CRTN=\\\"/usr/lib/crtn.o\\\" -DTAIPAN_HOST_DYNAMIC_LINKER=\\\"/usr/lib/ld-linux-x86-64.so.2\\\" -DTAIPAN_HOST_LIBC=\\\"/usr/lib/libc.so\\\" -DTAIPAN_HOST_LIBGCC=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/libgcc.a\\\" -DTAIPAN_HOST_SCRT1=\\\"/usr/lib/Scrt1.o\\\" -DTAIPAN_NATIVE_ELF_LINK -DTAIPAN_RUNTIME_LIB=\\\"/home/entity27th/taipan/build/runtime/libtaipan_runtime.a\\\" -I/home/entity27th/taipan/runtime/include -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o compiler/CMakeFiles/taipan_core.dir/src/driver/driver.cpp.o -c /home/entity27th/taipan/compiler/src/driver/driver.cpp",
+  "file": "/home/entity27th/taipan/compiler/src/driver/driver.cpp",
+  "output": "/home/entity27th/taipan/build/compiler/CMakeFiles/taipan_core.dir/src/driver/driver.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -DTAIPAN_HOST_CRTBEGIN=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtbeginS.o\\\" -DTAIPAN_HOST_CRTEND=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/crtendS.o\\\" -DTAIPAN_HOST_CRTI=\\\"/usr/lib/crti.o\\\" -DTAIPAN_HOST_CRTN=\\\"/usr/lib/crtn.o\\\" -DTAIPAN_HOST_DYNAMIC_LINKER=\\\"/usr/lib/ld-linux-x86-64.so.2\\\" -DTAIPAN_HOST_LIBC=\\\"/usr/lib/libc.so\\\" -DTAIPAN_HOST_LIBGCC=\\\"/usr/lib/gcc/x86_64-pc-linux-gnu/16/libgcc.a\\\" -DTAIPAN_HOST_SCRT1=\\\"/usr/lib/Scrt1.o\\\" -DTAIPAN_NATIVE_ELF_LINK -DTAIPAN_RUNTIME_LIB=\\\"/home/entity27th/taipan/build/runtime/libtaipan_runtime.a\\\" -I/home/entity27th/taipan/runtime/include -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -Wall -Wextra -Wpedantic -o compiler/CMakeFiles/taipan_core.dir/src/driver/linker.cpp.o -c /home/entity27th/taipan/compiler/src/driver/linker.cpp",
+  "file": "/home/entity27th/taipan/compiler/src/driver/linker.cpp",
+  "output": "/home/entity27th/taipan/build/compiler/CMakeFiles/taipan_core.dir/src/driver/linker.cpp.o"
+},
+{
+  "directory": "/home/entity27th/taipan/build",
+  "command": "/usr/bin/c++ -I/home/entity27th/taipan/compiler/src -I/home/entity27th/taipan/frontend/include -std=c++23 -o compiler/CMakeFiles/taipanc.dir/src/main.cpp.o -c /home/entity27th/taipan/compiler/src/main.cpp",
+  "file": "/home/entity27th/taipan/compiler/src/main.cpp",
+  "output": "/home/entity27th/taipan/build/compiler/CMakeFiles/taipanc.dir/src/main.cpp.o"
+}
+]

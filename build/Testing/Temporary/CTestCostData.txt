@@ -1,0 +1,9 @@
+scalar_pipeline 11 0.00164061
+native_pipeline 10 0.0622957
+frontend_pipeline 10 0.000799029
+frontend_consumer 10 1.05237
+branch_pipeline 2 0.00666837
+native_branch_pipeline 2 0.244432
+none_pipeline 1 0.0170505
+native_none_pipeline 1 0.310488
+---

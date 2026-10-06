@@ -1,0 +1,10 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/entity27th/taipan/build/cmake_install.cmake",
+		"/home/entity27th/taipan/build/frontend/cmake_install.cmake",
+		"/home/entity27th/taipan/build/runtime/cmake_install.cmake",
+		"/home/entity27th/taipan/build/compiler/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

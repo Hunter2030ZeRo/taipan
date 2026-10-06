@@ -1,0 +1,25 @@
+def main() -> i32:
+    a: i32 = -2147483648
+    b: i64 = -9223372036854775808
+    c: u32 = 4294967295
+    flag: bool = True
+    print(a)
+    print(b)
+    print(c)
+    print(flag)
+    print(False)
+    Print(42)
+    print(1 + 2)
+    print(next(4))
+    print("hello")
+    Print("안녕하세요")
+    print("")
+    print("don't \"quote\" # 100% %n")
+    print("A\0B")
+    print("\0")
+    print("\0끝\0")
+    print("line\ncarriage\rtab\tend\\")
+    return 0
+
+def next(x: i32) -> i32:
+    return x * 2

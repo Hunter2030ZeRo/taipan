@@ -1,0 +1,12 @@
+def is_pos(x: i32) -> None:
+    if x > 0:
+        print("Yes")
+    else:
+        print("No")
+
+def main() -> i32:
+    x: i32 = 10
+    y: i32 = -10
+    is_pos(x)
+    is_pos(y)
+    return 0

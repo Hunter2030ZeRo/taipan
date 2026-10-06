@@ -1,0 +1,34 @@
+{
+  "name": "taipan",
+  "displayName": "Taipan",
+  "description": "Language support for Taipan",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "*"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "taipan",
+        "aliases": [
+          "Taipan",
+          "taipan"
+        ],
+        "extensions": [
+          ".tp"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "taipan",
+        "scopeName": "source.taipan",
+        "path": "./syntaxes/taipan.tmLanguage.json"
+      }
+    ]
+  }
+}

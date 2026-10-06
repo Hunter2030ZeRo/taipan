@@ -1,0 +1,2 @@
+/usr/bin/ar qc libtaipan_frontend.a CMakeFiles/taipan_frontend.dir/src/frontend.cpp.o CMakeFiles/taipan_frontend.dir/src/syntax/lexer.cpp.o CMakeFiles/taipan_frontend.dir/src/syntax/parser.cpp.o CMakeFiles/taipan_frontend.dir/src/semantic/semantic.cpp.o
+/usr/bin/ranlib libtaipan_frontend.a

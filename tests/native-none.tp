@@ -1,0 +1,45 @@
+def main() -> i32:
+    greet()
+    stop(True)
+    stop(False)
+    choose(True)
+    choose(False)
+    nested(True, True)
+    nested(True, False)
+    nested(False, True)
+    recurse(True)
+    print(42)
+    return 0
+
+def greet() -> None:
+    print("hello")
+
+def stop(flag: bool) -> None:
+    if flag:
+        print("early")
+        return
+    print("continued")
+
+def choose(flag: bool) -> None:
+    if flag:
+        print("yes")
+        return
+    else:
+        print("no")
+        return
+
+def nested(outer: bool, inner: bool) -> None:
+    if outer:
+        if inner:
+            print("nested early")
+            return
+        print("nested continue")
+    else:
+        print("outer else")
+    print("joined")
+
+def recurse(flag: bool) -> None:
+    if flag:
+        recurse(False)
+        return
+    print("recursive")
