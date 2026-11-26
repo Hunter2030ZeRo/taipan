@@ -1,0 +1,126 @@
+struct Point:
+    x: i32
+
+struct Holder:
+    values: Array[i32, 3]
+    def set(self, index: i64, value: i32) -> None:
+        self.values[index] = value
+
+struct Box[T]:
+    value: T
+
+def first[T](values: Array[T, 2]) -> T:
+    for item in values:
+        return item
+    return values[0]
+
+@no_alloc
+def replace(values: Array[i32, 3], index: i64) -> Array[i32, 3]:
+    values[index] = 19
+    return values
+
+def make() -> Array[i32, 3]:
+    print("make")
+    return [1, 2, 3]
+
+def rhs() -> i32:
+    print("rhs")
+    return 8
+
+def index() -> i64:
+    print("index")
+    return 1
+
+def choose(flag: bool, i: i64) -> i32:
+    values: Array[i32, 2] = [1, 2]
+    if flag:
+        values = [3, 4]
+    else:
+        values[i] = 5
+    return values[i]
+
+def audit() -> None:
+    values: Array[i32, 3] = [1, 2, 3]
+    saved: auto = values
+    values[0] = 9
+    i: i64 = -2
+    values[i] = 7
+    assert(saved[0] == 1)
+    assert(saved[1] == 2)
+    assert(values[0] == 9)
+    assert(values[-1] == 3)
+    saved[1] = 5
+    assert(values[1] == 7)
+    assert(saved[1] == 5)
+    result: auto = replace(values, -1)
+    assert(values[-1] == 3)
+    assert(result[-1] == 19)
+    assert(choose(True, 1) == 4)
+    assert(choose(False, 1) == 5)
+    count: i64 = 0
+    total: i32 = 0
+    for item in values:
+        total = total + item
+        values[1] = 0
+        count = count + 1
+    else:
+        count = count + 10
+    assert(total == 19)
+    assert(count == 13)
+    for item in saved:
+        if item == 1:
+            continue
+        break
+    else:
+        assert(False)
+    empty: Array[i32, 0] = []
+    for item in empty:
+        assert(False)
+    else:
+        assert(len(empty) == 0)
+    inferred: auto = [1, 2, 3,]
+    assert(inferred[0] == i64(1))
+    assert(len(inferred) == 3)
+    matrix: Array[Array[i32, 2], 2] = [[1, 2], [3, 4]]
+    old_matrix: auto = matrix
+    matrix[i][i] = 12
+    assert(matrix[0][0] == 12)
+    assert(old_matrix[0][0] == 1)
+    points: auto = [Point(1), Point(2)]
+    old_points: auto = points
+    points[i].x = 17
+    assert(points[0].x == 17)
+    assert(old_points[0].x == 1)
+    holder: auto = Holder([1, 2, 3])
+    old_holder: auto = holder
+    holder.set(1, 18)
+    assert(holder.values[1] == 18)
+    assert(old_holder.values[1] == 2)
+    boxed: Box[Array[i32, 2]] = Box([5, 6])
+    assert(first(boxed.value) == 5)
+    assert(first([True, False]))
+    assert(first[f64]([1.5, 2.5]) == 1.5)
+    assert(first[i32]([1, 2]) == 1)
+    nested_inferred: auto = [[1, 2], [3, 4]]
+    assert(nested_inferred[1][0] == i64(3))
+    zeroes: Array[Array[i32, 0], 2] = [[], []]
+    assert(len(zeroes[0]) == 0)
+    unsigned: Array[u64, 2] = [0, 18446744073709551615]
+    assert(unsigned[u8(1)] == u64(18446744073709551615))
+    assert(unsigned[i8(-2)] == u64(0))
+    changed: auto = make()
+    changed[index()] = rhs()
+    assert(changed[1] == 8)
+    assert(len(make()) == 3)
+    for item in make():
+        assert(item > 0)
+    # Repeated dynamic reads and updates must use bounded stack storage.
+    n: i64 = 0
+    while n < 100000:
+        values[n % 3] = i32(n % 100)
+        assert(values[n % 3] == i32(n % 100))
+        n = n + 1
+
+def main() -> None:
+    audit()
+    print("arrays passed")

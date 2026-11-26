@@ -1,54 +1,199 @@
 #include "driver/driver.hpp"
 
+#include <algorithm>
+#include <memory>
 #include <sstream>
+#include <chrono>
+#include <iostream>
+#include <thread>
+#include <set>
 #include <stdexcept>
 #include <system_error>
+#include <fstream>
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/FileUtilities.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Support/JSON.h>
+#include <llvm/Support/FormatVariadic.h>
+#ifdef TAIPAN_NATIVE_ELF_LINK
+#include <link.h>
+#endif
 
 #include "backend/llvm/llvm.hpp"
 #include "driver/linker.hpp"
 #include "ir/tir.hpp"
 #include "taipan/frontend.hpp"
+#include "taipan/support/diagnostic.hpp"
+#include "taipan/syntax/lexer.hpp"
+#include "taipan/syntax/parser.hpp"
 
 namespace taipan {
+namespace {
+using Clock = std::chrono::steady_clock;
+struct CompileStats {
+  double frontend{}, tir{}, analysis{}, plan{}, backend{}, link{};
+  unsigned limit{1}, analysis_threads{1}, codegen_units{1}, link_threads{1};
+};
+unsigned thread_limit(const CompileOptions& options) {
+  if (options.threads > 256) throw std::invalid_argument("compiler thread limit must be at most 256");
+  return options.threads ? options.threads : std::min(8U, std::max(1U, std::thread::hardware_concurrency()));
+}
+double elapsed(Clock::time_point& start) {
+  const auto now = Clock::now();
+  const auto ms = std::chrono::duration<double, std::milli>(now - start).count();
+  start = now;
+  return ms;
+}
+void report(const CompileStats& stats, const CompileOptions& options) {
+  if (!options.time_report) return;
+  std::cerr << "taipanc timings: " << llvm::formatv("{0}", llvm::json::Value(llvm::json::Object{
+      {"frontend_ms", stats.frontend}, {"tir_ms", stats.tir}, {"analysis_ms", stats.analysis},
+      {"memory_plan_ms", stats.plan}, {"backend_ms", stats.backend}, {"link_ms", stats.link},
+      {"thread_limit", stats.limit}, {"analysis_threads", stats.analysis_threads},
+      {"codegen_units", stats.codegen_units}, {"link_threads", stats.link_threads}, {"thin_lto", options.thin_lto}})).str() << '\n';
+}
+}
 
-std::string compile(std::string_view source, OutputKind output) {
+
+static ModuleOptions module_options(const CompileOptions& options) {
+  const auto path = options.source_path.empty() ? std::string{} : std::filesystem::weakly_canonical(options.source_path).string();
+  return {path, file_module_resolver(path, options.module_paths)};
+}
+
+static std::string compile_impl(std::string_view source, OutputKind output, std::string_view test,
+                               const CompileOptions& options, bool* uses_cpp = nullptr,
+                               std::vector<std::string>* partitions = nullptr, CompileStats* statistics = nullptr) {
   if (output == OutputKind::Executable)
     throw std::invalid_argument("use build_executable for executable output");
-  const auto frontend = analyze_source(source);
+  CompileStats local_stats;
+  auto& stats = statistics ? *statistics : local_stats;
+  stats.limit = thread_limit(options);
+  auto clock = Clock::now();
+  ImportSession imports(options);
+  const auto frontend = analyze_source(source, imports.resolver(), module_options(options));
+  stats.frontend = elapsed(clock);
+  try {
+  if (!options.output_path.empty()) for (const auto& file : frontend.sources.files) if (file.path != "<memory>") {
+    std::error_code error;
+    if (std::filesystem::equivalent(options.output_path, file.path, error))
+      throw DiagnosticError(DiagnosticKind::Semantic, "output must not overwrite a source module: " + file.path, {});
+  }
+  if (uses_cpp) *uses_cpp = imports.uses_cpp();
+  if (!test.empty()) {
+    bool found = false;
+    for (const auto& function : frontend.semantics.functions)
+      if (function.test && frontend.ast.function(function.id).name == test) found = true;
+    if (!found) throw DiagnosticError(DiagnosticKind::Semantic, "unknown test: " + std::string(test), {});
+  }
   const auto tir = lower_tir(frontend.ast, frontend.semantics);
-  const auto analysis = analyze_memory(tir);
+  stats.tir = elapsed(clock);
+  const auto analysis = analyze_memory(tir, {stats.limit, &stats.analysis_threads});
+  stats.analysis = elapsed(clock);
   const auto plan = plan_memory(tir, analysis);
-  const auto llvm = emit_llvm(tir, plan, output == OutputKind::Object);
+  stats.plan = elapsed(clock);
+  const auto bridges = output == OutputKind::Object || output == OutputKind::Llvm ? imports.compile_bridges() : std::vector<std::string>{};
+  const auto llvm = emit_llvm(tir, plan, output == OutputKind::Object, test.empty() ? "main" : test, bridges,
+      {options.thin_lto, stats.limit, &stats.codegen_units}, partitions);
+  stats.backend = elapsed(clock);
+  if (!statistics) report(stats, options);
   if (output == OutputKind::Check)
     return {};
   if (output == OutputKind::Llvm || output == OutputKind::Object)
     return llvm;
   std::ostringstream report;
+    report << "libmemprove binding initialization: "
+           << (has_verified_initialization_rules() ? "native C++ certificate check (Lean-verified rules)" : "native C++ certificate check (Lean verification not run at build time)")
+           << "; heap ownership/lifetime proofs are not yet formalized\n";
   for (std::size_t i = 0; i < tir.functions.size(); ++i) {
     const auto &function = tir.functions[i];
     const auto &facts = analysis.functions.at(i);
-    report << function.name << ": scalar Copy values; "
+    if (function.foreign) {
+      report << function.name << ": unsafe foreign call; pointer arguments may be written/captured; return may alias inputs; "
+             << (facts.effects.may_allocate ? "allocation unknown\n" : "trusted @no_alloc declaration\n");
+      for (std::size_t j = 0; j < function.foreign_contracts.size(); ++j) {
+        const auto& contract = function.foreign_contracts[j];
+        if (contract.access == ForeignAccess::Unknown && !contract.noescape) continue;
+        report << "  trusted parameter " << j << ": "
+               << (contract.access == ForeignAccess::Read ? "reads" : contract.access == ForeignAccess::Write ? "writes" : contract.access == ForeignAccess::ReadWrite ? "read_write" : "access unknown")
+               << (contract.noescape ? "; noescape" : "; capture unknown") << '\n';
+      }
+      continue;
+    }
+    report << function.name << ": scalar/aggregate values and inferred Buffer/str/Slice lifetimes; "
            << (facts.effects.may_allocate ? "runtime allocation possible\n"
                                           : "heap allocations: 0\n");
     report << "  effects: allocate=" << facts.effects.may_allocate
            << " suspend=" << facts.effects.may_suspend
            << " spawn=" << facts.effects.may_spawn << '\n';
+    for (std::size_t block = 0; block < plan.functions[i].cleanups.size(); ++block)
+      for (const auto& cleanup : plan.functions[i].cleanups[block]) {
+        report << "  RAII cleanup: block " << block << " before instruction " << cleanup.before_instruction << "; values:";
+        for (const auto id : cleanup.values) report << ' ' << id.value;
+        report << "; bindings:";
+        for (const auto id : cleanup.places) report << ' ' << id.value;
+        report << "; retained aliases excluded\n";
+      }
+    if (tir.types.get(function.return_type).kind == TypeKind::Slice) {
+      report << "  Slice return borrows parameter(s):";
+      for (const auto parameter : facts.slice_return_parameters) report << ' ' << parameter;
+      report << "; caller lifetime required; no RC\n";
+    }
+    for (const auto& dependency : facts.resource_returns) {
+      report << "  " << (dependency.receiver ? "receiver resource" : "resource return") << " field";
+      for (const auto field : dependency.result_fields) report << '.' << field;
+      report << " aliases parameter " << dependency.parameter << " field";
+      for (const auto field : dependency.parameter_fields) report << '.' << field;
+      report << "; inferred lifetime; shared cleanup responsibility; no RC\n";
+    }
+    std::set<std::size_t> backing_versions;
+    std::size_t shared_views = 0, isolated_views = 0;
+    for (const auto& value : function.values) if (const auto* view = std::get_if<TirSlice>(&value.kind);
+        view && tir.types.get(function.values[view->object.value].type).kind == TypeKind::Array) {
+      if (const auto root = facts.array_backings.at(view->object.value)) { backing_versions.insert(*root); ++shared_views; }
+      else ++isolated_views;
+    }
+    if (shared_views || isolated_views)
+      report << "  Array-to-Slice storage: version-backed views=" << shared_views << "; backing groups=" << backing_versions.size()
+             << "; isolated views=" << isolated_views << "; updates may still copy aggregates\n";
     for (std::size_t j = 0; j < function.places.size(); ++j) {
+      const bool addressed = facts.places[j].address_taken;
       report << "  place " << j << " symbol " << function.places[j].symbol.value
-             << ": register; last read: ";
+             << (addressed ? ": addressable stack storage; last read: "
+                 : function.places[j].type == tir.types.buffer() ? ": Buffer handle; payload: owned heap; last read: "
+                 : function.places[j].type == tir.types.string() ? ": str handle; payload: static or owned heap; last read: "
+                 : tir.types.get(function.places[j].type).resource ? ": external resource; automatic release; last read: "
+                 : tir.types.get(function.places[j].type).kind == TypeKind::Struct && tir.types.is_resource(function.places[j].type) ? ": managed struct; field-wise resource cleanup; last read: "
+                 : tir.types.get(function.places[j].type).kind == TypeKind::Slice ? ": read-only Slice view; borrowed backing; last read: "
+                 : tir.types.get(function.places[j].type).kind == TypeKind::Array ? ": array aggregate; dynamic indexing may materialize stack storage; last read: "
+                 : tir.types.is_resource(function.places[j].type) ? ": tagged value carrier; active string payloads: static or owned heap; last read: " : ": register; last read: ");
       if (facts.places[j].last_read)
         report << *facts.places[j].last_read;
       else
         report << "unused";
-      report << '\n';
+      report << "; binding: "
+             << (facts.places[j].mutability == BindingMutability::Mutable ? "mutable" : "immutable")
+             << "; initial-value group: " << facts.places[j].initial_value_group.value << '\n';
+      if (function.places[j].type == tir.types.buffer()) {
+        report << "    non-Copy; read-reference sources:";
+        for (const auto alias : facts.places[j].aliases) report << ' ' << alias.value;
+        report << "; cleanup: replacement/block exit/function exit; no RC\n";
+      }
+      if (function.places[j].type == tir.types.string())
+        report << "    immutable contents; cleanup: replacement/block exit/function exit; borrowed inputs and returned payload excluded; static payloads retained; no RC\n";
+      else if (const auto releaser = tir.types.get(function.places[j].type).releaser)
+        report << "    releaser: " << tir.functions.at(releaser->value).name << "; binding aliases retained; borrowed inputs/returned resources excluded; cleanup: replacement/block exit/function exit; no RC\n";
+      else if (tir.types.is_sum(function.places[j].type) && tir.types.is_resource(function.places[j].type))
+        report << "    active variant only; immutable string contents; aliased payloads retained; cleanup: replacement/block exit/function exit; borrowed inputs and returned payloads excluded; no RC\n";
     }
   }
   return report.str();
+  } catch (DiagnosticError& error) { frontend.sources.annotate(error); throw; }
+}
+
+std::string compile(std::string_view source, OutputKind output, std::string_view test, const CompileOptions& options) {
+  return compile_impl(source, output, test, options);
 }
 
 ElfLinkConfig native_elf_link_config() {
@@ -59,7 +204,8 @@ ElfLinkConfig native_elf_link_config() {
       {TAIPAN_HOST_SCRT1, TAIPAN_HOST_CRTI, TAIPAN_HOST_CRTBEGIN},
       {std::filesystem::path(TAIPAN_HOST_LIBGCC).parent_path(),
        std::filesystem::path(TAIPAN_HOST_LIBC).parent_path()},
-      {TAIPAN_RUNTIME_LIB, "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed",
+      {TAIPAN_RUNTIME_LIB, "--as-needed", "-lpthread", TAIPAN_ICU_UC_LIB, TAIPAN_ICU_DATA_LIB, "--no-as-needed",
+       "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed",
        "-lc"},
       {TAIPAN_HOST_CRTEND, TAIPAN_HOST_CRTN},
   };
@@ -69,47 +215,133 @@ ElfLinkConfig native_elf_link_config() {
 #endif
 }
 
+std::string native_build_inputs(std::string_view source, const CompileOptions& options) {
+  const auto config = native_elf_link_config();
+  llvm::json::Array files;
+  ImportSession imports(options);
+  llvm::json::Array modules;
+  bool entrypoint = false;
+  bool cacheable = options.libraries.empty() && options.library_paths.empty();
+  if (!source.empty()) {
+    SourceMap sources;
+    Ast ast;
+    try { ast = resolve_modules(source, imports.resolver(), module_options(options), sources); }
+    catch (DiagnosticError& error) { sources.annotate(error); throw; }
+    for (const auto& file : sources.files) if (file.path != "<memory>") { files.push_back(file.path); modules.push_back(file.path); }
+    for (const auto& function : ast.functions()) if (!function.owner && function.name == "main" && sources.primary(function.span)) entrypoint = true;
+    for (const auto& path : imports.inputs()) files.push_back(path);
+  }
+  for (const auto& path : options.objects) {
+    files.push_back(std::filesystem::canonical(path).string());
+    std::ifstream input(path, std::ios::binary);
+    char magic[8]{};
+    input.read(magic, sizeof(magic));
+    const std::string_view bytes(magic, sizeof(magic));
+    // Thin archives and linker scripts can refer to additional, unreported files.
+    if (!bytes.starts_with("\x7f" "ELF") && bytes != "!<arch>\n" && !bytes.starts_with("BC\xc0\xde")) cacheable = false;
+  }
+#ifdef TAIPAN_HOST_LIBSTDCXX
+  files.push_back(TAIPAN_HOST_LIBSTDCXX);
+  files.push_back(TAIPAN_HOST_LIBM);
+#endif
+  for (const auto &path : config.startup_objs) files.push_back(path.string());
+  for (const auto &path : config.termination_objs) files.push_back(path.string());
+  for (const auto &argument : config.runtime_args)
+    if (std::filesystem::path(argument).is_absolute()) files.push_back(argument);
+  files.push_back(config.dynamic_linker.string());
+#ifdef TAIPAN_NATIVE_ELF_LINK
+  files.push_back(TAIPAN_HOST_LIBGCC);
+  files.push_back(TAIPAN_HOST_LIBC);
+#ifdef TAIPAN_HOST_LIBC_SHARED
+  files.push_back(TAIPAN_HOST_LIBC_SHARED);
+#endif
+#ifdef TAIPAN_HOST_LIBC_NONSHARED
+  files.push_back(TAIPAN_HOST_LIBC_NONSHARED);
+#endif
+#ifdef TAIPAN_HOST_LIBGCC_SHARED
+  files.push_back(TAIPAN_HOST_LIBGCC_SHARED);
+#endif
+#ifdef TAIPAN_HOST_LIBGCC_SCRIPT
+  files.push_back(TAIPAN_HOST_LIBGCC_SCRIPT);
+#endif
+  dl_iterate_phdr([](dl_phdr_info *info, std::size_t, void *data) {
+    const std::filesystem::path path(info->dlpi_name);
+    if (path.is_absolute()) static_cast<llvm::json::Array *>(data)->push_back(path.string());
+    return 0;
+  }, &files);
+#endif
+  return llvm::formatv("{0}\n", llvm::json::Value(llvm::json::Object{
+      {"version", 1}, {"cacheable", cacheable},
+      {"entrypoint", entrypoint}, {"modules", std::move(modules)},
+      {"files", std::move(files)}})).str();
+}
+
 LinkResult build_executable(std::string_view source,
                             const std::filesystem::path &output,
-                            const ElfLinkConfig &config) {
+                            const ElfLinkConfig &config, std::string_view test, const CompileOptions& options) {
 
-  const auto object = compile(source, OutputKind::Object);
-
-  llvm::SmallString<128> object_path;
-  int object_fd = -1;
-  if (const auto error = llvm::sys::fs::createTemporaryFile(
-          "taipan", "o", object_fd, object_path))
-    throw std::system_error(error, "cannot create temporary object file");
-  llvm::FileRemover remove_object(object_path);
-  {
-    llvm::raw_fd_ostream file(object_fd, true);
-    file.write(object.data(), object.size());
+  bool uses_cpp = false;
+  auto configured = options;
+  configured.output_path = output;
+  CompileStats stats;
+  std::vector<std::string> partitions;
+  auto object = compile_impl(source, OutputKind::Object, test, configured, &uses_cpp, &partitions, &stats);
+  if (partitions.empty()) partitions.push_back(std::move(object));
+  std::vector<std::string> object_paths;
+  std::vector<std::unique_ptr<llvm::FileRemover>> removers;
+  for (const auto& bytes : partitions) {
+    llvm::SmallString<128> path;
+    int descriptor = -1;
+    if (const auto error = llvm::sys::fs::createTemporaryFile("taipan", options.thin_lto ? "bc" : "o", descriptor, path))
+      throw std::system_error(error, "cannot create temporary object file");
+    removers.push_back(std::make_unique<llvm::FileRemover>(path));
+    llvm::raw_fd_ostream file(descriptor, true);
+    file.write(bytes.data(), bytes.size());
     file.close();
     if (file.has_error()) {
-      const auto error = file.error();
-      file.clear_error();
+      const auto error = file.error(); file.clear_error();
       throw std::system_error(error, "cannot write temporary object file");
     }
+    object_paths.push_back(path.str().str());
   }
+  stats.link_threads = std::min(stats.limit, std::max(1U, stats.codegen_units + static_cast<unsigned>(options.objects.size())));
+  auto link_clock = Clock::now();
 
   std::vector<std::string> arguments = {
       "ld.lld",
       "-m",
       config.emulation,
       "-pie",
+      "--eh-frame-hdr",
       "--dynamic-linker",
       config.dynamic_linker.string(),
       "-o",
       output.string(),
   };
 
+  arguments.push_back("--threads=" + std::to_string(stats.link_threads));
+  if (options.thin_lto) {
+    arguments.push_back("--thinlto-jobs=" + std::to_string(stats.link_threads));
+    arguments.push_back("--lto-O2");
+  }
   for (const auto &path : config.startup_objs)
     arguments.push_back(path.string());
 
-  arguments.push_back(object_path.str().str());
+  for (const auto& path : object_paths) arguments.push_back(path);
+  for (const auto& path : options.objects) arguments.push_back(std::filesystem::absolute(path).string());
 
+  for (const auto& path : options.library_paths) arguments.push_back("-L" + path);
   for (const auto &path : config.lib_paths)
     arguments.push_back("-L" + path.string());
+  for (const auto& library : options.libraries) arguments.push_back("-l" + library);
+  if (uses_cpp) {
+#ifdef TAIPAN_HOST_LIBSTDCXX
+    arguments.push_back(TAIPAN_HOST_LIBSTDCXX);
+    arguments.push_back(TAIPAN_HOST_LIBM);
+#else
+    throw std::runtime_error("C++ runtime linking is not configured for this host");
+#endif
+  }
 
   for (const auto &argument : config.runtime_args)
     arguments.push_back(argument);
@@ -124,6 +356,8 @@ LinkResult build_executable(std::string_view source,
     args.push_back(argument.c_str());
 
   const auto result = link_elf(args);
+  stats.link = elapsed(link_clock);
+  report(stats, options);
 
   return {result.retCode, result.canRunAgain};
 }

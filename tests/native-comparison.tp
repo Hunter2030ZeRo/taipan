@@ -1,0 +1,90 @@
+def divide(a: f64, b: f64) -> f64:
+    return a / b
+
+def floats(a: f64, b: f64) -> None:
+    assert((a != b) == (not (a == b)))
+    assert((a <= b) == (a < b or a == b))
+    assert((a >= b) == (a > b or a == b))
+
+def floats32(a: f32, b: f32) -> None:
+    assert((a != b) == (not (a == b)))
+    assert((a <= b) == (a < b or a == b))
+    assert((a >= b) == (a > b or a == b))
+
+def text(a: str, b: str) -> None:
+    assert((a != b) == (not (a == b)))
+    assert((a <= b) == (a < b or a == b))
+    assert((a >= b) == (a > b or a == b))
+
+def left() -> i32:
+    print(1)
+    return 4
+
+def right() -> i32:
+    print(2)
+    return 4
+
+def main() -> None:
+    signed: i32 = -2147483648
+    assert(signed <= -1)
+    assert(not (signed >= 0))
+    assert(signed != 2147483647)
+    minimum: i64 = -9223372036854775808
+    maximum: i64 = 9223372036854775807
+    assert(minimum <= maximum)
+    assert(maximum >= minimum)
+    assert(minimum != maximum)
+    unsigned: u32 = 4294967295
+    assert(unsigned >= 2147483648)
+    assert(not (unsigned <= 0))
+    assert(unsigned != 0)
+    assert(unsigned >= 4294967295)
+    assert(unsigned <= 4294967295)
+    assert(not (unsigned != 4294967295))
+    assert(True != False)
+    assert(not (False != False))
+    equal: auto = minimum <= minimum
+    assert(equal)
+    assert(maximum >= maximum)
+    assert(not minimum >= 0 and maximum != minimum)
+    floats(1.0, 1.0)
+    floats(-2.0, 1.0)
+    floats(3.0, 1.0)
+    floats(-0.0, 0.0)
+    infinity: auto = divide(1.0, 0.0)
+    floats(infinity, infinity)
+    floats(infinity, 1e300)
+    floats(-infinity, infinity)
+    nan: auto = divide(0.0, 0.0)
+    floats(nan, nan)
+    floats(nan, 1.0)
+    floats(1.0, nan)
+    assert(nan != nan)
+    assert(not (nan <= nan))
+    assert(not (nan >= nan))
+    floats32(f32(nan), f32(1.0))
+    floats32(f32(1.0), f32(nan))
+    floats32(f32(nan), f32(nan))
+    floats32(1.0, 1.0)
+    floats32(-1.0, 2.0)
+    floats32(2.0, -1.0)
+    floats32(-0.0, 0.0)
+    text("", "")
+    text("", "a")
+    text("a", "")
+    text("가🙂", "가🙂")
+    text("가", "나")
+    text("나", "가")
+    text("A\0B", "A\0C")
+    text("abc", "abcd")
+    assert("abc" <= "abc")
+    assert("가" >= "가")
+    assert("A\0B" != "A\0C")
+    print(left() <= right())
+    print("comparison checks passed")
+
+@test
+def comparisons() -> None:
+    assert(1 != 2)
+    assert(2 <= 2)
+    assert(2 >= 2)

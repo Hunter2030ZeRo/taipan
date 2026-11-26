@@ -7,9 +7,23 @@ endif()
 
 add_library(taipan_frontend
     src/frontend.cpp
+    src/foreign.cpp
+    src/modules.cpp
     src/syntax/lexer.cpp
     src/syntax/parser.cpp
+    src/syntax/format.cpp
     src/semantic/semantic.cpp
+    src/semantic/builtins.cpp
+    src/semantic/task.cpp
+    src/semantic/enum.cpp
+    src/semantic/generic.cpp
+    src/semantic/instantiate.cpp
+    src/semantic/pointer.cpp
+    src/semantic/integer.cpp
+    src/semantic/array.cpp
+    src/semantic/declarations.cpp
+    src/semantic/buffer.cpp
+    src/semantic/lint.cpp
 )
 add_library(taipan::frontend ALIAS taipan_frontend)
 target_compile_features(taipan_frontend PUBLIC cxx_std_23)
@@ -18,6 +32,9 @@ target_include_directories(taipan_frontend PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+add_executable(taipan-tools src/tools-main.cpp)
+target_link_libraries(taipan-tools PRIVATE taipan_frontend)
+
 if(MSVC)
     target_compile_options(taipan_frontend PRIVATE /W4 /permissive-)
 else()
@@ -25,6 +42,66 @@ else()
 endif()
 
 if(BUILD_TESTING)
+    add_executable(taipan_frontend_task_tests tests/task.cpp)
+    target_link_libraries(taipan_frontend_task_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_task_pipeline COMMAND taipan_frontend_task_tests)
+    add_executable(taipan_frontend_number_parsing_tests tests/number-parsing.cpp)
+    target_link_libraries(taipan_frontend_number_parsing_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_number_parsing_pipeline COMMAND taipan_frontend_number_parsing_tests)
+    add_executable(taipan_frontend_builtin_tests tests/builtins.cpp)
+    target_link_libraries(taipan_frontend_builtin_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_builtin_pipeline COMMAND taipan_frontend_builtin_tests)
+    add_executable(taipan_frontend_character_tests tests/character.cpp)
+    target_link_libraries(taipan_frontend_character_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_character_pipeline COMMAND taipan_frontend_character_tests)
+    add_executable(taipan_frontend_aggregate_tests tests/aggregate.cpp)
+    target_link_libraries(taipan_frontend_aggregate_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_aggregate_pipeline COMMAND taipan_frontend_aggregate_tests)
+    add_executable(taipan_frontend_resource_tests tests/resource.cpp)
+    target_link_libraries(taipan_frontend_resource_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_resource_pipeline COMMAND taipan_frontend_resource_tests)
+    add_executable(taipan_frontend_modules_tests tests/modules.cpp)
+    target_link_libraries(taipan_frontend_modules_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_modules_pipeline COMMAND taipan_frontend_modules_tests)
+    add_executable(taipan_frontend_slice_tests tests/slice.cpp)
+    target_link_libraries(taipan_frontend_slice_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_slice_pipeline COMMAND taipan_frontend_slice_tests)
+    add_executable(taipan_frontend_array_tests tests/array.cpp)
+    target_link_libraries(taipan_frontend_array_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_array_pipeline COMMAND taipan_frontend_array_tests)
+    add_executable(taipan_frontend_numbers_tests tests/numbers.cpp)
+    target_link_libraries(taipan_frontend_numbers_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_numbers_pipeline COMMAND taipan_frontend_numbers_tests)
+    add_executable(taipan_frontend_foreign_tests tests/foreign.cpp)
+    target_link_libraries(taipan_frontend_foreign_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_foreign_pipeline COMMAND taipan_frontend_foreign_tests)
+    add_executable(taipan_frontend_generic_tests tests/generic.cpp)
+    target_link_libraries(taipan_frontend_generic_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_generic_pipeline COMMAND taipan_frontend_generic_tests)
+    add_executable(taipan_frontend_enum_tests tests/enum.cpp)
+    target_link_libraries(taipan_frontend_enum_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_enum_pipeline COMMAND taipan_frontend_enum_tests)
+    add_executable(taipan_frontend_integer_tests tests/integer.cpp)
+    target_link_libraries(taipan_frontend_integer_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_integer_pipeline COMMAND taipan_frontend_integer_tests)
+    add_executable(taipan_frontend_comparison_tests tests/comparison.cpp)
+    target_link_libraries(taipan_frontend_comparison_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_comparison_pipeline COMMAND taipan_frontend_comparison_tests)
+    add_executable(taipan_frontend_values_tests tests/values.cpp)
+    target_link_libraries(taipan_frontend_values_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_values_pipeline COMMAND taipan_frontend_values_tests)
+    add_executable(taipan_frontend_auto_tests tests/auto.cpp)
+    target_link_libraries(taipan_frontend_auto_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_auto_pipeline COMMAND taipan_frontend_auto_tests)
+    add_executable(taipan_frontend_tools_tests tests/tools.cpp)
+    target_link_libraries(taipan_frontend_tools_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_tools_pipeline COMMAND taipan_frontend_tools_tests)
+    add_executable(taipan_frontend_buffer_tests tests/buffer.cpp)
+    target_link_libraries(taipan_frontend_buffer_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_buffer_pipeline COMMAND taipan_frontend_buffer_tests)
+    add_executable(taipan_frontend_struct_tests tests/struct.cpp)
+    target_link_libraries(taipan_frontend_struct_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_struct_pipeline COMMAND taipan_frontend_struct_tests)
     add_executable(taipan_frontend_tests tests/frontend.cpp)
     target_link_libraries(taipan_frontend_tests PRIVATE taipan_frontend)
     add_test(NAME frontend_pipeline COMMAND taipan_frontend_tests)

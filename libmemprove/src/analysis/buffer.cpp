@@ -1,0 +1,282 @@
+#include "analysis/memory.hpp"
+
+#include <algorithm>
+#include <set>
+#include "taipan/support/diagnostic.hpp"
+
+namespace taipan {
+namespace {
+using Origins = std::set<std::size_t>;
+struct State {
+    std::vector<Origins> places;
+    std::vector<bool> readonly;
+    std::vector<Origins> aliases;
+    bool operator==(const State&) const = default;
+};
+struct Live {
+    std::vector<bool> places;
+    std::vector<bool> values;
+    bool operator==(const Live&) const = default;
+};
+std::vector<ValueId> operands(const TirValue& value) {
+    if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
+        auto result = task->arguments; result.push_back(task->executor); return result;
+    }
+    if (const auto* executor = std::get_if<TirExecutorCreate>(&value.kind))
+        return executor->workers ? std::vector<ValueId>{*executor->workers} : std::vector<ValueId>{};
+    if (const auto* binary = std::get_if<TirBinary>(&value.kind)) return {binary->lhs, binary->rhs};
+    if (const auto* unary = std::get_if<TirNegate>(&value.kind)) return {unary->operand};
+    if (const auto* unary = std::get_if<TirBitNot>(&value.kind)) return {unary->operand};
+    if (const auto* load = std::get_if<TirLoad>(&value.kind)) return {load->pointer};
+    if (const auto* array = std::get_if<TirArray>(&value.kind)) return array->elements;
+    if (const auto* index = std::get_if<TirArrayIndex>(&value.kind)) return {index->object, index->index};
+    if (const auto* update = std::get_if<TirArrayUpdate>(&value.kind)) return {update->object, update->index, update->value};
+    if (const auto* slice = std::get_if<TirSlice>(&value.kind)) {
+        std::vector<ValueId> result{slice->object};
+        for (const auto part : {slice->start, slice->stop, slice->step}) if (part) result.push_back(*part);
+        return result;
+    }
+    if (const auto* index = std::get_if<TirSliceIndex>(&value.kind)) return {index->object, index->index};
+    if (const auto* call = std::get_if<TirCall>(&value.kind)) return call->arguments;
+    if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) return call->arguments;
+    if (const auto* construct = std::get_if<TirConstruct>(&value.kind)) return construct->arguments;
+    if (const auto* construct = std::get_if<TirEnumConstruct>(&value.kind)) return construct->arguments;
+    if (const auto* tag = std::get_if<TirTag>(&value.kind)) return {tag->object};
+    if (const auto* field = std::get_if<TirEnumField>(&value.kind)) return {field->object};
+    if (const auto* field = std::get_if<TirField>(&value.kind)) return {field->object};
+    if (const auto* update = std::get_if<TirUpdateField>(&value.kind)) return {update->object, update->value};
+    if (const auto* receiver = std::get_if<TirReceiver>(&value.kind)) return {receiver->call};
+    return {};
+}
+void fresh(State& state, std::size_t destination) {
+    const auto previous = state.aliases[destination];
+    for (const auto other : previous) state.aliases[other].erase(destination);
+    state.aliases[destination] = {destination};
+}
+void reference(State& state, std::size_t destination, std::size_t source) {
+    if (destination == source) return;
+    const auto links = state.aliases[source];
+    fresh(state, destination);
+    for (const auto other : links) {
+        state.aliases[destination].insert(other);
+        state.aliases[other].insert(destination);
+    }
+}
+void carrier(State& state, const TirFunction& function, const TirInstruction& instruction, TypeId buffer) {
+    if (std::holds_alternative<TirStore>(instruction)) return;
+    if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+        if (function.places[assign->place.value].type == buffer)
+            reference(state, assign->place.value, function.places.size() + assign->value.value);
+    } else {
+        const auto id = std::get<ValueId>(instruction);
+        const auto& value = function.values[id.value];
+        if (value.type != buffer) return;
+        const auto destination = function.places.size() + id.value;
+        if (const auto* read = std::get_if<TirRead>(&value.kind)) reference(state, destination, read->place.value);
+        else fresh(state, destination);
+    }
+}
+}
+
+void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis) {
+    const auto buffer = tir.types.buffer();
+    const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
+    if (function.return_type != buffer
+        && std::none_of(function.values.begin(), function.values.end(), [&](const auto& v) {
+            const auto* call = std::get_if<TirBuiltinCall>(&v.kind);
+            return v.type == buffer || (call && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BufferRead
+                || call->builtin == BuiltinId::BufferWrite || call->builtin == BuiltinId::BufferLength));
+        })
+        && std::none_of(function.places.begin(), function.places.end(), [&](const auto& p) { return p.type == buffer; })) return;
+    const auto flow = analyze_control_flow(function);
+    const State empty{std::vector<Origins>(pc), std::vector<bool>(pc), std::vector<Origins>(pc + vc)};
+    auto entry = empty;
+    for (std::size_t i = 0; i < pc; ++i) {
+        const auto& place = function.places[i];
+        if (place.type != buffer || !place.parameter) continue;
+        if (function.parameter_access.size() != function.parameters.size())
+            throw DiagnosticError(DiagnosticKind::Internal, "missing Buffer parameter access contract", place.span);
+        entry.places[i].insert(vc + *place.parameter);
+        entry.readonly[i] = function.parameter_access.at(*place.parameter) != AccessMode::InOut;
+        entry.aliases[i].insert(i);
+    }
+    for (std::size_t i = 0; i < pc; ++i) for (std::size_t j = 0; j < pc; ++j)
+        if (function.places[i].type == buffer && function.places[i].parameter && entry.readonly[i]
+            && function.places[j].type == buffer && function.places[j].parameter && entry.readonly[j])
+            entry.aliases[i].insert(j);
+    std::vector<State> incoming(bc, empty), outgoing(bc, empty);
+    std::vector<Origins> values(vc);
+    std::vector<bool> readonly(vc);
+    bool changed;
+    auto transfer = [&](BlockId block, State state, bool record) {
+        for (const auto& instruction : function.blocks[block.value].instructions) {
+            if (std::holds_alternative<TirStore>(instruction)) continue;
+            carrier(state, function, instruction, buffer);
+            if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                if (function.places.at(assign->place.value).type != buffer) continue;
+                const auto* read = std::get_if<TirRead>(&function.values.at(assign->value.value).kind);
+                const bool same = read && read->place == assign->place;
+                state.places[assign->place.value] = values.at(assign->value.value);
+                if (!same) state.readonly[assign->place.value] = read != nullptr;
+                if (record && read && !same) {
+                    auto& aliases = analysis.places[assign->place.value].aliases;
+                    if (std::find(aliases.begin(), aliases.end(), read->place) == aliases.end()) aliases.push_back(read->place);
+                }
+            } else {
+                const auto id = std::get<ValueId>(instruction);
+                const auto& value = function.values.at(id.value);
+                if (value.type != buffer) continue;
+                Origins origin;
+                bool borrowed = false;
+                if (const auto* read = std::get_if<TirRead>(&value.kind)) {
+                    origin = state.places.at(read->place.value);
+                    borrowed = state.readonly.at(read->place.value);
+                } else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && call->builtin == BuiltinId::BufferCreate) origin.insert(id.value);
+                else if (std::holds_alternative<TirCall>(value.kind)) origin.insert(id.value);
+                else if (std::holds_alternative<TirField>(value.kind)) origin.insert(id.value);
+                else throw DiagnosticError(DiagnosticKind::Internal, "invalid Buffer value producer", value.span);
+                changed |= values[id.value] != origin || readonly[id.value] != borrowed;
+                values[id.value] = std::move(origin);
+                readonly[id.value] = borrowed;
+            }
+        }
+        return state;
+    };
+    do {
+        changed = false;
+        for (const auto block : flow.order) {
+            auto state = block == function.entry ? entry : empty;
+            if (block != function.entry) for (const auto predecessor : flow.predecessors[block.value]) {
+                for (std::size_t i = 0; i < pc; ++i) {
+                    state.places[i].insert(outgoing[predecessor.value].places[i].begin(), outgoing[predecessor.value].places[i].end());
+                    state.readonly[i] = state.readonly[i] || outgoing[predecessor.value].readonly[i];
+                }
+                for (std::size_t i = 0; i < pc + vc; ++i)
+                    state.aliases[i].insert(outgoing[predecessor.value].aliases[i].begin(), outgoing[predecessor.value].aliases[i].end());
+            }
+            incoming[block.value] = state;
+            state = transfer(block, std::move(state), false);
+            changed |= state != outgoing[block.value];
+            outgoing[block.value] = std::move(state);
+        }
+    } while (changed);
+    const Live dead{std::vector<bool>(pc), std::vector<bool>(vc)};
+    std::vector<Live> live_in(bc, dead), live_out(bc, dead);
+    std::vector<std::vector<Live>> after(bc);
+    auto backwards = [&](BlockId block, Live live, bool record) {
+        const auto& source = function.blocks[block.value];
+        if (const auto* returned = std::get_if<TirReturn>(&source.terminator)) {
+            if (returned->value) live.values[returned->value->value] = true;
+            if (returned->receiver) live.values[returned->receiver->value] = true;
+        } else if (const auto* branch = std::get_if<TirBranch>(&source.terminator)) live.values[branch->condition.value] = true;
+        if (record) after[block.value].resize(source.instructions.size());
+        for (std::size_t index = source.instructions.size(); index-- > 0;) {
+            if (record) after[block.value][index] = live;
+            const auto& instruction = source.instructions[index];
+            if (const auto* store = std::get_if<TirStore>(&instruction)) {
+                live.values[store->pointer.value] = true;
+                live.values[store->value.value] = true;
+            } else if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                live.places[assign->place.value] = false;
+                live.values[assign->value.value] = true;
+            } else {
+                const auto id = std::get<ValueId>(instruction);
+                live.values[id.value] = false;
+                const auto& value = function.values[id.value];
+                if (const auto* read = std::get_if<TirRead>(&value.kind)) live.places[read->place.value] = true;
+                for (const auto operand : operands(value)) live.values[operand.value] = true;
+            }
+        }
+        return live;
+    };
+    do {
+        changed = false;
+        for (auto it = flow.order.rbegin(); it != flow.order.rend(); ++it) {
+            auto live = dead;
+            for (const auto successor : flow.successors[it->value]) {
+                for (std::size_t i = 0; i < pc; ++i) live.places[i] = live.places[i] || live_in[successor.value].places[i];
+                for (std::size_t i = 0; i < vc; ++i) live.values[i] = live.values[i] || live_in[successor.value].values[i];
+            }
+            live_out[it->value] = live;
+            live = backwards(*it, std::move(live), false);
+            changed |= live != live_in[it->value];
+            live_in[it->value] = std::move(live);
+        }
+    } while (changed);
+    for (const auto block : flow.order) {
+        (void)backwards(block, live_out[block.value], true);
+        auto state = incoming[block.value];
+        const auto& source = function.blocks[block.value];
+        for (std::size_t index = 0; index < source.instructions.size(); ++index) {
+            const auto& instruction = source.instructions[index];
+            if (std::holds_alternative<TirStore>(instruction)) continue;
+            carrier(state, function, instruction, buffer);
+            if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                if (function.places.at(assign->place.value).type == buffer) {
+                    const auto* read = std::get_if<TirRead>(&function.values.at(assign->value.value).kind);
+                    state.places[assign->place.value] = values.at(assign->value.value);
+                    if (!read || read->place != assign->place) state.readonly[assign->place.value] = read != nullptr;
+                }
+                continue;
+            }
+            const auto id = std::get<ValueId>(instruction);
+            const auto& value = function.values[id.value];
+            std::vector<ValueId> arguments;
+            std::vector<bool> writes;
+            if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
+                arguments = call->arguments;
+                writes.resize(arguments.size());
+                switch (call->builtin) {
+                case BuiltinId::BufferCreate:
+                    if (arguments.size() != 1 || function.values.at(arguments[0].value).type != tir.types.i64() || value.type != buffer)
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Buffer construction", value.span);
+                    break;
+                case BuiltinId::BufferRead:
+                case BuiltinId::BufferWrite:
+                case BuiltinId::BufferLength: {
+                    const bool write = call->builtin == BuiltinId::BufferWrite;
+                    const auto count = write ? 3U : call->builtin == BuiltinId::BufferRead ? 2U : 1U;
+                    const auto result = write ? tir.types.void_type() : count == 2 ? tir.types.u32() : tir.types.i64();
+                    if (arguments.size() != count || value.type != result || function.values.at(arguments[0].value).type != buffer
+                        || (count > 1 && function.values.at(arguments[1].value).type != tir.types.i64())
+                        || (write && function.values.at(arguments[2].value).type != tir.types.u32()))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Buffer access", value.span);
+                    writes[0] = write;
+                    break;
+                }
+                default: break;
+                }
+            } else if (const auto* call = std::get_if<TirCall>(&value.kind)) {
+                arguments = call->arguments;
+                const auto& callee = tir.functions.at(call->function.value);
+                writes.resize(arguments.size());
+                for (std::size_t i = 0; i < arguments.size(); ++i)
+                    if (callee.parameters.at(i) == buffer) {
+                        if (callee.parameter_access.size() != callee.parameters.size())
+                            throw DiagnosticError(DiagnosticKind::Internal, "missing Buffer call access contract", value.span);
+                        writes[i] = callee.parameter_access[i] == AccessMode::InOut;
+                    }
+            }
+            for (std::size_t i = 0; i < arguments.size(); ++i) {
+                if (!writes[i]) continue;
+                const auto target = arguments[i];
+                if (readonly.at(target.value))
+                    throw DiagnosticError(DiagnosticKind::Semantic, "cannot mutate a read-only Buffer binding", value.span);
+                const auto* root = std::get_if<TirRead>(&function.values[target.value].kind);
+                if (root) analysis.places.at(root->place.value).mutability = BindingMutability::Mutable;
+                auto conflict = [&] { throw DiagnosticError(DiagnosticKind::Semantic, "Buffer mutation conflicts with a live read reference", value.span); };
+                for (std::size_t j = 0; j < arguments.size(); ++j)
+                    if (i != j && function.values[arguments[j].value].type == buffer && state.aliases[pc + target.value].contains(pc + arguments[j].value)) conflict();
+                const auto& live = after[block.value][index];
+                for (std::size_t j = 0; j < pc; ++j)
+                    if (live.places[j] && (!root || root->place.value != j) && state.aliases[pc + target.value].contains(j)) conflict();
+                for (std::size_t j = 0; j < vc; ++j)
+                    if (live.values[j] && j != target.value && function.values[j].type == buffer && state.aliases[pc + target.value].contains(pc + j)) conflict();
+            }
+        }
+        // Managed return dependencies are solved across all aggregate fields.
+        (void)transfer(block, incoming[block.value], true);
+    }
+}
+
+}

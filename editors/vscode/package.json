@@ -1,14 +1,36 @@
 {
   "name": "taipan",
   "displayName": "Taipan",
-  "description": "Language support for Taipan",
-  "version": "0.0.1",
+  "description": "Taipan language support, snippets and Hiss task integration for VS Code and VSCodium.",
+  "version": "0.2.0",
+  "publisher": "taipan-lang",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hunter2030ZeRo/taipan.git",
+    "directory": "editors/vscode"
+  },
   "engines": {
-    "vscode": "*"
+    "vscode": "^1.85.0"
   },
   "categories": [
     "Programming Languages"
   ],
+  "keywords": [
+    "taipan",
+    "syntax",
+    "hiss"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "prepackage": "npm test",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "4.0.0",
+    "vscode-oniguruma": "2.0.1",
+    "vscode-textmate": "9.3.2"
+  },
   "contributes": {
     "languages": [
       {
@@ -29,6 +51,69 @@
         "scopeName": "source.taipan",
         "path": "./syntaxes/taipan.tmLanguage.json"
       }
+    ],
+    "snippets": [
+      {
+        "language": "taipan",
+        "path": "./snippets/taipan.json"
+      }
+    ],
+    "configuration": {
+      "title": "Taipan",
+      "properties": {
+        "taipan.hiss.path": {
+          "type": "string",
+          "default": "hiss",
+          "scope": "machine-overridable",
+          "restricted": true,
+          "description": "Hiss executable used by the supplied task template. Use an executable path, without flags or shell quoting."
+        }
+      }
+    },
+    "problemMatchers": [
+      {
+        "name": "taipan",
+        "label": "Taipan compiler/frontend errors",
+        "owner": "taipan",
+        "source": "taipan",
+        "applyTo": "allDocuments",
+        "severity": "error",
+        "fileLocation": [
+          "autodetect",
+          "${cwd}"
+        ],
+        "pattern": {
+          "regexp": "^(.+):(\\d+):(\\d+): (?!warning\\[)(.+)$",
+          "file": 1,
+          "message": 4,
+          "location": 2
+        }
+      },
+      {
+        "name": "taipan-lint",
+        "label": "Taipan lint warnings",
+        "owner": "taipan",
+        "source": "taipan",
+        "applyTo": "allDocuments",
+        "severity": "warning",
+        "fileLocation": [
+          "autodetect",
+          "${cwd}"
+        ],
+        "pattern": {
+          "regexp": "^(.+):(\\d+):(\\d+): warning\\[([^\\]]+)\\]: (.+)$",
+          "file": 1,
+          "code": 4,
+          "message": 5,
+          "location": 2
+        }
+      }
     ]
+  },
+  "capabilities": {
+    "virtualWorkspaces": true,
+    "untrustedWorkspaces": {
+      "supported": true
+    }
   }
 }

@@ -1,4 +1,4 @@
-def main() -> i32:
+def main() -> None:
     greet()
     stop(True)
     stop(False)
@@ -9,7 +9,6 @@ def main() -> i32:
     nested(False, True)
     recurse(True)
     print(42)
-    return 0
 
 def greet() -> None:
     print("hello")

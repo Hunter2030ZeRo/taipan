@@ -1,0 +1,9 @@
+import c "stdio.h" as c
+
+@extern("C")
+def abs(value: i32) -> i32
+
+def main() -> None:
+    unsafe:
+        c.puts("Hello from C")
+        print(abs(-42))

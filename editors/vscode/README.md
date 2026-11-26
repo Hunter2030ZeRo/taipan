@@ -1,0 +1,100 @@
+# Taipan for VS Code and VSCodium
+
+`.tp` 파일의 구문 강조와 기본 편집, 코드 스니펫, Hiss 작업 템플릿을 제공한다.
+구문 강조와 스니펫은 Hiss·LLVM 설치 없이 동작한다. 같은 VSIX를 VS Code와
+VSCodium에 설치할 수 있으며 Marketplace나 Open VSX에 게시할 필요가 없다.
+
+## 설치
+
+두 편집기의 Extensions 메뉴에서 **Install from VSIX...**를 선택해
+`taipan-0.2.0.vsix`를 설치한다. 또는 다음 중 사용하는 편집기의 명령을 실행한다.
+
+```sh
+code --install-extension taipan-0.2.0.vsix
+codium --install-extension taipan-0.2.0.vsix
+```
+
+확장 ID는 기존과 같은 `taipan-lang.taipan`이다. `.tp` 파일을 열면 언어가
+**Taipan**으로 표시된다. 설치 파일은 로컬 배포용이며 레지스트리에 게시하지 않는다.
+
+## 편집 기능
+
+현재 Stage 0의 `struct`, `proto`, `enum`, `match/case`, `Optional[T]`, `[T]` 제네릭,
+`@follows(...)`와 메모리 계약 attribute, 모듈 import, 정수·실수·문자열·char,
+포인터와 `unsafe:` 문법을 강조한다. 주석 토글, 괄호·따옴표 짝 맞추기와
+블록 들여쓰기도 제공한다. 타입 이름 강조는 TextMate의 추정 규칙이며 심볼 분석이 아니다.
+
+Taipan 파일에서 다음 접두사를 입력한 뒤 **Insert Snippet**을 선택할 수 있다.
+Tab 키로 이름·타입·본문을 이동하며 수정한다.
+
+| 접두사 | 내용 |
+| --- | --- |
+| `tp-main` | `None`을 명시한 진입 함수 |
+| `tp-def` | 매개변수와 반환형을 명시한 함수 |
+| `tp-struct` | 구조체와 필드 |
+| `tp-proto` | 프로토콜 메서드 요구사항 |
+| `tp-follows` | `@follows(...)` 구조체 |
+| `tp-test` | `@test`와 assert |
+| `tp-generic` | `[T]` 제네릭 함수 |
+| `tp-for` | range 반복문 |
+| `tp-if` | 조건 분기 |
+
+## Hiss 작업
+
+1. Taipan 프로젝트 폴더를 연다.
+2. 이 확장의 [templates/tasks.json](templates/tasks.json)을 프로젝트의
+   `.vscode/tasks.json`으로 복사하거나 기존 tasks 목록에 병합한다.
+3. Hiss가 PATH에 없으면 Settings의 **Taipan: Hiss Path**를 실행 파일의
+   절대 경로로 설정한다. Taipan 저장소 자체에서는 예를 들어
+   `/home/사용자/taipan/build/hiss/hiss`를 지정한다. 경로에는 인자나 따옴표를 넣지 않는다.
+4. 실행할 `.tp` 파일을 저장하고 활성화한 뒤 **Tasks: Run Task**에서 Hiss 작업을 고른다.
+   **Tasks: Run Build Task**는 기본 Hiss build 작업을 실행한다.
+
+템플릿에는 `build`, `run`, `check`, `test`, `fmt --check`, `lint`가 있다.
+`build/run`은 진입 파일을, `test`는 `@test` 함수가 있는 파일을 선택한다.
+현재 Hiss는 입력 파일이 필요하므로 프로젝트나 진입 파일을 자동으로 추측하지 않는다.
+`fmt --check`는 변경 사항을 보여주고 파일을 수정하지 않는다. 실제 포맷을 적용할 때는
+템플릿에서 `--check`를 제거하거나 터미널에서 `hiss fmt 경로.tp`를 실행한다.
+
+작업은 현재 **저장된 파일**을 대상으로 Hiss를 별도 프로세스로 호출한다.
+쉘 명령 문자열을 만들지 않으므로 공백·세미콜론이 포함된 파일 경로도 개별 인자로 전달한다.
+Hiss의 기존 규칙대로 `taipanc`와 `taipan-tools`를 탐색한다. 필요하면 작업의 args에
+`--compiler`, `--tools`, `--module-path`, `-I` 등을 추가한다.
+`build/run`의 기본 출력은 소스와 같은 위치에서 `.tp`를 제거한 경로다.
+작업 템플릿은 자동으로 설치하거나 실행하지 않으며 편집기의 Workspace Trust 규칙을 따른다.
+
+컴파일·프런트엔드 오류와 `warning[TP1001]` 등의 lint 경고는 **Problems**에
+파일·줄·메시지로 표시한다. 현재 CLI 열 번호는 UTF-8 바이트 기준이므로 Unicode
+코드의 잘못된 열을 표시하지 않도록 줄 위치까지만 연결한다. 저장 시 자동 검사,
+자동완성, 정의 이동, 이름 변경, Test Explorer, 디버거 연결은 아직 구현하지 않았다.
+Hiss의 실행 파일 생성은 현재 native Linux x86_64 ELF 범위다. 확장의 Windows 경로
+처리 테스트가 Windows용 Taipan 컴파일러 지원을 의미하지는 않는다.
+
+## 개발과 검증
+
+개발·패키징 도구에는 Node.js 22 이상이 필요하다.
+
+```sh
+cd editors/vscode
+npm ci
+npm test
+npm run package
+```
+
+TextMate·Oniguruma를 통한 실제 토큰 강조와 contribution/작업/진단 계약을 검사한다.
+저장소의 `build/hiss/hiss`, `build/compiler/taipanc`, `build/frontend/taipan-tools`가
+있으면 스니펫 기본 코드와 작업 템플릿을 실제 Hiss로 실행하는 검사도 진행한다.
+도구가 없으면 해당 실행 검사 두 개를 건너뛰며 결과에 명시한다. 다른 빌드 트리는
+`TAIPAN_REPO_ROOT`로 저장소 루트를 지정할 수 있다.
+
+`npm run package`는 먼저 테스트를 실행한다. 테스트·개발 의존성은 VSIX에 포함하지 않는다.
+별도 프로필에서 편집기를 실행해 검토할 수 있다.
+
+```sh
+code --new-window --extensionDevelopmentPath "$PWD"
+codium --new-window --extensionDevelopmentPath "$PWD"
+```
+
+후속 구현 경계는 [DEVELOPING.md](DEVELOPING.md)에 정리했다.
+기반은 [공식 contribution API](https://code.visualstudio.com/api/references/contribution-points)와
+[Tasks](https://code.visualstudio.com/docs/debugtest/tasks)를 따른다.

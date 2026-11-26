@@ -12,11 +12,52 @@ enum TaipanPrintKind {
     TAIPAN_PRINT_I64,
     TAIPAN_PRINT_U32,
     TAIPAN_PRINT_BOOL,
-    TAIPAN_PRINT_STRING
+    TAIPAN_PRINT_STRING,
+    TAIPAN_PRINT_F32,
+    TAIPAN_PRINT_F64,
+    TAIPAN_PRINT_U64,
+    TAIPAN_PRINT_CHAR
 };
 
 /* Scalars use scalar; strings use data and their exact byte length. */
-void __taipan_print(uint32_t kind, int64_t scalar, const char *data, size_t len);
+void __taipan_print(uint32_t kind, uint64_t scalar, const char *data, size_t len);
+uint32_t __taipan_char_from_int(uint64_t bits, uint32_t is_signed, uint64_t source_offset);
+uint32_t __taipan_char_from_str(const char *data, int64_t bytes, uint64_t source_offset);
+void *__taipan_str_from_char(uint32_t point);
+int64_t __taipan_parse_int(const char *text, int64_t bytes, int64_t base, uint64_t offset);
+double __taipan_parse_float(const char *text, int64_t bytes, uint64_t offset);
+void __taipan_builtin_empty(uint64_t source_offset);
+void __taipan_int_check(uint32_t failed, uint64_t source_offset);
+uint64_t __taipan_array_index(uint64_t bits, uint32_t width, uint32_t is_signed, uint64_t length, uint64_t source_offset);
+struct taipan_slice_bounds;
+void __taipan_slice_normalize(struct taipan_slice_bounds* result, int64_t length, int64_t start,
+    int64_t stop, int64_t step, uint32_t flags, uint64_t source_offset);
+uint64_t __taipan_slice_index(uint64_t bits, uint32_t width, uint32_t is_signed, uint64_t length, uint64_t source_offset);
+uint64_t __taipan_int_binary(uint64_t lhs, uint64_t rhs, uint32_t width, uint32_t is_signed, uint32_t operation, uint64_t source_offset);
+uint64_t __taipan_int_convert(uint64_t bits, uint32_t from_width, uint32_t from_signed, uint32_t to_width, uint32_t to_signed, uint64_t source_offset);
+uint64_t __taipan_int_from_float(double value, uint32_t width, uint32_t is_signed, uint64_t source_offset);
+double __taipan_int_ratio(uint64_t lhs, uint64_t rhs, uint32_t width, uint32_t is_signed, uint64_t source_offset);
+void __taipan_check_range_step(int64_t step);
+void __taipan_assert(uint32_t condition, uint64_t source_offset);
+double __taipan_int_true_divide(int64_t lhs, int64_t rhs, uint64_t source_offset);
+int64_t __taipan_int_floor(int64_t lhs, int64_t rhs, uint32_t width, uint32_t remainder, uint64_t source_offset);
+void __taipan_check_shift(int64_t count, uint32_t width, uint64_t source_offset);
+void *__taipan_buffer_alloc(int64_t size);
+void __taipan_buffer_free(void *data);
+uint32_t __taipan_buffer_read(const void *data, int64_t size, int64_t index);
+void __taipan_buffer_write(void *data, int64_t size, int64_t index, uint32_t value);
+void __taipan_str_free(void *data);
+int64_t __taipan_str_bytes(const void *data);
+int64_t __taipan_str_len(const char *data, int64_t bytes);
+int32_t __taipan_str_compare(const char *a, int64_t na, const char *b, int64_t nb);
+void *__taipan_str_concat(const char *a, int64_t na, const char *b, int64_t nb);
+void *__taipan_str_repeat(const char *data, int64_t bytes, int64_t count);
+void *__taipan_str_index(const char *data, int64_t bytes, int64_t index);
+void *__taipan_str_slice(const char *data, int64_t bytes, int64_t start, int64_t stop, int64_t step, uint32_t present);
+int64_t __taipan_str_find(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop);
+void *__taipan_str_replace(const char *data, int64_t bytes, const char *old, int64_t nold, const char *next, int64_t nnext, int64_t count);
+void *__taipan_str_strip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);
+void *__taipan_str_case(const char *data, int64_t bytes, uint32_t upper);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,118 @@
+struct Point:
+    x: i32
+
+def identity[T](value: T) -> T:
+    return value
+
+@no_alloc
+def tail[T](values: Slice[T]) -> Slice[T]:
+    return values[1:]
+
+@no_alloc
+def pick(first: Slice[i32], second: Slice[i32], flag: bool) -> Slice[i32]:
+    if flag:
+        return first
+    return second[::-1]
+
+@no_alloc
+def recurse(values: Slice[i32], count: i64) -> Slice[i32]:
+    if count > 0:
+        return recurse(values, count - 1)
+    return values
+
+def bound() -> i64:
+    print("bound")
+    return 1
+
+def make(seed: i32) -> Array[i32, 3]:
+    print("make")
+    return [seed, 2, 3]
+
+@no_alloc
+def get[T](values: Slice[T], index: i64) -> T:
+    return values[index]
+
+def audit(seed: i32) -> None:
+    values: Array[i32, 4] = [seed, 20, 30, 40]
+    part: Slice[i32] = values[1:3]
+    previous: auto = part
+    values[1] = 90
+    values = [1, 2, 3, 4]
+    assert(part[0] == 20)
+    assert(previous[-1] == 30)
+    part = values[:]
+    assert(part[1] == 2)
+    assert(previous[0] == 20)
+    forwarded: auto = identity(tail(values[:]))
+    assert(forwarded[0] == 2)
+    assert(get[i32](forwarded, -1) == 4)
+    assert(recurse(forwarded, 3)[0] == 2)
+    assert(pick(previous, part, True)[0] == 20)
+    assert(pick(previous, part, False)[0] == 4)
+    original: auto = values[:]
+    unsafe:
+        pointer: auto = &values
+        *pointer = [5, 6, 7, 8]
+    assert(original[0] == 1)
+    assert(values[0] == 5)
+    reversed: auto = part[::-1]
+    assert(len(reversed) == 4)
+    assert(reversed[0] == 4)
+    assert(reversed[-1] == 1)
+    alternating: auto = reversed[1::2]
+    assert(len(alternating) == 2)
+    assert(alternating[0] == 3)
+    assert(alternating[1] == 1)
+    assert(len(part[100:200]) == 0)
+    assert(len(part[-100:100]) == 4)
+    assert(len(part[:-1:-1]) == 0)
+    assert(len(part[::-9223372036854775808]) == 1)
+    empty: Array[i32, 0] = []
+    assert(len(empty[:]) == 0)
+    assert(len(empty[::-1]) == 0)
+    for item in empty[:]:
+        assert(False)
+    else:
+        assert(True)
+    total: i32 = 0
+    count: i64 = 0
+    for item in original:
+        total = total + item
+        original = original[1:]
+        count = count + 1
+    else:
+        count = count + 10
+    assert(total == 10)
+    assert(count == 14)
+    for item in part:
+        if item == 1:
+            continue
+        break
+    else:
+        assert(False)
+    floats: Array[f32, 2] = [1.5, 2.5]
+    assert(tail(floats[:])[0] == f32(2.5))
+    booleans: auto = [True, False]
+    assert(get(booleans[:], 0))
+    points: auto = [Point(seed), Point(2)]
+    old_points: auto = points[:]
+    points[0].x = 9
+    assert(old_points[0].x == seed)
+    matrix: Array[Array[i32, 2], 2] = [[seed, 2], [3, 4]]
+    old_matrix: auto = matrix[:]
+    matrix[0][0] = 10
+    assert(old_matrix[0][0] == seed)
+    constructed: auto = make(seed)[bound():]
+    assert(constructed[0] == 2)
+    assert(len(constructed) == 2)
+    keep: auto = values[:]
+    for i in range(100000):
+        assert(keep[0] > 0)
+        values[0] = i32(i % 100 + 1)
+        current: auto = values[:]
+        keep = current
+    assert(keep[0] == 100)
+
+def main() -> None:
+    audit(10)
+    print("slices passed")

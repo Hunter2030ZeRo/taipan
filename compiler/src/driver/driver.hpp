@@ -4,11 +4,21 @@
 #include <string_view>
 #include <filesystem>
 #include <vector>
+#include "taipan/imports.hpp"
 
 namespace taipan {
 
 enum class OutputKind { Check, Llvm, Object, Memory, Executable };
-[[nodiscard]] std::string compile(std::string_view source, OutputKind output);
+struct CompileOptions : ImportOptions {
+    std::vector<std::string> library_paths, libraries, objects;
+    std::vector<std::string> module_paths;
+    std::filesystem::path output_path;
+    unsigned threads{}; // zero: automatically bounded by available hardware
+    bool thin_lto{};
+    bool time_report{};
+};
+[[nodiscard]] std::string compile(std::string_view source, OutputKind output,
+                                  std::string_view test = {}, const CompileOptions& options = {});
 
 struct ElfLinkConfig {
     std::string emulation;
@@ -22,6 +32,7 @@ struct ElfLinkConfig {
 };
 
 [[nodiscard]] ElfLinkConfig native_elf_link_config();
+[[nodiscard]] std::string native_build_inputs(std::string_view source = {}, const CompileOptions& options = {});
 
 struct LinkResult {
     int retCode;
@@ -31,7 +42,8 @@ struct LinkResult {
 [[nodiscard]] LinkResult build_executable(
     std::string_view source, 
     const std::filesystem::path& output, 
-    const ElfLinkConfig& config
+    const ElfLinkConfig& config,
+    std::string_view test = {}, const CompileOptions& options = {}
 );
 
 }

@@ -1,0 +1,38 @@
+proto Describable:
+    def describe(self) -> str
+
+@follows(Describable)
+struct Point:
+    x: i64
+    def describe(self) -> str:
+        return "Point"
+
+struct Pair[T]:
+    first: T
+    second: T
+    def get(self) -> T:
+        return self.first
+
+enum Outcome[T, E]:
+    Success(value: T)
+    Failure(error: E)
+
+def identity[T](value: T) -> T:
+    return value
+
+def describe[T: Describable](value: T) -> str:
+    return value.describe()
+
+def main() -> None:
+    integer: i32 = identity(10)
+    print(integer)
+    pair: auto = Pair(1, 2)
+    print(pair.get())
+    print(identity[str]("generic" + " string"))
+    print(describe(Point(3)))
+    result: Outcome[i64, str] = Outcome.Success(42)
+    match result:
+        case Outcome.Success(value):
+            print(value)
+        case Outcome.Failure(error):
+            print(error)

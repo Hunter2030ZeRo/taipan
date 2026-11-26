@@ -1,0 +1,174 @@
+proto Describable:
+    def describe(self) -> str
+
+@follows(Describable)
+struct Point:
+    x: i64
+    def describe(self) -> str:
+        return "Point"
+    def write(self, value: i64) -> None:
+        unsafe:
+            pointer: auto = &self.x
+            store(pointer, value)
+    def read(self) -> i64:
+        unsafe:
+            pointer: auto = &self.x
+            return *pointer
+    def write_indirect(self, value: i64) -> None:
+        unsafe:
+            pointer: auto = &self.x
+            indirect: auto = &pointer
+            deep_store(indirect, value)
+    def rebind(self) -> None:
+        unsafe:
+            pointer: auto = &self.x
+            rebind_local(pointer)
+
+struct Pair[T]:
+    first: T
+    second: T
+    def get(self) -> T:
+        return self.first
+    def set(self, value: T) -> None:
+        self.first = value
+
+enum Outcome[T, E]:
+    Success(value: T)
+    Failure(error: E)
+    Empty
+
+def identity[T](value: T) -> T:
+    return value
+
+def describe[T: Describable](value: T) -> str:
+    return value.describe()
+
+def store[T](pointer: T*, value: T) -> None:
+    unsafe:
+        *pointer = value
+
+def load[T](pointer: T*) -> T:
+    unsafe:
+        return *pointer
+
+def forward(pointer: i64*) -> i64*:
+    return pointer
+
+def deep_store[T](pointer: T**, value: T) -> None:
+    unsafe:
+        **pointer = value
+
+def rebind_local(pointer: i64*) -> None:
+    local: i64 = 0
+    unsafe:
+        indirect: auto = &pointer
+        *indirect = &local
+        assert(*pointer == 0)
+
+def deref_pointer(pointer: i64**) -> i64*:
+    unsafe:
+        return *pointer
+
+def return_indirect(pointer: i64*) -> i64*:
+    unsafe:
+        indirect: auto = &pointer
+        return deref_pointer(indirect)
+
+def recurse[T](value: T, count: i64) -> T:
+    if count > 0:
+        return recurse(value, count - 1)
+    return value
+
+def repeat[T](value: T, count: i64) -> T:
+    for i in range(count):
+        if i > 0:
+            value = identity(value)
+    return value
+
+def contents[T](result: Outcome[T, i64]) -> Optional[T]:
+    match result:
+        case Outcome.Success(value):
+            return value
+        case Outcome.Failure(error):
+            return None
+        case Outcome.Empty:
+            return None
+
+def audit() -> i64:
+    number: i32 = identity(10)
+    assert(number == 10)
+    assert(identity[i32](number) == 10)
+    assert(recurse(number, 3) == 10)
+    pair: auto = Pair(1, 2)
+    saved_pair: auto = pair
+    pair.set(7)
+    assert(pair.get() == 7)
+    assert(saved_pair.get() == 1)
+    named: auto = Pair[i32](second=number, first=2)
+    assert(named.first == 2)
+    nested: auto = Pair[Pair[i64]](pair, saved_pair)
+    assert(nested.first.first == 7)
+    point: auto = Point(3)
+    original: auto = point
+    assert(describe(point) == "Point")
+    point.write(9)
+    assert(point.read() == 9)
+    assert(original.read() == 3)
+    point.write_indirect(17)
+    point.rebind()
+    assert(point.read() == 17)
+    value: i64 = 10
+    previous: auto = value
+    unsafe:
+        pointer: i64* = &value
+        alias: auto = identity(pointer)
+        indirect: i64** = &pointer
+        store(*indirect, 40)
+        store(forward(alias), load(pointer) + 2)
+        assert(*pointer == 42)
+        value = 43
+        assert(**indirect == 43)
+        assert(load(return_indirect(pointer)) == 43)
+    assert(value == 43)
+    assert(previous == 10)
+    for i in range(3):
+        unsafe:
+            pointer: auto = &value
+            *pointer = *pointer + i
+    assert(value == 46)
+    for i in range(20):
+        text: auto = repeat(identity("a" + "b"), 3)
+        old: auto = text
+        text = identity("c" + "d")
+        assert(old == "ab")
+        assert(text == "cd")
+        result: Outcome[str, i64] = Outcome.Success(text)
+        optional_text: auto = contents(result)
+        if optional_text is not None:
+            assert(optional_text == "cd")
+        match result:
+            case Outcome.Success(contents):
+                assert(contents == "cd")
+            case Outcome.Failure(error):
+                assert(False)
+            case Outcome.Empty:
+                assert(False)
+    empty: Outcome[i64, str] = Outcome.Empty
+    match empty:
+        case Outcome.Success(contents):
+            assert(False)
+        case Outcome.Failure(error):
+            assert(False)
+        case Outcome.Empty:
+            assert(True)
+    optional: Optional[i64] = identity(1)
+    if optional is not None:
+        assert(optional == 1)
+    return 42
+
+@test
+def generic_and_pointer_paths() -> None:
+    assert(audit() == 42)
+
+def main() -> None:
+    print(audit())

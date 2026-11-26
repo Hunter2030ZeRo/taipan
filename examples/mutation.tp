@@ -1,0 +1,13 @@
+struct Counter:
+    value: i32
+    def advance(self) -> None:
+        self.value = self.value + 1
+
+def main() -> None:
+    counter: Counter = Counter(1)
+    saved: Counter = counter
+    counter.advance()
+    print(counter.value)
+    print(saved.value)
+    counter.value = 10
+    print(counter.value)

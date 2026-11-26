@@ -1,0 +1,18 @@
+def main() -> None:
+    values: Array[i32, 4] = [3, -2, 7, 1]
+    print(abs(values[1]))
+    print(min(values))
+    print(max(3, 8, 2))
+    print(sum(values[::-1], 10))
+    print(all(values))
+    print(any(values))
+    print(int(3.75))
+    print(float(3))
+    print(int("0x2a", base=0))
+    print(int("１２３"))
+    print(float("1_250.5e-1"))
+    print(bool("Taipan"))
+    print(ord("가"))
+    print(chr(44032))
+    bytes: Buffer = Buffer(4)
+    print(len(bytes))

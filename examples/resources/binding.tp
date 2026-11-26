@@ -1,0 +1,47 @@
+import c "native.h" as native
+
+@reads(handle)
+@noescape(handle)
+@no_alloc
+@extern("C")
+def tp_resource_read(handle: native.TpResource*) -> i32
+
+@read_write(handle)
+@noescape(handle)
+@no_alloc
+@extern("C")
+def tp_resource_write(handle: native.TpResource*, value: i32) -> None
+
+@writes(handle)
+@noescape(handle)
+@no_alloc
+@extern("C")
+def tp_resource_reset(handle: native.TpResource*, value: i32) -> None
+
+proto Readable:
+    def read(self) -> i32
+
+@resource(release_buffer)
+@follows(Readable)
+struct NativeBuffer:
+    handle: native.TpResource*
+    tag: i32
+    def read(self) -> i32:
+        unsafe:
+            return tp_resource_read(self.handle)
+    def add(self, value: i32) -> None:
+        unsafe:
+            tp_resource_write(self.handle, value)
+    def reset(self, value: i32) -> None:
+        unsafe:
+            tp_resource_reset(self.handle, value)
+
+def release_buffer(value: NativeBuffer) -> None:
+    unsafe:
+        native.tp_resource_destroy(value.handle, value.tag)
+
+def create(value: i32) -> NativeBuffer:
+    unsafe:
+        handle: auto = native.tp_resource_create(value)
+        assert(native.tp_resource_valid(handle))
+        return NativeBuffer(handle, value)

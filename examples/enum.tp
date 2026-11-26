@@ -1,0 +1,31 @@
+enum Message:
+    Text(value: str)
+    Number(value: i64)
+    Closed
+
+def show(message: Message) -> None:
+    match message:
+        case Message.Text(value):
+            print(value)
+        case Message.Number(value):
+            print(value)
+        case Message.Closed:
+            print("closed")
+
+def increment(value: Optional[i64]) -> Optional[i64]:
+    if value is None:
+        return None
+    return value + 1
+
+def main() -> None:
+    show(Message.Text("hello" + " enum"))
+    show(Message.Number(42))
+    show(Message.Closed)
+    result: auto = increment(10)
+    if result is not None:
+        print(result)
+    match increment(None):
+        case None:
+            print("absent")
+        case value:
+            print(value)

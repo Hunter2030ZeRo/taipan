@@ -1,0 +1,93 @@
+def truth(a: bool, b: bool) -> None:
+    print(a and b)
+    print(a or b)
+    print(not a)
+
+def mark(label: i32, value: bool) -> bool:
+    print(label)
+    return value
+
+def pair(a: bool, b: bool) -> bool:
+    return a == b
+
+def choose(a: bool, b: bool, c: bool) -> i32:
+    if mark(100, a):
+        return 1
+    elif mark(101, b):
+        return 2
+    elif mark(102, c):
+        return 3
+    else:
+        return 4
+
+def update(a: bool, b: bool) -> i32:
+    value: i32 = 30
+    saved: i32 = value
+    if a and b:
+        value = 10
+    elif a or b:
+        value = 20
+    print(saved)
+    return value
+
+def nested(a: bool, b: bool, c: bool) -> i32:
+    if a:
+        if b:
+            value: i32 = 1
+            return value
+        elif c:
+            value: i32 = 2
+            return value
+        else:
+            value: i32 = 3
+            return value
+    elif b:
+        value: i32 = 4
+        return value
+    else:
+        value: i32 = 5
+        return value
+
+def no_else(a: bool, b: bool) -> bool:
+    if a:
+        return not b
+    elif b:
+        return a or b
+    return a and b
+
+def main() -> None:
+    truth(False, False)
+    truth(False, True)
+    truth(True, False)
+    truth(True, True)
+    print(False and True or True)
+    print(True or False and False)
+    print(not False and False)
+    print(not not True)
+    x: i32 = 2
+    y: i32 = 3
+    print(not x < y)
+    print(not (x < y and y > 0))
+    print(mark(10, False) and mark(99, True))
+    print(mark(11, True) and mark(12, False))
+    print(mark(13, True) or mark(99, False))
+    print(mark(14, False) or mark(15, True))
+    print((mark(16, False) or mark(17, True)) and mark(18, True))
+    print(pair(mark(19, False) and mark(99, True), mark(20, False)))
+    print((mark(21, False) or mark(22, True)) == mark(23, True))
+    print(choose(True, True, True))
+    print(choose(False, True, True))
+    print(choose(False, False, True))
+    print(choose(False, False, False))
+    print(update(True, True))
+    print(update(True, False))
+    print(update(False, False))
+    print(nested(True, True, True))
+    print(nested(True, False, True))
+    print(nested(True, False, False))
+    print(nested(False, True, False))
+    print(nested(False, False, True))
+    print(no_else(True, True))
+    print(no_else(True, False))
+    print(no_else(False, True))
+    print(no_else(False, False))

@@ -1,0 +1,142 @@
+def accumulate(limit: i32) -> i32:
+    i: i32 = 0
+    saved: i32 = i
+    total: i32 = 0
+    while i < limit:
+        total = total + i
+        i = i + 1
+    print(saved)
+    return total
+
+def nested(limit: i32) -> i32:
+    i: i32 = 0
+    total: i32 = 0
+    while i < limit:
+        j: i32 = 0
+        while j < i:
+            total = total + 1
+            j = j + 1
+        i = i + 1
+    return total
+
+def branch_loop(limit: i32) -> i32:
+    i: i32 = 0
+    total: i32 = 0
+    while i < limit:
+        if i < 2:
+            total = total + 1
+        elif i < 4:
+            total = total + 10
+        else:
+            total = total + 100
+        i = i + 1
+    return total
+
+def early(limit: i32) -> i32:
+    i: i32 = 0
+    while i < limit:
+        if i == 2:
+            return i
+        i = i + 1
+    return -1
+
+def body_returns(flag: bool) -> i32:
+    while flag:
+        if not flag:
+            return 1
+        else:
+            return 2
+    return 3
+
+def probe(value: i32) -> bool:
+    print(value)
+    return value < 2
+
+def gate() -> bool:
+    print(99)
+    return True
+
+def condition_loop() -> None:
+    i: i32 = 0
+    while probe(i) and gate():
+        print("body")
+        i = i + 1
+    print(i)
+
+def bool_loop(flag: bool) -> None:
+    saved: bool = flag
+    while flag:
+        flag = False
+    print(saved)
+    print(flag)
+
+def wide(start: i64) -> i64:
+    remaining: i64 = 3
+    while remaining > 0:
+        start = start + 1
+        remaining = remaining - 1
+    return start
+
+def unsigned(start: u32) -> u32:
+    while start < 4294967295:
+        start = start + 1
+    return start
+
+def snapshots() -> None:
+    a: i32 = 0
+    b: i32 = a
+    while a < 3:
+        saved: i32 = a
+        b = saved
+        a = a + 1
+        print(saved)
+    print(a)
+    print(b)
+
+def sequential() -> i32:
+    i: i32 = 0
+    while i < 2:
+        i = i + 1
+    while i < 4:
+        i = i + 1
+    return i
+
+def local_snapshots(limit: i32) -> i32:
+    i: i32 = 0
+    total: i32 = 0
+    while i < limit:
+        value: i32 = i
+        alias: i32 = value
+        value = value + 1
+        total = total + alias + value
+        i = i + 1
+    return total
+
+def main() -> None:
+    print(accumulate(0))
+    print(accumulate(1))
+    print(accumulate(10))
+    print(accumulate(1000))
+    print(nested(0))
+    print(nested(3))
+    print(nested(5))
+    print(branch_loop(0))
+    print(branch_loop(1))
+    print(branch_loop(4))
+    print(branch_loop(6))
+    print(early(0))
+    print(early(2))
+    print(early(3))
+    print(body_returns(True))
+    print(body_returns(False))
+    condition_loop()
+    bool_loop(True)
+    bool_loop(False)
+    print(wide(9223372036854775804))
+    print(unsigned(4294967293))
+    snapshots()
+    print(sequential())
+    print(local_snapshots(3))
+    while False:
+        print("skipped")
+    print("done")

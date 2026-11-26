@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <string>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -18,13 +20,30 @@ enum class TypeKind {
   I32,
   I64,
   U32,
+  I8, U8, I16, U16, U64,
   Bool,
+  Char,
+  F32,
+  F64,
+  String,
+  Buffer,
   Function,
+  Range,
+  Struct,
+  Enum,
+  Optional,
+  NoneValue,
+  Pointer,
+  Opaque,
+  Array,
+  Slice,
+  Executor,
+  Task,
+  Proto,
   Void,
 
   // 이후 추가
   // Generic,
-  // Slice,
   // Pointer,
 };
 
@@ -32,6 +51,11 @@ struct Type {
   TypeKind kind;
   std::vector<TypeId> parameters{};
   std::optional<TypeId> result{};
+  std::string nominal_name{};
+  std::vector<std::uint32_t> variant_sizes{};
+  std::optional<std::uint64_t> array_length{};
+  bool resource{};
+  std::optional<AstFunctionId> releaser{};
 
   auto operator<=>(const Type &) const = default;
 };
@@ -44,8 +68,17 @@ public:
     i64_ = add(Type{TypeKind::I64});
     u32_ = add(Type{TypeKind::U32});
     bool_ = add(Type{TypeKind::Bool});
+    char_ = add(Type{TypeKind::Char});
+    buffer_ = add(Type{TypeKind::Buffer});
     void_ = add(Type{TypeKind::Void});
     string_literal_ = add(Type{TypeKind::StringLiteral});
+    f32_ = add(Type{TypeKind::F32});
+    f64_ = add(Type{TypeKind::F64});
+    string_ = add(Type{TypeKind::String});
+    none_ = add(Type{TypeKind::NoneValue});
+    i8_ = add(Type{TypeKind::I8}); u8_ = add(Type{TypeKind::U8});
+    i16_ = add(Type{TypeKind::I16}); u16_ = add(Type{TypeKind::U16}); u64_ = add(Type{TypeKind::U64});
+    executor_ = add(Type{TypeKind::Executor});
   }
 
   [[nodiscard]]
@@ -77,6 +110,83 @@ public:
   TypeId boolean() const noexcept {
     return bool_;
   }
+  TypeId character() const noexcept { return char_; }
+  TypeId buffer() const noexcept { return buffer_; }
+  TypeId f32() const noexcept { return f32_; }
+  TypeId f64() const noexcept { return f64_; }
+  TypeId string() const noexcept { return string_; }
+  TypeId none() const noexcept { return none_; }
+  TypeId i8() const noexcept { return i8_; }
+  TypeId u8() const noexcept { return u8_; }
+  TypeId i16() const noexcept { return i16_; }
+  TypeId u16() const noexcept { return u16_; }
+  TypeId u64() const noexcept { return u64_; }
+  TypeId executor() const noexcept { return executor_; }
+  TypeId task_type(TypeId result) {
+    const Type value{TypeKind::Task, {}, result, "Task[" + std::string(name(result)) + "]"};
+    for (std::size_t i = 0; i < types_.size(); ++i)
+      if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(value);
+  }
+  bool is_scoped_handle(TypeId id) const {
+    return get(id).kind == TypeKind::Executor || get(id).kind == TypeKind::Task;
+  }
+  std::optional<TypeId> named_integer(std::string_view name) const {
+    for (const auto id : {i8_, u8_, i16_, u16_, i32_, u32_, i64_, u64_}) if (this->name(id) == name) return id;
+    return {};
+  }
+  unsigned integer_width(TypeId id) const {
+    switch (get(id).kind) {
+    case TypeKind::I8: case TypeKind::U8: return 8;
+    case TypeKind::I16: case TypeKind::U16: return 16;
+    case TypeKind::I32: case TypeKind::U32: return 32;
+    case TypeKind::I64: case TypeKind::U64: return 64;
+    default: return 0;
+    }
+  }
+  bool integer_signed(TypeId id) const {
+    return id == i8_ || id == i16_ || id == i32_ || id == i64_;
+  }
+  TypeId pointer_type(TypeId element) {
+    const Type value{TypeKind::Pointer, {element}, {}, std::string(name(element)) + "*"};
+    for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(value);
+  }
+  bool is_float(TypeId id) const { return id == f32_ || id == f64_; }
+  TypeId slice_type(TypeId element) {
+    const Type value{TypeKind::Slice, {element}, {}, "Slice[" + std::string(name(element)) + "]"};
+    for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(value);
+  }
+  TypeId array_type(TypeId element, std::uint64_t length) {
+    Type value{TypeKind::Array, {element}, {}, "Array[" + std::string(name(element)) + "," + std::to_string(length) + "]"};
+    value.array_length = length;
+    for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(std::move(value));
+  }
+  bool is_numeric(TypeId id) const { return is_integer(id) || is_float(id); }
+  bool is_resource(TypeId id) const {
+    return contains_resource(id, false);
+  }
+  bool has_mutable_resource(TypeId id) const {
+    return contains_resource(id, true);
+  }
+  bool is_sum(TypeId id) const { return get(id).kind == TypeKind::Enum || get(id).kind == TypeKind::Optional; }
+  std::uint32_t variant_offset(TypeId id, std::uint32_t variant) const {
+    std::uint32_t offset = 0;
+    for (std::uint32_t i = 0; i < variant; ++i) offset += get(id).variant_sizes.at(i);
+    return offset;
+  }
+  TypeId optional_type(TypeId element) {
+    if (get(element).kind == TypeKind::Optional || element == none_) return element;
+    const Type value{TypeKind::Optional, {element}, {}, "Optional[" + std::string(name(element)) + "]", {0, 1}};
+    for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(value);
+  }
+  void set_variants(TypeId id, std::vector<TypeId> fields, std::vector<std::uint32_t> sizes) {
+    get_mutable(id).parameters = std::move(fields);
+    get_mutable(id).variant_sizes = std::move(sizes);
+  }
 
   [[nodiscard]]
   TypeId void_type() const noexcept {
@@ -104,11 +214,38 @@ public:
 
     case TypeKind::U32:
       return "u32";
+    case TypeKind::I8: return "i8";
+    case TypeKind::U8: return "u8";
+    case TypeKind::I16: return "i16";
+    case TypeKind::U16: return "u16";
+    case TypeKind::U64: return "u64";
 
     case TypeKind::Bool:
       return "bool";
+    case TypeKind::Char: return "char";
+    case TypeKind::Buffer:
+      return "Buffer";
+    case TypeKind::F32: return "f32";
+    case TypeKind::F64: return "f64";
+    case TypeKind::String: return "str";
+    case TypeKind::NoneValue: return "None";
     case TypeKind::Function:
       return "function";
+    case TypeKind::Range:
+      return "<range>";
+    case TypeKind::Executor:
+      return "Executor";
+    case TypeKind::Task:
+      return get(id).nominal_name;
+    case TypeKind::Struct:
+    case TypeKind::Proto:
+    case TypeKind::Enum:
+    case TypeKind::Optional:
+    case TypeKind::Pointer:
+    case TypeKind::Opaque:
+    case TypeKind::Array:
+    case TypeKind::Slice:
+      return get(id).nominal_name;
     case TypeKind::Void:
       return "None";
     }
@@ -122,6 +259,7 @@ public:
     case TypeKind::I32:
     case TypeKind::I64:
     case TypeKind::U32:
+    case TypeKind::I8: case TypeKind::U8: case TypeKind::I16: case TypeKind::U16: case TypeKind::U64:
       return true;
 
     default:
@@ -139,7 +277,52 @@ public:
     return add(type);
   }
 
+  TypeId range_type(TypeId element) {
+    const Type type{TypeKind::Range, {element}};
+    for (std::size_t i = 0; i < types_.size(); ++i)
+      if (types_[i] == type) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(type);
+  }
+  TypeId nominal_type(TypeKind kind, std::string name) {
+    return add(Type{kind, {}, {}, std::move(name)});
+  }
+  void set_fields(TypeId type, std::vector<TypeId> fields) {
+    types_.at(type.value).parameters = std::move(fields);
+  }
+  void mark_resource(TypeId id) { get_mutable(id).resource = true; }
+  void set_releaser(TypeId id, AstFunctionId function) { get_mutable(id).releaser = function; }
+  std::size_t size() const { return types_.size(); }
+  bool is_copy_value(TypeId id) const {
+    std::vector<unsigned> state(types_.size());
+    std::function<bool(TypeId)> visit = [&](TypeId value) {
+      if (is_numeric(value) || value == boolean() || value == character() || value == none_ || get(value).kind == TypeKind::Pointer || get(value).kind == TypeKind::Slice) return true;
+      const auto& type = get(value);
+      if (type.resource) return false;
+      if ((type.kind != TypeKind::Struct && type.kind != TypeKind::Array && !is_sum(value)) || state[value.value] == 1) return false;
+      if (state[value.value] == 2) return true;
+      state[value.value] = 1;
+      for (const auto field : type.parameters)
+        if (!visit(field)) return false;
+      state[value.value] = 2;
+      return true;
+    };
+    return visit(id);
+  }
 private:
+  bool contains_resource(TypeId id, bool mutable_only) const {
+    std::vector<bool> visited(types_.size());
+    std::function<bool(TypeId)> visit = [&](TypeId current) {
+      const auto& value = get(current);
+      if (current == buffer_ || value.resource || (!mutable_only && current == string_)) return true;
+      if (visited[current.value]) return false;
+      visited[current.value] = true;
+      if (value.kind == TypeKind::Struct || value.kind == TypeKind::Enum || value.kind == TypeKind::Optional)
+        for (const auto field : value.parameters) if (visit(field)) return true;
+      return false;
+    };
+    return visit(id);
+  }
+  Type& get_mutable(TypeId id) { return types_.at(id.value); }
   TypeId add(Type type) {
     TypeId id{static_cast<std::uint32_t>(types_.size())};
 
@@ -155,7 +338,13 @@ private:
   TypeId i64_{};
   TypeId u32_{};
   TypeId bool_{};
+  TypeId char_{};
+  TypeId buffer_{};
   TypeId void_{};
+  TypeId f32_{}, f64_{}, string_{};
+  TypeId none_{};
+  TypeId i8_{}, u8_{}, i16_{}, u16_{}, u64_{};
+  TypeId executor_{};
 };
 
 } // namespace taipan

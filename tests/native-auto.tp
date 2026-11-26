@@ -1,0 +1,51 @@
+struct Point:
+    x: i32
+    def value(self) -> i32:
+        return self.x
+    def bump(self) -> None:
+        self.x = self.x + 1
+
+def small() -> i32:
+    return 42
+
+def make() -> Buffer:
+    data: auto = Buffer(2)
+    data.write(0, 65)
+    return data
+
+def main() -> None:
+    number: auto = 1 + 2 * 3
+    saved: auto = number
+    number = 9
+    print(saved)
+    print(number)
+    typed: auto = small()
+    typed = typed + 1
+    print(typed)
+    flag: auto = saved < number and not False
+    print(flag)
+    point: auto = Point(10)
+    old: auto = point
+    point.bump()
+    field: auto = point.value()
+    print(old.x)
+    print(field)
+    data: auto = make()
+    reference: auto = data
+    data = Buffer(1)
+    data.write(0, 66)
+    byte: auto = reference.read(0)
+    print(byte)
+    print(data.read(0))
+    size: auto = reference.length()
+    print(size)
+    total: auto = 0
+    for i in range(3):
+        term: auto = i
+        total = total + term
+    print(total)
+
+@test
+def inferred_test() -> None:
+    value: auto = small()
+    assert(value == 42)

@@ -1,6 +1,6 @@
-def main() -> i32:
+def main() -> None:
     x: i32 = add(20, 22)
-    return x
+    print(x)
 
 def add(a: i32, b: i32) -> i32:
     return a + b

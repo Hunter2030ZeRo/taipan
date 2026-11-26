@@ -1,0 +1,670 @@
+#include "ir/tir.hpp"
+
+#include "taipan/support/diagnostic.hpp"
+#include <functional>
+#include <map>
+#include <deque>
+#include <algorithm>
+#include <limits>
+
+namespace taipan {
+
+TirControlFlow analyze_control_flow(const TirFunction& function) {
+  const auto count = function.blocks.size();
+  if (count == 0 || function.entry.value >= count) {
+    throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR CFG entry", {});
+  }
+  TirControlFlow flow;
+  flow.predecessors.resize(count);
+  flow.successors.resize(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto& block = function.blocks[i];
+    if (block.id.value != i) {
+      throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR block identity", {});
+    }
+    auto edge = [&](BlockId target) {
+      if (target.value >= count) {
+        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR branch target", {});
+      }
+      flow.successors[i].push_back(target);
+      flow.predecessors[target.value].push_back(block.id);
+    };
+    if (const auto* jump = std::get_if<TirJump>(&block.terminator)) {
+      edge(jump->target);
+    } else if (const auto* branch = std::get_if<TirBranch>(&block.terminator)) {
+      edge(branch->yes);
+      edge(branch->no);
+    }
+  }
+  if (!flow.predecessors[function.entry.value].empty()) {
+    throw DiagnosticError(DiagnosticKind::Internal, "TIR entry has predecessors", {});
+  }
+  std::vector<bool> reachable(count);
+  std::deque<BlockId> pending{function.entry};
+  while (!pending.empty()) {
+    const auto id = pending.front();
+    pending.pop_front();
+    if (reachable[id.value]) continue;
+    reachable[id.value] = true;
+    for (const auto next : flow.successors[id.value]) pending.push_back(next);
+  }
+  std::vector<std::size_t> incoming(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!reachable[i]) {
+      throw DiagnosticError(DiagnosticKind::Internal, "unreachable TIR block", {});
+    }
+    incoming[i] = flow.predecessors[i].size();
+    if (incoming[i] == 0) pending.push_back(BlockId{static_cast<std::uint32_t>(i)});
+  }
+  while (!pending.empty()) {
+    const auto id = pending.front();
+    pending.pop_front();
+    flow.order.push_back(id);
+    for (const auto next : flow.successors[id.value]) {
+      if (--incoming[next.value] == 0) pending.push_back(next);
+    }
+  }
+  if (flow.order.size() != count) {
+    flow.order.clear();
+    std::vector<bool> visited(count);
+    std::vector<std::pair<BlockId, std::size_t>> stack{{function.entry, 0}};
+    visited[function.entry.value] = true;
+    while (!stack.empty()) {
+      const auto id = stack.back().first;
+      auto &next = stack.back().second;
+      if (next == flow.successors[id.value].size()) {
+        flow.order.push_back(id);
+        stack.pop_back();
+      } else {
+        const auto target = flow.successors[id.value][next++];
+        if (!visited[target.value]) {
+          visited[target.value] = true;
+          stack.emplace_back(target, 0);
+        }
+      }
+    }
+    std::reverse(flow.order.begin(), flow.order.end());
+  }
+  return flow;
+}
+
+Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
+  Tir tir{semantics.types, {}};
+  std::uint32_t next_symbol = 0;
+  for (const auto &[id, local] : semantics.variables) {
+    if (local.symbol.value >= next_symbol) next_symbol = local.symbol.value + 1;
+  }
+  for (const auto &info : semantics.functions) {
+    for (const auto &parameter : info.parameters) {
+      if (parameter.symbol.value >= next_symbol)
+        next_symbol = parameter.symbol.value + 1;
+    }
+  }
+  for (const auto& [id, arms] : semantics.matches)
+    for (const auto& arm : arms) for (const auto& binding : arm.bindings)
+      next_symbol = std::max(next_symbol, binding.variable.symbol.value + 1);
+  for (const auto &info : semantics.functions) {
+    const auto &source = ast.function(info.id);
+    TirFunction function;
+    function.id = info.id;
+    function.name = source.owner ? ast.structure(*source.owner).name + "." + source.name : source.name;
+    function.return_type = info.return_type;
+    function.entry = BlockId{0};
+    function.no_alloc = info.no_alloc;
+    function.inline_hint = info.inline_hint;
+    function.mutates_receiver = info.mutates_receiver;
+    function.foreign_contracts = info.foreign_contracts;
+    function.foreign = source.foreign;
+    function.blocks.push_back({BlockId{0}, {}, TirReturn{}});
+    std::optional<BlockId> current = function.entry;
+    auto new_block = [&] {
+      const BlockId id{static_cast<std::uint32_t>(function.blocks.size())};
+      function.blocks.push_back({id, {}, TirReturn{}});
+      return id;
+    };
+    std::map<SymbolId, PlaceId> places;
+    for (std::size_t i = 0; i < info.parameters.size(); ++i) {
+      const auto &parameter = info.parameters[i];
+      places.emplace(parameter.symbol, PlaceId{static_cast<std::uint32_t>(
+                                           function.places.size())});
+      function.places.push_back(
+          {parameter.symbol, parameter.type, i, source.parameters.at(i).span});
+      function.parameters.push_back(parameter.type);
+      function.parameter_access.push_back(parameter.access);
+    }
+    if (function.foreign) {
+      function.places.clear();
+      function.blocks.clear();
+      tir.functions.push_back(std::move(function));
+      continue;
+    }
+    struct CleanupScope {
+      bool bindings;
+      std::vector<ValueId> values;
+      std::vector<PlaceId> places;
+      std::vector<ValueId> tasks{};
+      std::vector<ValueId> executors{};
+    };
+    std::vector<CleanupScope> scopes{{true, {}, {}}};
+    auto cleanup_to = [&](std::size_t depth) {
+      if (!current) return;
+      auto& block = function.blocks.at(current->value);
+      for (std::size_t i = scopes.size(); i > depth; --i) {
+        const auto& scope = scopes[i - 1];
+        if (scope.values.empty() && scope.places.empty() && scope.tasks.empty() && scope.executors.empty()) continue;
+        block.cleanups.push_back({block.instructions.size(),
+            {scope.values.rbegin(), scope.values.rend()},
+            {scope.places.rbegin(), scope.places.rend()},
+            {scope.tasks.rbegin(), scope.tasks.rend()},
+            {scope.executors.rbegin(), scope.executors.rend()}});
+      }
+    };
+    auto end_scope = [&] {
+      cleanup_to(scopes.size() - 1);
+      scopes.pop_back();
+    };
+    auto local_place = [&](TirPlace local, bool binding = true) {
+      const PlaceId place{static_cast<std::uint32_t>(function.places.size())};
+      function.places.push_back(local);
+      if (tir.types.is_resource(local.type)) {
+        auto scope = scopes.rbegin();
+        if (binding) while (!scope->bindings) ++scope;
+        scope->places.push_back(place);
+      }
+      return place;
+    };
+    auto emit_value = [&](TirValueKind kind, TypeId type, Span span) {
+      const ValueId result{static_cast<std::uint32_t>(function.values.size())};
+      function.values.push_back({std::move(kind), type, span});
+      function.blocks.at(current->value).instructions.push_back(result);
+      if (tir.types.is_resource(type)) scopes.back().values.push_back(result);
+      if (std::holds_alternative<TirTaskCreate>(function.values.back().kind)
+          || std::holds_alternative<TirExecutorCreate>(function.values.back().kind)) {
+        auto scope = scopes.rbegin();
+        while (!scope->bindings) ++scope;
+        if (std::holds_alternative<TirTaskCreate>(function.values.back().kind)) scope->tasks.push_back(result);
+        else scope->executors.push_back(result);
+      }
+      return result;
+    };
+    auto write_place = [&](const FieldPlaceInfo& target, ValueId value, Span span) {
+      const auto place = places.at(target.root);
+      const auto storage_type = function.places.at(place.value).type;
+      const bool optional_receiver = tir.types.get(storage_type).kind == TypeKind::Optional && storage_type != target.type;
+      if (!target.fields.empty()) {
+        auto root = emit_value(TirRead{place}, storage_type, span);
+        if (optional_receiver) root = emit_value(TirEnumField{root, 0}, target.type, span);
+        std::function<ValueId(ValueId, TypeId, std::size_t)> update = [&](ValueId object, TypeId type, std::size_t depth) {
+          const auto index = target.fields[depth];
+          auto replacement = value;
+          if (depth + 1 < target.fields.size()) {
+            const auto child_type = tir.types.get(type).parameters.at(index);
+            const auto child = emit_value(TirField{object, index}, child_type, span);
+            replacement = update(child, child_type, depth + 1);
+          }
+          return emit_value(TirUpdateField{object, replacement, index}, type, span);
+        };
+        value = update(root, target.type, 0);
+      }
+      if (optional_receiver) value = emit_value(TirEnumConstruct{1, {value}}, storage_type, span);
+      function.blocks.at(current->value).instructions.push_back(TirAssign{place, value, span});
+    };
+    auto return_value = [&](std::optional<ValueId> value, Span span) {
+      std::optional<ValueId> receiver;
+      if (function.mutates_receiver)
+        receiver = emit_value(TirRead{places.at(info.parameters.front().symbol)}, info.parameters.front().type, span);
+      function.blocks.at(current->value).terminator = TirReturn{value, receiver};
+    };
+    std::function<ValueId(AstExprId)> expression = [&](AstExprId id) {
+      const auto &expr = ast.expr(id);
+      const auto &resolved = semantics.expressions.at(id);
+      auto finish = [&](ValueId result) {
+        if (const auto promotion = semantics.optional_promotions.find(id); promotion != semantics.optional_promotions.end()) {
+          const bool none = resolved.type == tir.types.none();
+          return emit_value(TirEnumConstruct{none ? 0u : 1u, none ? std::vector<ValueId>{} : std::vector<ValueId>{result}}, promotion->second, expr.span);
+        }
+        return result;
+      };
+      TirValueKind kind;
+      if (const auto executor = semantics.executors.find(id); executor != semantics.executors.end()) {
+        kind = TirExecutorCreate{executor->second.mode,
+            executor->second.workers ? std::optional{expression(*executor->second.workers)} : std::nullopt};
+      } else if (const auto task = semantics.tasks.find(id); task != semantics.tasks.end()) {
+        std::vector<ValueId> arguments;
+        for (const auto argument : task->second.arguments) arguments.push_back(expression(argument));
+        const auto executor = expression(task->second.executor);
+        kind = TirTaskCreate{task->second.function, std::move(arguments), executor};
+      } else if (std::holds_alternative<AstAddressExpr>(expr.kind)) {
+        const auto& target = semantics.addresses.at(id);
+        kind = TirAddress{places.at(target.root), target.fields};
+      } else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&expr.kind)) {
+        kind = TirLoad{expression(pointer->operand)};
+      } else if (const auto constructor = semantics.enum_constructors.find(id); constructor != semantics.enum_constructors.end()) {
+        std::vector<ValueId> arguments;
+        if (const auto* call = std::get_if<AstCallExpr>(&expr.kind))
+          for (const auto arg : call->arguments) arguments.push_back(expression(arg));
+        kind = TirEnumConstruct{constructor->second.variant, std::move(arguments)};
+      } else if (std::holds_alternative<AstNoneExpr>(expr.kind)) kind = TirNone{};
+      else if (const auto* test = std::get_if<AstIsNoneExpr>(&expr.kind)) {
+        const auto operand = expression(test->operand);
+        const auto operand_type = function.values.at(operand.value).type;
+        if (tir.types.get(operand_type).kind == TypeKind::Optional) {
+          const auto tag = emit_value(TirTag{operand}, tir.types.u32(), expr.span);
+          const auto zero = emit_value(TirInteger{0}, tir.types.u32(), expr.span);
+          kind = TirBinary{test->negated ? BinaryOp::NotEqual : BinaryOp::Equal, tag, zero};
+        } else kind = TirBool{(operand_type == tir.types.none()) != test->negated};
+      } else if (const auto *value = std::get_if<AstIntegerExpr>(&expr.kind)) {
+        if (tir.types.is_float(semantics.expressions.at(id).type)) kind = TirFloat{value->text};
+        else kind = TirInteger{semantics.integer_literals.at(id)};
+      } else if (const auto *value = std::get_if<AstCharExpr>(&expr.kind))
+        kind = TirChar{value->value};
+      else if (const auto *value = std::get_if<AstStringExpr>(&expr.kind))
+        kind = TirStringLiteral{value->value};
+      else if (const auto* value = std::get_if<AstFloatExpr>(&expr.kind))
+        kind = TirFloat{value->text};
+      else if (const auto* value = std::get_if<AstNegateExpr>(&expr.kind))
+        kind = TirNegate{expression(value->operand)};
+      else if (const auto* value = std::get_if<AstBitNotExpr>(&expr.kind))
+        kind = TirBitNot{expression(value->operand)};
+      else if (const auto* array = std::get_if<AstArrayExpr>(&expr.kind)) {
+        std::vector<ValueId> elements;
+        for (const auto value : array->elements) elements.push_back(expression(value));
+        kind = TirArray{std::move(elements)};
+      } else if (const auto* value = std::get_if<AstIndexExpr>(&expr.kind)) {
+        const auto object = expression(value->object), index = expression(value->index);
+        if (tir.types.get(function.values.at(object.value).type).kind == TypeKind::Slice) kind = TirSliceIndex{object, index};
+        else if (tir.types.get(function.values.at(object.value).type).kind == TypeKind::Array) kind = TirArrayIndex{object, index};
+        else kind = TirBuiltinCall{BuiltinId::StringIndex, {object, index}};
+      }
+      else if (const auto* value = std::get_if<AstSliceExpr>(&expr.kind)) {
+        if (tir.types.get(resolved.type).kind == TypeKind::Slice) {
+          const auto object = expression(value->object);
+          const auto start = value->start ? std::optional{expression(*value->start)} : std::nullopt;
+          const auto stop = value->stop ? std::optional{expression(*value->stop)} : std::nullopt;
+          const auto step = value->step ? std::optional{expression(*value->step)} : std::nullopt;
+          kind = TirSlice{object, start, stop, step};
+        } else {
+          std::vector<ValueId> arguments{expression(value->object)};
+          std::int64_t flags = 0;
+          unsigned bit = 1;
+          for (const auto item : {value->start, value->stop, value->step}) {
+            if (item) { flags |= bit; arguments.push_back(expression(*item)); }
+            else arguments.push_back(emit_value(TirInteger{0}, tir.types.i64(), expr.span));
+            bit <<= 1;
+          }
+          arguments.push_back(emit_value(TirInteger{flags}, tir.types.u32(), expr.span));
+          kind = TirBuiltinCall{BuiltinId::StringSlice, std::move(arguments)};
+        }
+      }
+      else if (const auto *value = std::get_if<AstBoolExpr>(&expr.kind))
+        kind = TirBool{value->value};
+      else if (std::holds_alternative<AstNameExpr>(expr.kind) &&
+               resolved.symbol) {
+        const auto place = places.at(*resolved.symbol);
+        if (const auto narrow = semantics.narrowed_reads.find(id); narrow != semantics.narrowed_reads.end()) {
+          const auto original = emit_value(TirRead{place}, narrow->second, expr.span);
+          if (resolved.type == tir.types.none()) kind = TirNone{};
+          else kind = TirEnumField{original, 0};
+        } else kind = TirRead{place};
+      }
+      else if (const auto* value = std::get_if<AstMemberExpr>(&expr.kind))
+        kind = TirField{expression(value->object), resolved.field.value()};
+      else if (const auto *value = std::get_if<AstNotExpr>(&expr.kind)) {
+        const auto operand = expression(value->operand);
+        const auto zero = emit_value(TirBool{false}, tir.types.boolean(), expr.span);
+        kind = TirBinary{BinaryOp::Equal, operand, zero};
+      } else if (const auto *value = std::get_if<AstBinaryExpr>(&expr.kind);
+                 value && (value->op == BinaryOp::And || value->op == BinaryOp::Or)) {
+        const auto lhs = expression(value->lhs);
+        const auto source_block = *current;
+        const auto rhs_block = new_block();
+        const auto short_block = new_block();
+        const auto merge = new_block();
+        const PlaceId result{static_cast<std::uint32_t>(function.places.size())};
+        function.places.push_back(
+            {SymbolId{next_symbol++}, tir.types.boolean(), {}, expr.span});
+        const bool conjunction = value->op == BinaryOp::And;
+        function.blocks.at(source_block.value).terminator = TirBranch{
+            lhs, conjunction ? rhs_block : short_block,
+            conjunction ? short_block : rhs_block};
+        current = short_block;
+        function.blocks.at(current->value).instructions.push_back(
+            TirAssign{result, lhs, expr.span});
+        function.blocks.at(current->value).terminator = TirJump{merge};
+        current = rhs_block;
+        const auto rhs = expression(value->rhs);
+        function.blocks.at(current->value).instructions.push_back(
+            TirAssign{result, rhs, expr.span});
+        function.blocks.at(current->value).terminator = TirJump{merge};
+        current = merge;
+        kind = TirRead{result};
+      } else if (const auto *value = std::get_if<AstBinaryExpr>(&expr.kind)) {
+        const auto lhs = expression(value->lhs);
+        const auto rhs = expression(value->rhs);
+        if (resolved.builtin) kind = TirBuiltinCall{*resolved.builtin, {lhs, rhs}};
+        else kind = TirBinary{value->op, lhs, rhs};
+      } else if (const auto *value = std::get_if<AstCallExpr>(&expr.kind)) {
+        const auto &callee = semantics.expressions.at(value->callee);
+        std::vector<ValueId> arguments;
+        if (callee.receiver_call)
+          arguments.push_back(expression(std::get<AstMemberExpr>(ast.expr(value->callee).kind).object));
+        for (const auto argument : value->arguments)
+          arguments.push_back(expression(argument));
+        if (callee.constructor)
+          kind = TirConstruct{std::move(arguments), semantics.constructors.at(id).fields};
+        else if (callee.builtin)
+          kind = TirBuiltinCall{*callee.builtin, std::move(arguments)};
+        else
+          kind = TirCall{callee.function.value(), std::move(arguments)};
+        if (const auto target = semantics.receiver_writes.find(id); target != semantics.receiver_writes.end()) {
+          const auto result = emit_value(std::move(kind), resolved.type, expr.span);
+          const auto receiver_type = semantics.functions.at(callee.function->value).parameters.front().type;
+          const auto receiver = emit_value(TirReceiver{result}, receiver_type, expr.span);
+          write_place(target->second, receiver, expr.span);
+          return finish(result);
+        }
+      } else {
+        throw DiagnosticError(DiagnosticKind::Internal,
+                              "function value used outside direct call",
+                              expr.span);
+      }
+      return finish(emit_value(std::move(kind), resolved.type, expr.span));
+    };
+    struct LoopTargets {
+      std::function<BlockId()> continue_to;
+      std::function<BlockId()> break_to;
+      std::size_t cleanup_depth;
+    };
+    std::vector<LoopTargets> loops;
+    auto assign_place = [&](PlaceId place, ValueId value, Span span) {
+      function.blocks.at(current->value).instructions.push_back(TirAssign{place, value, span});
+    };
+    auto jump = [&](BlockId target) {
+      function.blocks.at(current->value).terminator = TirJump{target};
+    };
+    std::function<void(const std::vector<AstStmtId>&)> statements = [&](const auto& body) {
+      scopes.push_back({true, {}, {}});
+      for (const auto id : body) {
+        // Full-statement temporaries must not pin replaced resources until
+        // function exit. Named bindings belong to the surrounding block.
+        scopes.push_back({false, {}, {}});
+        const auto &stmt = ast.stmt(id);
+        if (const auto* region = std::get_if<AstUnsafeStmt>(&stmt.kind)) {
+          statements(region->body);
+        } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
+          const auto pointer = expression(store->pointer);
+          const auto value = expression(store->value);
+          function.blocks.at(current->value).instructions.push_back(TirStore{pointer, value, stmt.span});
+        } else if (const auto *variable = std::get_if<AstVariableStmt>(&stmt.kind)) {
+          const auto &local = semantics.variables.at(id);
+          const auto value = expression(variable->initializer);
+          const auto place = local_place({local.symbol, local.type, {}, stmt.span});
+          places.emplace(local.symbol, place);
+          function.blocks.at(current->value).instructions.push_back(TirAssign{place, value, stmt.span});
+        } else if (const auto *assign = std::get_if<AstAssignStmt>(&stmt.kind)) {
+          const auto &local = semantics.assignments.at(id);
+          const auto value = expression(assign->value);
+          function.blocks.at(current->value).instructions.push_back(
+              TirAssign{places.at(local.symbol), value, stmt.span});
+        } else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&stmt.kind)) {
+          auto value = expression(assign->value);
+          if (const auto indexed = semantics.array_assignments.find(id); indexed != semantics.array_assignments.end()) {
+            const auto& path = indexed->second;
+            const auto root = expression(path.root);
+            std::function<ValueId(ValueId, std::size_t)> update = [&](ValueId object, std::size_t depth) {
+              const auto& projection = path.projections[depth];
+              const auto index = projection.index ? std::optional{expression(*projection.index)} : std::nullopt;
+              const auto object_type = function.values.at(object.value).type;
+              auto child = value;
+              if (depth + 1 < path.projections.size()) {
+                const auto previous = index ? emit_value(TirArrayIndex{object, *index}, projection.type, projection.span)
+                    : emit_value(TirField{object, projection.field}, projection.type, projection.span);
+                child = update(previous, depth + 1);
+              }
+              return index ? emit_value(TirArrayUpdate{object, *index, child}, object_type, projection.span)
+                  : emit_value(TirUpdateField{object, child, projection.field}, object_type, projection.span);
+            };
+            value = update(root, 0);
+          }
+          write_place(semantics.field_assignments.at(id), value, stmt.span);
+        } else if (const auto *expr = std::get_if<AstExprStmt>(&stmt.kind)) {
+          (void)expression(expr->value);
+        } else if (const auto* branch = std::get_if<AstIfStmt>(&stmt.kind)) {
+          scopes.push_back({false, {}, {}});
+          const auto condition = expression(branch->condition);
+          end_scope();
+          const auto source_block = *current;
+          const auto yes = new_block();
+          const auto no = new_block();
+          function.blocks.at(source_block.value).terminator = TirBranch{condition, yes, no};
+          current = yes;
+          statements(branch->yes);
+          const auto yes_exit = current;
+          current = no;
+          statements(branch->no);
+          const auto no_exit = current;
+          current.reset();
+          if (yes_exit || no_exit) {
+            const auto merge = new_block();
+            if (yes_exit) function.blocks.at(yes_exit->value).terminator = TirJump{merge};
+            if (no_exit) function.blocks.at(no_exit->value).terminator = TirJump{merge};
+            current = merge;
+          }
+        } else if (const auto* match = std::get_if<AstMatchStmt>(&stmt.kind)) {
+          const auto object = expression(match->value);
+          const auto object_type = function.values.at(object.value).type;
+          std::optional<BlockId> merge;
+          const auto& arms = semantics.matches.at(id);
+          for (std::size_t i = 0; i < arms.size(); ++i) {
+            const auto& arm = arms[i];
+            std::optional<BlockId> next;
+            if (arm.tag && i + 1 < arms.size()) {
+              ValueId condition;
+              if (tir.types.is_sum(object_type)) {
+                const auto tag = emit_value(TirTag{object}, tir.types.u32(), stmt.span);
+                const auto expected = emit_value(TirInteger{*arm.tag}, tir.types.u32(), stmt.span);
+                condition = emit_value(TirBinary{BinaryOp::Equal, tag, expected}, tir.types.boolean(), stmt.span);
+              } else {
+                const auto expected = emit_value(TirBool{*arm.tag != 0}, tir.types.boolean(), stmt.span);
+                condition = emit_value(TirBinary{BinaryOp::Equal, object, expected}, tir.types.boolean(), stmt.span);
+              }
+              const auto entry = new_block();
+              next = new_block();
+              function.blocks.at(current->value).terminator = TirBranch{condition, entry, *next};
+              current = entry;
+            }
+            scopes.push_back({true, {}, {}});
+            for (const auto& binding : arm.bindings) {
+              const auto place = local_place({binding.variable.symbol, binding.variable.type, {}, binding.span});
+              places.emplace(binding.variable.symbol, place);
+              const auto value = binding.field ? emit_value(TirEnumField{object, *binding.field}, binding.variable.type, binding.span) : object;
+              assign_place(place, value, binding.span);
+            }
+            statements(match->arms[i].body);
+            end_scope();
+            if (current) {
+              if (!merge) merge = new_block();
+              jump(*merge);
+            }
+            current = next;
+          }
+          current = merge;
+        } else if (const auto *loop = std::get_if<AstWhileStmt>(&stmt.kind)) {
+          const auto header = new_block();
+          function.blocks.at(current->value).terminator = TirJump{header};
+          current = header;
+          scopes.push_back({false, {}, {}});
+          const auto condition = expression(loop->condition);
+          end_scope();
+          const auto condition_exit = *current;
+          const auto body = new_block();
+          const auto exit = new_block();
+          function.blocks.at(condition_exit.value).terminator = TirBranch{condition, body, exit};
+          std::optional<BlockId> broken;
+          loops.push_back({[&] { return header; }, [&] {
+            if (!broken) broken = new_block();
+            return *broken;
+          }, scopes.size()});
+          current = body;
+          statements(loop->body);
+          if (current) function.blocks.at(current->value).terminator = TirJump{header};
+          loops.pop_back();
+          current = exit;
+          statements(loop->otherwise);
+          if (broken) {
+            if (current) jump(*broken);
+            current = broken;
+          }
+        } else if (const auto *loop = std::get_if<AstForStmt>(&stmt.kind)) {
+          if (const auto array = semantics.array_iterations.find(loop->iterable); array != semantics.array_iterations.end()) {
+            const auto saved = expression(loop->iterable);
+            const auto element = tir.types.get(array->second).parameters.front();
+            const auto span = ast.expr(loop->iterable).span;
+            const auto zero = emit_value(TirInteger{0}, tir.types.i64(), span);
+            const bool slice = tir.types.get(array->second).kind == TypeKind::Slice;
+            const auto length = slice ? emit_value(TirBuiltinCall{BuiltinId::Length, {saved}}, tir.types.i64(), span)
+                : emit_value(TirInteger{*tir.types.get(array->second).array_length}, tir.types.i64(), span);
+            const PlaceId counter{static_cast<std::uint32_t>(function.places.size())};
+            function.places.push_back({SymbolId{next_symbol++}, tir.types.i64(), {}, span});
+            assign_place(counter, zero, span);
+            PlaceId target;
+            if (const auto local = semantics.variables.find(id); local != semantics.variables.end()) {
+              target = local_place({local->second.symbol, element, {}, stmt.span}, false);
+              places.emplace(local->second.symbol, target);
+            } else target = places.at(semantics.assignments.at(id).symbol);
+            const auto header = new_block(), body_entry = new_block(), exhausted = new_block();
+            jump(header);
+            current = header;
+            const auto index = emit_value(TirRead{counter}, tir.types.i64(), span);
+            const auto condition = emit_value(TirBinary{BinaryOp::Less, index, length}, tir.types.boolean(), span);
+            function.blocks.at(current->value).terminator = TirBranch{condition, body_entry, exhausted};
+            std::optional<BlockId> advance, broken;
+            auto advance_to = [&] { if (!advance) advance = new_block(); return *advance; };
+            loops.push_back({advance_to, [&] { if (!broken) broken = new_block(); return *broken; }, scopes.size()});
+            current = body_entry;
+            assign_place(target, slice ? emit_value(TirSliceIndex{saved, index}, element, span)
+                : emit_value(TirArrayIndex{saved, index}, element, span), stmt.span);
+            statements(loop->body);
+            if (current) jump(advance_to());
+            loops.pop_back();
+            if (advance) {
+              current = advance;
+              const auto previous = emit_value(TirRead{counter}, tir.types.i64(), span);
+              const auto one = emit_value(TirInteger{1}, tir.types.i64(), span);
+              assign_place(counter, emit_value(TirBinary{BinaryOp::Add, previous, one}, tir.types.i64(), span), span);
+              jump(header);
+            }
+            current = exhausted;
+            statements(loop->otherwise);
+            if (broken) { if (current) jump(*broken); current = broken; }
+            end_scope();
+            continue;
+          }
+          const auto& range = semantics.ranges.at(loop->iterable);
+          const auto type = range.element_type;
+          const auto span = ast.expr(loop->iterable).span;
+          std::vector<ValueId> arguments;
+          for (const auto argument : range.arguments) arguments.push_back(expression(argument));
+          auto integer = [&](std::uint64_t value) { return emit_value(TirInteger{value}, type, span); };
+          auto binary = [&](BinaryOp op, ValueId lhs, ValueId rhs, TypeId result) {
+            return emit_value(TirBinary{op, lhs, rhs}, result, span);
+          };
+          const auto zero = integer(0);
+          const auto start = arguments.size() == 1 ? zero : arguments[0];
+          const auto stop = arguments.size() == 1 ? arguments[0] : arguments[1];
+          const auto step = arguments.size() == 3 ? arguments[2] : integer(1);
+          if (range.check_step)
+            (void)emit_value(TirBuiltinCall{BuiltinId::CheckRangeStep, {step}}, tir.types.void_type(), span);
+          const auto positive = binary(BinaryOp::Greater, step, zero, tir.types.boolean());
+          const PlaceId counter{static_cast<std::uint32_t>(function.places.size())};
+          function.places.push_back({SymbolId{next_symbol++}, type, {}, span});
+          assign_place(counter, start, span);
+          PlaceId target;
+          if (const auto local = semantics.variables.find(id); local != semantics.variables.end()) {
+            target = local_place({local->second.symbol, type, {}, stmt.span}, false);
+            places.emplace(local->second.symbol, target);
+          } else target = places.at(semantics.assignments.at(id).symbol);
+          const auto header = new_block();
+          const auto ascending = new_block();
+          const auto descending = new_block();
+          const auto body_entry = new_block();
+          const auto exhausted = new_block();
+          jump(header);
+          current = header;
+          const auto item = emit_value(TirRead{counter}, type, span);
+          function.blocks.at(current->value).terminator = TirBranch{positive, ascending, descending};
+          current = ascending;
+          const auto below = binary(BinaryOp::Less, item, stop, tir.types.boolean());
+          function.blocks.at(current->value).terminator = TirBranch{below, body_entry, exhausted};
+          current = descending;
+          const auto above = binary(BinaryOp::Greater, item, stop, tir.types.boolean());
+          function.blocks.at(current->value).terminator = TirBranch{above, body_entry, exhausted};
+          std::optional<BlockId> advance, broken;
+          auto advance_to = [&] { if (!advance) advance = new_block(); return *advance; };
+          loops.push_back({advance_to, [&] { if (!broken) broken = new_block(); return *broken; }, scopes.size()});
+          current = body_entry;
+          assign_place(target, item, stmt.span);
+          statements(loop->body);
+          if (current) jump(advance_to());
+          loops.pop_back();
+          if (advance) {
+            current = advance;
+            const auto value = emit_value(TirRead{counter}, type, span);
+            const auto up = new_block(), down = new_block(), increment = new_block();
+            function.blocks.at(current->value).terminator = TirBranch{positive, up, down};
+            const auto width = tir.types.integer_width(type);
+            const bool sign = tir.types.integer_signed(type);
+            const auto maximum = sign ? (UINT64_C(1) << (width - 1)) - 1 : width == 64 ? UINT64_MAX : (UINT64_C(1) << width) - 1;
+            const auto minimum = sign ? UINT64_C(1) << (width - 1) : 0;
+            current = up;
+            const auto upper = integer(maximum);
+            const auto limit_up = binary(BinaryOp::Subtract, upper, step, type);
+            const auto over = binary(BinaryOp::Greater, value, limit_up, tir.types.boolean());
+            function.blocks.at(current->value).terminator = TirBranch{over, exhausted, increment};
+            current = down;
+            const auto lower = integer(minimum);
+            const auto limit_down = binary(BinaryOp::Subtract, lower, step, type);
+            const auto under = binary(BinaryOp::Less, value, limit_down, tir.types.boolean());
+            function.blocks.at(current->value).terminator = TirBranch{under, exhausted, increment};
+            current = increment;
+            assign_place(counter, binary(BinaryOp::Add, value, step, type), span);
+            jump(header);
+          }
+          current = exhausted;
+          statements(loop->otherwise);
+          if (broken) {
+            if (current) jump(*broken);
+            current = broken;
+          }
+        } else if (std::holds_alternative<AstBreakStmt>(stmt.kind) || std::holds_alternative<AstContinueStmt>(stmt.kind)) {
+          const auto target = std::holds_alternative<AstBreakStmt>(stmt.kind)
+                                ? loops.back().break_to() : loops.back().continue_to();
+          cleanup_to(loops.back().cleanup_depth);
+          jump(target);
+          current.reset();
+        } else {
+          std::optional<ValueId> value;
+          const auto &returned = std::get<AstReturnStmt>(stmt.kind);
+          if (returned.value) value = expression(*returned.value);
+          return_value(value, stmt.span);
+          cleanup_to(0);
+          current.reset();
+        }
+        end_scope();
+      }
+      end_scope();
+    };
+    statements(source.body);
+    if (current) {
+      if (function.return_type != tir.types.void_type())
+        throw DiagnosticError(DiagnosticKind::Internal,
+                              "non-None function falls through in TIR lowering",
+                              source.span);
+      return_value({}, source.span);
+    }
+    tir.functions.push_back(std::move(function));
+  }
+  return tir;
+}
+
+} // namespace taipan

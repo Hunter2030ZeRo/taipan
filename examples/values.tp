@@ -1,0 +1,20 @@
+def decorate(text: str) -> str:
+    return text.upper() + "!"
+
+def main() -> None:
+    name: auto = "Taipan"
+    saved: auto = name
+    name = decorate(name)
+    print(saved)
+    print(name)
+    text: str = "가나🙂다"
+    print(len(text))
+    print(text[-2])
+    print(text[::-1])
+    print(text.find("🙂"))
+    print(text.replace("나", "X"))
+    x: f32 = 1.5
+    y: auto = 2.5e0
+    print(x * 2)
+    print(y / 2.0)
+    print(f64(x) + y)

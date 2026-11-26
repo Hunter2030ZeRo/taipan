@@ -1,0 +1,12 @@
+def main() -> None:
+    byte: u8 = 255
+    minimum: i8 = -128
+    maximum: u64 = 18446744073709551615
+    print(byte)
+    print(minimum)
+    print(maximum)
+    print(i64(byte) + 1)
+    print(i32(3.9))
+    print(maximum // 3)
+    print(maximum % 3)
+    print(maximum / 3)

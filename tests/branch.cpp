@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
         reject_tir(invalid, DiagnosticKind::Internal, "invalid TIR branch target");
         invalid = phi;
         invalid.functions[0].blocks[2].terminator = TirJump{BlockId{0}};
-        reject_tir(invalid, DiagnosticKind::Internal, "cyclic TIR CFG");
+        reject_tir(invalid, DiagnosticKind::Internal, "TIR entry has predecessors");
         invalid = phi;
         invalid.functions[0].values[0] = {TirInteger{1}, invalid.types.i32(), {}};
         reject_tir(invalid, DiagnosticKind::Internal, "invalid TIR branch condition");

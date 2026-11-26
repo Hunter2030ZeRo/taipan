@@ -1,0 +1,16 @@
+proto Summable:
+    def sum(self) -> i32
+
+@follows(Summable)
+struct Point:
+    x: i32
+    y: i32
+
+    def sum(self) -> i32:
+        return self.x + self.y
+
+def main() -> None:
+    first: Point = Point(1, 2)
+    second: Point = Point(y=4, x=3)
+    print(first.sum())
+    print(second.sum())

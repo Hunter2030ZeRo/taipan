@@ -1,0 +1,7 @@
+import geometry as geo
+from geometry import Point, identity
+
+def main() -> None:
+    first: Point = Point(1, 2)
+    second: geo.Point = identity(first)
+    print(second.value())

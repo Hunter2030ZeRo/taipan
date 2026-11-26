@@ -1,0 +1,287 @@
+@extern("C")
+def audit_acquire(id: i32) -> i32
+@extern("C")
+def audit_release(id: i32) -> None
+@extern("C")
+def audit_expect(id: i32) -> None
+@extern("C")
+def audit_live(count: i32) -> None
+@extern("C")
+def audit_memory(count: i32) -> None
+@extern("C")
+def audit_finish() -> None
+
+@resource(release_token)
+struct Token:
+    id: i32
+    def number(self) -> i32:
+        unsafe:
+            return self.id
+
+def release_token(value: Token) -> None:
+    unsafe:
+        audit_release(value.id)
+
+def token(id: i32) -> Token:
+    unsafe:
+        return Token(audit_acquire(id))
+
+def expect(id: i32) -> None:
+    unsafe:
+        audit_expect(id)
+
+def live(count: i32) -> None:
+    unsafe:
+        audit_live(count)
+
+def memory(count: i32) -> None:
+    unsafe:
+        audit_memory(count)
+
+def blocks(flag: bool) -> None:
+    outer: auto = token(1)
+    if flag:
+        first: auto = token(2)
+        second: auto = token(3)
+        live(3)
+    else:
+        other: auto = token(4)
+        live(2)
+    if flag:
+        expect(3)
+        expect(2)
+    else:
+        expect(4)
+    live(1)
+    unsafe:
+        nested: auto = token(5)
+        live(2)
+    expect(5)
+
+def aliases() -> None:
+    current: auto = token(10)
+    if True:
+        saved: auto = current
+        current = token(11)
+        assert(saved.number() == 10)
+        live(2)
+    expect(10)
+    live(1)
+    if True:
+        produced: auto = token(12)
+        current = produced
+        expect(11)
+    live(1)
+    assert(current.number() == 12)
+
+def owned(flag: bool) -> Token:
+    outer: auto = token(20)
+    if flag:
+        nested: auto = token(21)
+        return outer
+    return token(22)
+
+def borrowed(value: Token) -> Token:
+    if True:
+        local: auto = value
+        return local
+    return value
+
+def rebind_input(value: Token) -> None:
+    value = token(23)
+
+def early_nested(flag: bool) -> i32:
+    outer: auto = token(70)
+    if flag:
+        middle: auto = token(71)
+        if flag:
+            inner: auto = token(72)
+            return token(73).number()
+    return 0
+
+def returns() -> None:
+    if True:
+        result: auto = owned(True)
+        expect(21)
+        assert(borrowed(result).number() == 20)
+        rebind_input(result)
+        expect(23)
+        live(1)
+    expect(20)
+    if True:
+        result: auto = owned(False)
+        expect(20)
+        assert(result.number() == 22)
+    expect(22)
+    assert(early_nested(True) == 73)
+    expect(73)
+    expect(72)
+    expect(71)
+    expect(70)
+    assert(early_nested(False) == 0)
+    expect(70)
+
+def loops() -> None:
+    for i in range(3):
+        live(0)
+        item: auto = token(100 + i32(i))
+        if i == 1:
+            nested: auto = token(201)
+            continue
+        if i == 2:
+            break
+    else:
+        unreachable: auto = token(999)
+    live(0)
+    expect(100)
+    expect(201)
+    expect(101)
+    expect(102)
+    i: i32 = 0
+    while i < 3:
+        live(0)
+        item: auto = token(300 + i)
+        i = i + 1
+        if i == 1:
+            continue
+        if i == 2:
+            break
+    else:
+        unreachable: auto = token(999)
+    live(0)
+    expect(300)
+    expect(301)
+    for j in range(2):
+        item: auto = token(400 + i32(j))
+    else:
+        item: auto = token(402)
+    live(0)
+    expect(400)
+    expect(401)
+    expect(402)
+    while False:
+        unused: auto = token(999)
+    else:
+        item: auto = token(403)
+    live(0)
+    expect(403)
+    for a in range(2):
+        outer: auto = token(500 + i32(a))
+        for b in range(2):
+            inner: auto = token(600 + i32(a))
+            break
+        live(1)
+    live(0)
+    expect(600)
+    expect(500)
+    expect(601)
+    expect(501)
+    count: i32 = 0
+    while token(800 + count).number() < 803:
+        live(0)
+        expect(800 + count)
+        count = count + 1
+    expect(803)
+    live(0)
+    if token(900).number() == 900 and token(901).number() == 901:
+        live(0)
+        expect(901)
+        expect(900)
+    if False and token(902).number() == 902:
+        live(99)
+    live(0)
+
+def temporaries() -> None:
+    token(40)
+    expect(40)
+    token(41).number()
+    expect(41)
+    assert(token(42).number() == 42)
+    expect(42)
+    live(0)
+
+struct Pair[T]:
+    left: T
+    right: T
+
+def aggregates() -> None:
+    current: auto = token(50)
+    if True:
+        pair: Pair[Token] = Pair(token(51), token(52))
+        current = pair.left
+        expect(50)
+        live(2)
+    expect(52)
+    live(1)
+    assert(current.number() == 51)
+
+struct Label:
+    text: str
+
+enum Choice:
+    Label(value: str)
+    Empty
+
+def strings_and_buffers() -> None:
+    memory(0)
+    current: auto = Buffer(1)
+    memory(1)
+    if True:
+        saved: auto = current
+        current = Buffer(2)
+        memory(2)
+        assert(saved.length() == 1)
+    memory(1)
+    current = Buffer(3)
+    memory(1)
+    if True:
+        text: auto = "가나다".upper()
+        copy: auto = text
+        text = "updated".upper()
+        memory(3)
+        assert(copy == "가나다")
+    memory(1)
+    if True:
+        maybe: Optional[Label] = Label("label".upper())
+        if maybe is not None:
+            assert(maybe.text == "LABEL")
+    memory(1)
+    choice: Choice = Choice.Label("choice".upper())
+    match choice:
+        case Choice.Label(value):
+            local: auto = value + "!"
+            assert(local == "CHOICE!")
+        case Choice.Empty:
+            assert(False)
+    memory(2)
+
+def builtin_loops() -> None:
+    for i in range(100):
+        memory(0)
+        data: auto = Buffer(4)
+        text: auto = "value".upper()
+        memory(2)
+        if i % 2 == 0:
+            continue
+        if i == 97:
+            break
+    memory(0)
+
+def main() -> None:
+    blocks(True)
+    expect(1)
+    blocks(False)
+    expect(1)
+    aliases()
+    expect(12)
+    returns()
+    loops()
+    temporaries()
+    aggregates()
+    expect(51)
+    strings_and_buffers()
+    memory(0)
+    builtin_loops()
+    unsafe:
+        audit_finish()
+    print("RAII passed")

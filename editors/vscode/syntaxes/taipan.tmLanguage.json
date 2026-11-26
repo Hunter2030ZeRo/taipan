@@ -2,90 +2,98 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "Taipan",
   "scopeName": "source.taipan",
-
   "patterns": [
-    { "include": "#comments" },
-    { "include": "#strings" },
-    { "include": "#numbers" },
-    { "include": "#functionDeclarations" },
-    { "include": "#protocolDeclarations" },
-    { "include": "#keywords" },
-    { "include": "#builtinTypes" },
-    { "include": "#constants" },
-    { "include": "#functionCalls" },
-    { "include": "#operators" }
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#characters"
+    },
+    {
+      "include": "#attributes"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#builtinTypes"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#self"
+    },
+    {
+      "include": "#builtinCalls"
+    },
+    {
+      "include": "#typeNames"
+    },
+    {
+      "include": "#functionCalls"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#punctuation"
+    }
   ],
-
   "repository": {
     "comments": {
-      "patterns": [
-        {
-          "name": "comment.line.number-sign.taipan",
-          "match": "#.*$"
-        }
-      ]
+      "name": "comment.line.number-sign.taipan",
+      "match": "#.*$"
     },
-
     "strings": {
+      "name": "string.quoted.double.taipan",
+      "begin": "\"",
+      "end": "\"|$",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.taipan"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.taipan"
+        }
+      },
       "patterns": [
         {
-          "name": "string.quoted.double.taipan",
-          "begin": "\"",
-          "end": "\"",
-          "patterns": [
-            {
-              "name": "constant.character.escape.taipan",
-              "match": "\\\\(?:[\\\\\"'nrt0]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})"
-            }
-          ]
+          "name": "constant.character.escape.taipan",
+          "match": "\\\\[0\"\\\\nrt]"
         },
         {
-          "name": "string.quoted.single.taipan",
-          "begin": "'",
-          "end": "'",
-          "patterns": [
-            {
-              "name": "constant.character.escape.taipan",
-              "match": "\\\\(?:[\\\\\"'nrt0]|x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4})"
-            }
-          ]
+          "name": "invalid.illegal.escape.taipan",
+          "match": "\\\\."
         }
       ]
     },
-
-    "numbers": {
-      "patterns": [
-        {
-          "name": "constant.numeric.float.taipan",
-          "match": "\\b(?:[0-9][0-9_]*)?\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?\\b"
+    "attributes": {
+      "match": "(@)([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.annotation.taipan"
         },
-        {
-          "name": "constant.numeric.float.taipan",
-          "match": "\\b[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*\\b"
-        },
-        {
-          "name": "constant.numeric.hex.taipan",
-          "match": "\\b0[xX][0-9A-Fa-f][0-9A-Fa-f_]*\\b"
-        },
-        {
-          "name": "constant.numeric.binary.taipan",
-          "match": "\\b0[bB][01][01_]*\\b"
-        },
-        {
-          "name": "constant.numeric.octal.taipan",
-          "match": "\\b0[oO][0-7][0-7_]*\\b"
-        },
-        {
-          "name": "constant.numeric.integer.taipan",
-          "match": "\\b[0-9][0-9_]*\\b"
+        "2": {
+          "name": "entity.name.function.attribute.taipan"
         }
-      ]
+      }
     },
-
-    "functionDeclarations": {
+    "declarations": {
       "patterns": [
         {
-          "match": "\\b(def)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(def)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
               "name": "storage.type.function.taipan"
@@ -94,115 +102,154 @@
               "name": "entity.name.function.taipan"
             }
           }
-        }
-      ]
-    },
-
-    "protocolDeclarations": {
-      "patterns": [
+        },
         {
-          "match": "\\b(proto|protocol)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(struct|proto|enum)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
               "name": "storage.type.taipan"
             },
             "2": {
-              "name": "entity.name.type.protocol.taipan"
+              "name": "entity.name.type.taipan"
             }
           }
         }
       ]
     },
-
+    "builtinTypes": {
+      "name": "support.type.builtin.taipan",
+      "match": "\\b(?:i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|str|char|bool|Buffer|None|Self|Optional|Array|Slice)\\b"
+    },
+    "constants": {
+      "name": "constant.language.boolean.taipan",
+      "match": "\\b(?:True|False)\\b"
+    },
     "keywords": {
       "patterns": [
         {
+          "name": "keyword.control.import.taipan",
+          "match": "\\b(?:import|from|as)\\b"
+        },
+        {
+          "name": "storage.type.auto.taipan",
+          "match": "\\bauto\\b"
+        },
+        {
           "name": "keyword.control.conditional.taipan",
-          "match": "\\b(?:if|elif|else)\\b"
+          "match": "\\b(?:if|elif|else|match|case)\\b"
         },
         {
           "name": "keyword.control.loop.taipan",
-          "match": "\\b(?:for|while|break|continue)\\b"
+          "match": "\\b(?:for|while|in|break|continue)\\b"
         },
         {
           "name": "keyword.control.flow.taipan",
-          "match": "\\b(?:return)\\b"
+          "match": "\\b(?:return|unsafe)\\b"
         },
         {
-          "name": "keyword.control.async.taipan",
-          "match": "\\b(?:async|await)\\b"
-        },
-        {
-          "name": "storage.modifier.taipan",
-          "match": "\\b(?:let|inout|sink|unsafe)\\b"
-        },
-        {
-          "name": "storage.type.taipan",
-          "match": "\\b(?:proto|protocol)\\b"
+          "name": "keyword.operator.logical.taipan",
+          "match": "\\b(?:and|or|not|is)\\b"
         }
       ]
     },
-
-    "builtinTypes": {
+    "numbers": {
       "patterns": [
         {
-          "name": "support.type.builtin.taipan",
-          "match": "\\b(?:bool|byte|char|str|void|never)\\b"
+          "name": "constant.numeric.float.taipan",
+          "match": "(?<![A-Za-z0-9_])(?:[0-9]+\\.[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?|\\b[0-9]+[eE][+-]?[0-9]+\\b"
         },
         {
-          "name": "support.type.builtin.integer.taipan",
-          "match": "\\b(?:i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize)\\b"
-        },
-        {
-          "name": "support.type.builtin.float.taipan",
-          "match": "\\b(?:f16|f32|f64|f128)\\b"
+          "name": "constant.numeric.integer.taipan",
+          "match": "\\b[0-9]+\\b"
         }
       ]
     },
-
-    "constants": {
-      "patterns": [
-        {
-          "name": "constant.language.boolean.taipan",
-          "match": "\\b(?:True|False)\\b"
-        },
-        {
-          "name": "constant.language.null.taipan",
-          "match": "\\b(?:None)\\b"
-        }
-      ]
+    "self": {
+      "name": "variable.language.self.taipan",
+      "match": "\\bself\\b"
     },
-
+    "typeNames": {
+      "name": "entity.name.type.taipan",
+      "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+    },
+    "builtinCalls": {
+      "name": "support.function.builtin.taipan",
+      "match": "\\b(?:print|Print|range|len|abs|min|max|sum|all|any|bool|int|float|ord|chr)(?=[ \\t]*\\()"
+    },
+    "functionCalls": {
+      "name": "entity.name.function.call.taipan",
+      "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=[ \\t]*\\()"
+    },
     "operators": {
       "patterns": [
         {
+          "name": "keyword.operator.type.taipan",
+          "match": "->"
+        },
+        {
           "name": "keyword.operator.comparison.taipan",
-          "match": "==|!=|<=|>=|<|>"
-        },
-        {
-          "name": "keyword.operator.assignment.taipan",
-          "match": "(?<![=!<>])=(?!=)|\\+=|-=|\\*=|/=|%="
-        },
-        {
-          "name": "keyword.operator.arithmetic.taipan",
-          "match": "\\+|-|\\*|/|%"
+          "match": "==|!=|<=|>=|<(?!<)|>(?!>)"
         },
         {
           "name": "keyword.operator.bitwise.taipan",
           "match": "<<|>>|&|\\||\\^|~"
         },
         {
-          "name": "keyword.operator.type.taipan",
-          "match": "->"
+          "name": "keyword.operator.assignment.taipan",
+          "match": "="
+        },
+        {
+          "name": "keyword.operator.arithmetic.taipan",
+          "match": "//|\\+|-|\\*|/|%"
         }
       ]
     },
-
-    "functionCalls": {
+    "punctuation": {
       "patterns": [
         {
-          "name": "entity.name.function.call.taipan",
-          "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()"
+          "name": "punctuation.section.parens.begin.taipan",
+          "match": "\\("
+        },
+        {
+          "name": "punctuation.section.parens.end.taipan",
+          "match": "\\)"
+        },
+        {
+          "name": "punctuation.section.brackets.begin.taipan",
+          "match": "\\["
+        },
+        {
+          "name": "punctuation.section.brackets.end.taipan",
+          "match": "\\]"
+        },
+        {
+          "name": "punctuation.separator.taipan",
+          "match": ":|,|\\."
+        }
+      ]
+    },
+    "characters": {
+      "name": "string.quoted.single.taipan",
+      "begin": "'",
+      "end": "'|$",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.taipan"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.taipan"
+        }
+      },
+      "patterns": [
+        {
+          "name": "constant.character.escape.taipan",
+          "match": "\\\\[0'\"\\\\nrt]"
+        },
+        {
+          "name": "invalid.illegal.escape.taipan",
+          "match": "\\\\."
         }
       ]
     }

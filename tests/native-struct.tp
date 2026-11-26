@@ -1,0 +1,207 @@
+proto Sum:
+    def sum(self) -> i32
+
+proto Factory:
+    def make(x: i32, y: i32) -> Self
+
+@follows(Sum)
+struct Box:
+    point: Point
+    active: bool
+    def sum(self) -> i32:
+        if self.active:
+            return self.point.sum()
+        else:
+            return 0
+
+@follows(Sum, Factory)
+struct Point:
+    x: i32
+    y: i32
+    @inline
+    @no_alloc
+    def sum(self) -> i32:
+        return self.x + self.y
+    def make(a: i32, b: i32) -> Self:
+        return Point(a, b)
+    def plus(self, other: Self) -> Self:
+        return Point(self.x + other.x, self.y + other.y)
+    def identity(self) -> Self:
+        return self
+    def recursive(self, n: i32) -> i32:
+        if n == 0:
+            return self.sum()
+        else:
+            return self.recursive(n - 1)
+    def show(self) -> None:
+        print(self.sum())
+    def main(self) -> i32:
+        return 9
+    def bump(self, delta: i32) -> i32:
+        self.x = self.x + delta
+        return self.x
+    def relay(self) -> None:
+        self.bump(1)
+    def reset(self) -> None:
+        self = Point(0, 0)
+    def shifted(self) -> Self:
+        self.x = self.x + 1
+        return self
+    def walk(self, n: i32) -> i32:
+        if n == 0:
+            return self.x
+        self.bump(1)
+        return self.walk(n - 1)
+    def optional(self, change: bool) -> None:
+        if change:
+            self.y = 10
+            return
+        return
+
+struct Scalars:
+    wide: i64
+    unsigned: u32
+    flag: bool
+    def show(self) -> None:
+        print(self.wide)
+        print(self.unsigned)
+        print(self.flag)
+
+struct Empty:
+    def value(self) -> i32:
+        return 42
+
+def bound(value: i32) -> i32:
+    print(value)
+    return value
+
+@no_alloc
+def choose(flag: bool) -> Point:
+    p: Point = Point(1, 2)
+    if flag:
+        p = Point(4, 5)
+    else:
+        p = Point(6, 7)
+    return p
+
+def main() -> None:
+    p: Point = Point(2, 3)
+    print(p.sum())
+    print(p.x)
+    q: Point = Point(y=bound(7), x=bound(6))
+    print(q.x)
+    print(q.y)
+    r: Point = Point(1, y=4)
+    print(r.sum())
+    saved: Point = p
+    p = Point(10, 20)
+    print(saved.sum())
+    print(p.sum())
+    print(p.plus(saved).sum())
+    print(p.identity().x)
+    print(Point.make(3, 4).sum())
+    print(choose(True).sum())
+    print(choose(False).sum())
+    print(p.recursive(3))
+    p.show()
+    print(p.main())
+    index: i32 = 0
+    while index < 3:
+        p = Point(p.x + 1, p.y)
+        index = index + 1
+    print(p.sum())
+    limit: i32 = 3
+    for i in range(limit):
+        local: Point = Point(i, 1)
+        print(local.sum())
+    box: Box = Box(active=True, point=p)
+    print(box.sum())
+    print(box.point.x)
+    print(Box(p, False).sum())
+    Scalars(flag=True, unsigned=4294967295, wide=-9223372036854775808).show()
+    print(Empty().value())
+    mutation_cases()
+
+struct Pair:
+    left: Point
+    right: Point
+    def advance(self) -> None:
+        self.left.relay()
+    def maybe(self, flag: bool) -> i32:
+        if flag:
+            self.right.x = 40
+            return self.right.x
+        self.right.x = 50
+        return self.right.x
+
+def local_change(p: Point) -> None:
+    p.x = 99
+
+def mutation_cases() -> None:
+    p: Point = Point(1, 2)
+    saved: Point = p
+    p.x = 3
+    print(saved.x)
+    print(p.x)
+    print(p.bump(4))
+    print(saved.x)
+    p.y = p.bump(2)
+    print(p.x)
+    print(p.y)
+    p.relay()
+    print(p.x)
+    print(p.shifted().sum())
+    print(p.x)
+    print(p.walk(3))
+    local_change(p)
+    print(p.x)
+    p.reset()
+    print(p.sum())
+    pair: Pair = Pair(Point(1, 2), Point(3, 4))
+    before: Pair = pair
+    print(pair.left.bump(pair.right.bump(1)))
+    print(pair.right.x)
+    print(before.left.x)
+    print(before.right.x)
+    pair.advance()
+    print(pair.left.x)
+    print(pair.maybe(True))
+    print(pair.maybe(False))
+    pair.left.y = 8
+    print(pair.left.sum())
+    for i in range(3):
+        pair.left.x = pair.left.x + 1
+    print(pair.left.x)
+    while p.bump(1) < pair.left.x:
+        if p.x == 3:
+            continue
+        if p.x == 5:
+            break
+    print(p.x)
+    flag: bool = False
+    if flag and p.bump(100) == 0:
+        print(999)
+    print(p.x)
+    if flag:
+        p.y = 10
+    else:
+        p.y = 20
+    print(p.y)
+    count: i32 = 0
+    for i in range(p.bump(1)):
+        count = count + 1
+    print(count)
+    print(p.x)
+    s: Scalars = Scalars(1, 2, False)
+    s.wide = -9223372036854775808
+    s.unsigned = 4294967295
+    s.flag = True
+    s.show()
+    p.optional(False)
+    print(p.y)
+    p.optional(True)
+    print(p.y)
+    alias: Point = p
+    print(p.bump(alias.bump(1)))
+    print(alias.x)
+    print(p.x)

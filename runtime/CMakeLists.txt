@@ -1,5 +1,18 @@
 add_library(taipan_runtime STATIC
+    src/executor.c
+    src/task.c
+    src/builtins.c
+    src/parse_numbers.c
+    src/parse_float.c
+    src/character.c
     src/io.c
+    src/memory.c
+    src/test.c
+    src/strings.c
+    src/strings_unicode.c
+    src/integer.c
+    src/array.c
+    src/slice.c
 )
 set_target_properties(taipan_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -7,3 +20,6 @@ target_include_directories(taipan_runtime
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_include_directories(taipan_runtime PRIVATE ${PROJECT_SOURCE_DIR}/frontend/include)
+find_package(Threads REQUIRED)
+target_link_libraries(taipan_runtime PUBLIC ICU::uc ICU::data Threads::Threads)

@@ -1,0 +1,9 @@
+def main() -> None:
+    data: Buffer = Buffer(4)
+    data.write(0, 42)
+    saved: Buffer = data
+    data = Buffer(2)
+    data.write(0, 7)
+    print(saved.read(0))
+    print(data.read(0))
+    print(data.length())

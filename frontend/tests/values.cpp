@@ -1,0 +1,68 @@
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include "taipan/frontend.hpp"
+#include "taipan/tools.hpp"
+#include "taipan/support/diagnostic.hpp"
+
+namespace {
+void require(bool condition, const char *message) { if (!condition) throw std::runtime_error(message); }
+void reject(const std::string& source, const char *message) {
+    try { (void)taipan::analyze_source(source); }
+    catch (const taipan::DiagnosticError& error) {
+        require(std::string(error.what()).find(message) != std::string::npos, error.what());
+        require(error.span.start < error.span.end && error.span.end <= source.size(), "invalid diagnostic span");
+        return;
+    }
+    throw std::runtime_error("invalid value program accepted");
+}
+}
+
+int main() {
+    try {
+        using namespace taipan;
+        const auto result = analyze_source(
+            "def f() -> None:\n"
+            "    a: f32 = 1.25e-3\n    b: auto = .5\n    c: auto = f32(b)\n"
+            "    d: auto = f64(a)\n    text: auto = \"가🙂\\0\"\n"
+            "    saved: auto = text\n    text = text.upper()\n"
+            "    size: auto = len(text)\n    part: auto = text[-1]\n"
+            "    slice: auto = text[::-1]\n    found: auto = text.find(\"🙂\", 0, 2)\n"
+            "    repeated: auto = 2 * text\n    changed: auto = text.replace(\"가\", \"나\", 1)\n"
+            "    cleaned: auto = text.strip(\"가\")\n    print(a + 1)\n"
+            "def borrow(text: str) -> str:\n    return text\n");
+        const auto& model = result.semantics;
+        for (const auto& [id, info] : model.variables) {
+            const auto& name = std::get<AstVariableStmt>(result.ast.stmt(id).kind).name;
+            const auto expected = name == "a" || name == "c" ? model.types.f32()
+                : name == "b" || name == "d" ? model.types.f64()
+                : name == "size" || name == "found" ? model.types.i64() : model.types.string();
+            require(info.type == expected, "wrong str or float inference");
+        }
+        require(model.functions.back().parameters.front().access == AccessMode::Let, "str parameter is not read-only");
+        const auto formatted = format_source("def f()->None:\n  x:f32=.5e-2\n  s:auto=\"가\"\n  print(s[-1::-2])\n");
+        require(formatted.find("s[-1::-2]") != std::string::npos && format_source(formatted) == formatted, "slice formatting changed meaning");
+        (void)analyze_source("def f() -> f32:\n    return 1.\n");
+        (void)analyze_source("def f() -> f64:\n    return 1.e3\n");
+        (void)analyze_source("def f() -> None:\n    print(1.0 / 0.0)\n    print(\"a\" < \"b\")\n");
+        reject("def f() -> None:\n    x: f32 = 1.0\n    y: f64 = 1.0\n    print(x + y)\n", "expected f32");
+        reject("def f() -> None:\n    x: auto = 1.0\n    x = True\n", "expected f64");
+        reject("def f() -> None:\n    x: i32 = 1.0\n", "expected i32");
+        reject("def f() -> None:\n    print(f64(True))\n", "numeric value");
+        reject("def f() -> None:\n    print(len(1))\n", "len requires");
+        reject("def f() -> None:\n    x: auto = 1e+\n", "exponent requires digits");
+        reject("def f() -> None:\n    s: str = \"a\"\n    print(s[True])\n", "expected i64");
+        reject("def f() -> None:\n    s: str = \"a\"\n    print(s[::0])\n", "step must not be zero");
+        reject("def f() -> None:\n    s: str = \"a\"\n    s[0] = \"b\"\n", "strings are immutable");
+        reject("def f() -> None:\n    print(\"a\" - \"b\")\n", "invalid binary operand type");
+        reject("def f() -> None:\n    print(\"a\".upper(1))\n", "takes no arguments");
+        reject("def f() -> None:\n    print(\"a\".find())\n", "one to three");
+        reject("def f() -> None:\n    print(\"a\".replace(\"a\"))\n", "two or three");
+        reject("def f() -> None:\n    print(\"a\".unknown())\n", "unknown str method");
+        reject("def __taipan_str_free(x: i64) -> None:\n    return\ndef f() -> str:\n    return \"a\"\n", "runtime symbol conflicts");
+        reject(std::string("def f() -> None:\n    s: str = \"") + char(0xff) + "\"\n", "valid UTF-8");
+        require(lint_source("def f(s: str) -> None:\n    print(s[0])\n").empty(), "str index lost lint reads");
+        std::cout << "string and floating frontend checks passed\n";
+        return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

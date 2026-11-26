@@ -1,0 +1,1211 @@
+#include <llvm/Analysis/ModuleSummaryAnalysis.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/MD5.h>
+#include <llvm/Transforms/Utils/SplitModule.h>
+#include "backend/llvm/llvm.hpp"
+#include "backend/llvm/builtins.hpp"
+
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/TargetParser/Host.h>
+#include <llvm/Target/TargetMachine.h>
+#include <memory>
+#include <mutex>
+#include <functional>
+#include <map>
+#include <set>
+#include <llvm/ADT/APFloat.h>
+#include <llvm/Support/Error.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/Linker/Linker.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/IR/Intrinsics.h>
+#include "taipan/support/integer.h"
+#include "taipan/support/array.h"
+#include "taipan/runtime.h"
+#include "taipan/support/diagnostic.hpp"
+
+namespace taipan {
+
+std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::string_view entrypoint,
+                      const std::vector<std::string>& bridges, const CodegenOptions& options,
+                      std::vector<std::string>* partitions) {
+    if (plan.functions.size() != tir.functions.size()) {
+        throw DiagnosticError(DiagnosticKind::Internal, "invalid memory plan in LLVM lowering", {});
+    }
+    std::vector<TirControlFlow> flows(tir.functions.size());
+    for (std::size_t i = 0; i < tir.functions.size(); ++i) {
+        const auto& function = tir.functions[i];
+        if (function.foreign) continue;
+        const auto& memory = plan.functions[i];
+        // Preserve detailed structural diagnostics before certificate checking.
+        flows[i] = analyze_control_flow(function);
+        if (memory.places.size() != function.places.size()
+                || memory.initialized_in.size() != function.blocks.size()
+                || memory.array_backings.size() != function.values.size()) {
+            throw DiagnosticError(DiagnosticKind::Internal, "invalid memory plan in LLVM lowering", {});
+        }
+        for (const auto& initialized : memory.initialized_in)
+            if (initialized.size() != function.places.size())
+                throw DiagnosticError(DiagnosticKind::Internal, "invalid memory plan in LLVM lowering", {});
+    }
+    if (!verify_initialization(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the initialization certificate in LLVM lowering", {});
+    if (options.used_units) *options.used_units = 1;
+    llvm::LLVMContext context;
+    llvm::Module module("taipan", context);
+    static std::once_flag initialization;
+    std::call_once(initialization, [] {
+        if (llvm::InitializeNativeTarget() || llvm::InitializeNativeTargetAsmPrinter()) {
+            throw DiagnosticError(DiagnosticKind::Internal, "cannot initialize native LLVM target", {});
+        }
+    });
+    const llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+    std::string target_error;
+    const auto* target_description = llvm::TargetRegistry::lookupTarget(triple, target_error);
+    if (!target_description) throw DiagnosticError(DiagnosticKind::Internal, target_error, {});
+    std::unique_ptr<llvm::TargetMachine> machine(target_description->createTargetMachine(
+        triple, "generic", "", llvm::TargetOptions{}, llvm::Reloc::PIC_));
+    if (!machine) throw DiagnosticError(DiagnosticKind::Internal, "cannot create target machine", {});
+    module.setTargetTriple(triple);
+    module.setDataLayout(machine->createDataLayout());
+    llvm::IRBuilder<> builder(context);
+    auto* size_type = builder.getIntPtrTy(module.getDataLayout());
+    auto* string_type = llvm::StructType::get(builder.getPtrTy(), size_type);
+    auto* buffer_type = llvm::StructType::get(builder.getPtrTy(), builder.getInt64Ty());
+    auto* slice_type = llvm::StructType::get(builder.getPtrTy(), builder.getInt64Ty(), builder.getInt64Ty());
+    auto* slice_bounds_type = llvm::StructType::get(builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty());
+    auto* managed_string_type = llvm::StructType::get(builder.getPtrTy(), builder.getInt64Ty(), builder.getInt1Ty());
+    std::map<TypeId, llvm::StructType*> structures;
+    std::map<llvm::Constant*, llvm::GlobalVariable*> constant_arrays;
+    auto constant_array = [&](llvm::Constant* value) {
+        const auto found = constant_arrays.find(value);
+        if (found != constant_arrays.end()) return found->second;
+        auto* storage = new llvm::GlobalVariable(module, value->getType(), true, llvm::GlobalValue::PrivateLinkage, value, ".array.value");
+        constant_arrays.emplace(value, storage);
+        return storage;
+    };
+    std::function<llvm::Type*(TypeId)> type = [&](TypeId id) -> llvm::Type* {
+        switch (tir.types.get(id).kind) {
+        case TypeKind::I32:
+        case TypeKind::U32:
+        case TypeKind::Char: return builder.getInt32Ty();
+        case TypeKind::I8: case TypeKind::U8: return builder.getInt8Ty();
+        case TypeKind::I16: case TypeKind::U16: return builder.getInt16Ty();
+        case TypeKind::I64: case TypeKind::U64: return builder.getInt64Ty();
+        case TypeKind::Bool: return builder.getInt1Ty();
+        case TypeKind::F32: return builder.getFloatTy();
+        case TypeKind::F64: return builder.getDoubleTy();
+        case TypeKind::String: return managed_string_type;
+        case TypeKind::Void: return builder.getVoidTy();
+        case TypeKind::StringLiteral: return string_type;
+        case TypeKind::Buffer: return buffer_type;
+        case TypeKind::Pointer:
+        case TypeKind::Executor:
+        case TypeKind::Task: return builder.getPtrTy();
+        case TypeKind::Slice: return slice_type;
+        case TypeKind::Array: {
+            const auto& array = tir.types.get(id);
+            auto* element = type(array.parameters.front());
+            const auto bytes = module.getDataLayout().getTypeAllocSize(element).getFixedValue();
+            if (bytes && *array.array_length > static_cast<std::uint64_t>(INT64_MAX) / bytes)
+                throw DiagnosticError(DiagnosticKind::Semantic, "array object exceeds native addressable size", {});
+            return llvm::ArrayType::get(element, *array.array_length);
+        }
+        case TypeKind::NoneValue: return llvm::StructType::get(context);
+        case TypeKind::Enum:
+        case TypeKind::Optional:
+        case TypeKind::Struct: {
+            if (const auto found = structures.find(id); found != structures.end()) return found->second;
+            const auto& structure = tir.types.get(id);
+            auto* result = llvm::StructType::create(context, "taipan." + structure.nominal_name);
+            structures.emplace(id, result);
+            std::vector<llvm::Type*> fields;
+            if (tir.types.is_sum(id)) fields.push_back(builder.getInt32Ty());
+            for (const auto field : structure.parameters) fields.push_back(type(field));
+            result->setBody(fields);
+            return result;
+        }
+        default: throw DiagnosticError(DiagnosticKind::Internal, "non-concrete type reached backend", {});
+        }
+    };
+    auto integer64 = [&](llvm::Value* operand, TypeId id) -> llvm::Value* {
+        return tir.types.integer_signed(id) ? builder.CreateSExtOrTrunc(operand, builder.getInt64Ty())
+                                           : builder.CreateZExtOrTrunc(operand, builder.getInt64Ty());
+    };
+    auto checked_integer = [&](BinaryOp operation, llvm::Value* lhs, llvm::Value* rhs, TypeId id, Span span) -> llvm::Value* {
+        const bool sign = tir.types.integer_signed(id);
+        if (const auto* a = llvm::dyn_cast<llvm::ConstantInt>(lhs))
+            if (const auto* b = llvm::dyn_cast<llvm::ConstantInt>(rhs)) {
+                std::uint64_t bits;
+                const auto op = operation == BinaryOp::Add ? TAIPAN_INT_ADD : operation == BinaryOp::Subtract ? TAIPAN_INT_SUB : TAIPAN_INT_MUL;
+                if (!taipan_integer_calculate(op, a->getZExtValue(), b->getZExtValue(), tir.types.integer_width(id), sign, &bits))
+                    return llvm::ConstantInt::get(lhs->getType(), bits);
+            }
+        const auto intrinsic = operation == BinaryOp::Add ? (sign ? llvm::Intrinsic::sadd_with_overflow : llvm::Intrinsic::uadd_with_overflow)
+            : operation == BinaryOp::Subtract ? (sign ? llvm::Intrinsic::ssub_with_overflow : llvm::Intrinsic::usub_with_overflow)
+            : (sign ? llvm::Intrinsic::smul_with_overflow : llvm::Intrinsic::umul_with_overflow);
+        const auto function = llvm::Intrinsic::getOrInsertDeclaration(&module, intrinsic, {lhs->getType()});
+        auto* checked = builder.CreateCall(function, {lhs, rhs});
+        const auto guard = module.getOrInsertFunction("__taipan_int_check",
+            llvm::FunctionType::get(builder.getVoidTy(), {builder.getInt32Ty(), builder.getInt64Ty()}, false));
+        auto* parent = builder.GetInsertBlock()->getParent();
+        auto* failure = llvm::BasicBlock::Create(context, "integer.overflow", parent);
+        auto* success = llvm::BasicBlock::Create(context, "integer.valid", parent);
+        builder.CreateCondBr(builder.CreateExtractValue(checked, {1}), failure, success);
+        builder.SetInsertPoint(failure);
+        builder.CreateCall(guard, {builder.getInt32(1), builder.getInt64(span.start)});
+        builder.CreateUnreachable();
+        builder.SetInsertPoint(success);
+        return builder.CreateExtractValue(checked, {0});
+    };
+    std::vector<llvm::Function*> functions;
+    std::vector<bool> called(tir.functions.size());
+    for (const auto& function : tir.functions) for (const auto& value : function.values) {
+        if (const auto* call = std::get_if<TirCall>(&value.kind)) called.at(call->function.value) = true;
+        if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) called.at(task->function.value) = true;
+    }
+    for (const auto& function : tir.functions) {
+        if (function.foreign && !called.at(function.id.value)) {
+            functions.push_back(nullptr);
+            continue;
+        }
+        std::vector<llvm::Type*> parameters;
+        for (const auto parameter : function.parameters) parameters.push_back(type(parameter));
+        llvm::Type* result_type = type(function.return_type);
+        if (function.foreign && function.foreign->bridge) {
+            parameters = {builder.getPtrTy(), builder.getPtrTy()};
+            result_type = builder.getVoidTy();
+        }
+        if (function.mutates_receiver) {
+            std::vector<llvm::Type*> results{type(function.parameters.at(0))};
+            if (function.return_type != tir.types.void_type()) results.push_back(result_type);
+            result_type = llvm::StructType::get(context, results);
+        }
+        const auto symbol = function.foreign ? function.foreign->symbol : function.name;
+        if (auto* existing = module.getFunction(symbol); existing && function.foreign) {
+            bool compatible = false;
+            for (std::size_t j = 0; j < functions.size(); ++j) if (functions[j] == existing && tir.functions[j].foreign) {
+                compatible = tir.functions[j].parameters == function.parameters && tir.functions[j].return_type == function.return_type
+                    && tir.functions[j].foreign->c_strings == function.foreign->c_strings
+                    && existing->getFunctionType() == llvm::FunctionType::get(result_type, parameters, false);
+                break;
+            }
+            if (!compatible) throw DiagnosticError(DiagnosticKind::Semantic, "conflicting external declarations for symbol: " + symbol, {});
+            functions.push_back(existing);
+            continue;
+        }
+        functions.push_back(llvm::Function::Create(
+            llvm::FunctionType::get(result_type, parameters, false),
+            llvm::Function::ExternalLinkage, symbol, module));
+        if (functions.back()->getName() != (function.foreign ? function.foreign->symbol : function.name))
+            throw DiagnosticError(DiagnosticKind::Semantic, "conflicting external symbol", {});
+        if (function.foreign && !function.foreign->bridge) {
+            auto extension = [&](TypeId id) -> std::optional<llvm::Attribute::AttrKind> {
+                if (id == tir.types.boolean()) return llvm::Attribute::ZExt;
+                if (tir.types.is_integer(id) && tir.types.integer_width(id) < 32)
+                    return tir.types.integer_signed(id) ? llvm::Attribute::SExt : llvm::Attribute::ZExt;
+                return {};
+            };
+            if (const auto attribute = extension(function.return_type)) functions.back()->addRetAttr(*attribute);
+            for (std::size_t i = 0; i < function.parameters.size(); ++i)
+                if (const auto attribute = extension(function.parameters[i])) functions.back()->addParamAttr(i, *attribute);
+        }
+        if (function.inline_hint) functions.back()->addFnAttr(llvm::Attribute::InlineHint);
+    }
+    for (std::size_t i = 0; i < tir.functions.size(); ++i) {
+        const auto& function = tir.functions[i];
+        if (function.foreign) continue;
+        const auto& memory = plan.functions[i];
+        const auto& flow = flows[i];
+        auto* target = functions.at(function.id.value);
+        std::set<std::size_t> slice_roots;
+        for (const auto& value : function.values) if (const auto* view = std::get_if<TirSlice>(&value.kind);
+            view && tir.types.get(function.values[view->object.value].type).kind == TypeKind::Array)
+            if (const auto root = memory.array_backings[view->object.value]) slice_roots.insert(*root);
+        std::vector<llvm::BasicBlock*> blocks(function.blocks.size());
+        blocks[function.entry.value] = llvm::BasicBlock::Create(context, "entry", target);
+        for (const auto& block : function.blocks) {
+            if (block.id != function.entry)
+                blocks[block.id.value] = llvm::BasicBlock::Create(context,
+                    "block" + std::to_string(block.id.value), target);
+        }
+        std::vector<llvm::Value*> values(function.values.size());
+        std::vector<llvm::Value*> receiver_results(function.values.size());
+        std::vector<llvm::Value*> parameters(function.places.size());
+        std::vector<bool> needs_address(function.places.size());
+        for (const auto& value : function.values)
+            if (const auto* address = std::get_if<TirAddress>(&value.kind)) needs_address.at(address->place.value) = true;
+        for (std::size_t j = 0; j < function.places.size(); ++j) {
+            const auto& place = function.places[j];
+            const auto expected = tir.types.is_resource(place.type) ? Placement::OwnedHeap
+                : needs_address[j] ? Placement::Stack : Placement::Register;
+            if (memory.places[j] != expected) {
+                throw DiagnosticError(DiagnosticKind::Internal, "unsupported scalar placement", place.span);
+            }
+            if (place.parameter) {
+                if (*place.parameter >= target->arg_size()) {
+                    throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR parameter", place.span);
+                }
+                parameters[j] = target->getArg(*place.parameter);
+            }
+        }
+        builder.SetInsertPoint(blocks[function.entry.value]);
+        // Only creation sites own a handle. Reads/bindings do not add owners.
+        // Stable entry storage can be reused after the lexical scope joins it.
+        std::vector<llvm::AllocaInst*> task_slots(function.values.size()), executor_slots(function.values.size());
+        for (std::size_t j = 0; j < function.values.size(); ++j) {
+            const bool task = std::holds_alternative<TirTaskCreate>(function.values[j].kind);
+            if (!task && !std::holds_alternative<TirExecutorCreate>(function.values[j].kind)) continue;
+            auto* slot = builder.CreateAlloca(builder.getPtrTy(), nullptr, task ? "task.handle" : "executor.handle");
+            builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
+            (task ? task_slots : executor_slots)[j] = slot;
+        }
+        auto release_execution = [&](llvm::AllocaInst* slot, bool task) {
+            if (!slot) return;
+            auto* handle = builder.CreateLoad(builder.getPtrTy(), slot);
+            auto* release = llvm::BasicBlock::Create(context, task ? "task.join" : "executor.close", target);
+            auto* next = llvm::BasicBlock::Create(context, "execution.next", target);
+            builder.CreateCondBr(builder.CreateIsNotNull(handle), release, next);
+            builder.SetInsertPoint(release);
+            builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
+            const auto routine = module.getOrInsertFunction(task ? "__taipan_task_join" : "__taipan_executor_destroy",
+                llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
+            builder.CreateCall(routine, {handle});
+            builder.CreateBr(next);
+            builder.SetInsertPoint(next);
+        };
+        std::vector<llvm::AllocaInst*> addressed(function.places.size());
+        for (const auto& value : function.values)
+            if (const auto* address = std::get_if<TirAddress>(&value.kind); address && !addressed.at(address->place.value)) {
+                const auto index = address->place.value;
+                addressed[index] = builder.CreateAlloca(type(function.places[index].type), nullptr, "addressed.value");
+                if (parameters[index]) builder.CreateStore(parameters[index], addressed[index]);
+            }
+        struct BufferSlot { llvm::AllocaInst* value; llvm::AllocaInst* active; llvm::Type* type; TypeId source_type; };
+        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; };
+        // Guards describe the active variant; inactive fields are initialized to zero.
+        std::function<void(TypeId, llvm::Value*, llvm::Value*, std::vector<ResourceLeaf>&)> leaves;
+        leaves = [&](TypeId id, llvm::Value* value, llvm::Value* active, std::vector<ResourceLeaf>& output) {
+            if (!tir.types.is_resource(id)) return;
+            if (id == tir.types.string() || id == tir.types.buffer()) {
+                output.push_back({builder.CreateExtractValue(value, {0}), active,
+                    id == tir.types.string() ? builder.CreateExtractValue(value, {2}) : builder.getTrue(), id == tir.types.string()});
+                return;
+            }
+            const auto& source = tir.types.get(id);
+            if (source.resource) {
+                output.push_back({value, active, builder.getTrue(), false, id});
+                return;
+            }
+            if (source.kind == TypeKind::Struct) {
+                for (std::size_t i = 0; i < source.parameters.size(); ++i)
+                    leaves(source.parameters[i], builder.CreateExtractValue(value, {static_cast<unsigned>(i)}), active, output);
+                return;
+            }
+            auto* tag = builder.CreateExtractValue(value, {0});
+            std::uint32_t offset = 0;
+            for (std::uint32_t variant = 0; variant < source.variant_sizes.size(); ++variant) {
+                auto* guard = builder.CreateAnd(active, builder.CreateICmpEQ(tag, builder.getInt32(variant)));
+                for (std::uint32_t field = 0; field < source.variant_sizes[variant]; ++field, ++offset)
+                    if (tir.types.is_resource(source.parameters[offset]))
+                        leaves(source.parameters[offset], builder.CreateExtractValue(value, {1 + offset}), guard, output);
+            }
+        };
+        std::vector<BufferSlot> buffer_slots;
+        std::vector<std::optional<std::size_t>> place_slots(function.places.size()), value_slots(function.values.size());
+        std::vector<ResourceLeaf> borrowed_inputs;
+        auto add_slot = [&](TypeId id) {
+            const auto index = buffer_slots.size();
+            BufferSlot slot{builder.CreateAlloca(type(id), nullptr, "resource.handle"),
+                            builder.CreateAlloca(builder.getInt1Ty(), nullptr, "resource.active"), type(id), id};
+            builder.CreateStore(llvm::Constant::getNullValue(slot.type), slot.value);
+            builder.CreateStore(builder.getFalse(), slot.active);
+            buffer_slots.push_back(slot);
+            return index;
+        };
+        for (std::size_t j = 0; j < function.places.size(); ++j)
+            if (tir.types.is_resource(function.places[j].type)) {
+                place_slots[j] = add_slot(function.places[j].type);
+                if (parameters[j]) {
+                    const auto& slot = buffer_slots[*place_slots[j]];
+                    builder.CreateStore(parameters[j], slot.value);
+                    builder.CreateStore(builder.getTrue(), slot.active);
+                    leaves(slot.source_type, parameters[j], builder.getTrue(), borrowed_inputs);
+                }
+            }
+        for (std::size_t j = 0; j < function.values.size(); ++j)
+            if (tir.types.is_resource(function.values[j].type)) value_slots[j] = add_slot(function.values[j].type);
+        auto discard_slot = [&](std::size_t index, const std::vector<ResourceLeaf>& retained) {
+            const auto& slot = buffer_slots[index];
+            auto* old = builder.CreateLoad(slot.type, slot.value);
+            std::vector<ResourceLeaf> owned;
+            leaves(slot.source_type, old, builder.CreateLoad(builder.getInt1Ty(), slot.active), owned);
+            builder.CreateStore(builder.getFalse(), slot.active);
+            std::vector<ResourceLeaf> others = borrowed_inputs;
+            others.insert(others.end(), retained.begin(), retained.end());
+            for (std::size_t j = 0; j < buffer_slots.size(); ++j) {
+                if (j == index) continue;
+                const auto& other = buffer_slots[j];
+                leaves(other.source_type, builder.CreateLoad(other.type, other.value),
+                    builder.CreateLoad(builder.getInt1Ty(), other.active), others);
+            }
+            for (std::size_t i = 0; i < owned.size(); ++i) {
+                const auto& leaf = owned[i];
+                llvm::Value* release = builder.CreateAnd(leaf.active, leaf.heap);
+                auto retain = [&](const ResourceLeaf& other) {
+                    if (leaf.native != other.native) return;
+                    llvm::Value* same = builder.getTrue();
+                    if (leaf.native) {
+                        const auto& fields = tir.types.get(*leaf.native).parameters;
+                        for (std::size_t k = 0; k < fields.size(); ++k) {
+                            auto* a = builder.CreateExtractValue(leaf.data, {static_cast<unsigned>(k)});
+                            auto* b = builder.CreateExtractValue(other.data, {static_cast<unsigned>(k)});
+                            if (tir.types.is_float(fields[k])) {
+                                auto* bits = fields[k] == tir.types.f32() ? builder.getInt32Ty() : builder.getInt64Ty();
+                                a = builder.CreateBitCast(a, bits); b = builder.CreateBitCast(b, bits);
+                            }
+                            same = builder.CreateAnd(same, builder.CreateICmpEQ(a, b));
+                        }
+                    } else same = builder.CreateICmpEQ(leaf.data, other.data);
+                    release = builder.CreateAnd(release, builder.CreateNot(builder.CreateAnd(other.active, same)));
+                };
+                for (const auto& other : others) retain(other);
+                // A payload may store the same immutable string more than once.
+                for (std::size_t j = i + 1; j < owned.size(); ++j) retain(owned[j]);
+                auto* drop = llvm::BasicBlock::Create(context, "resource.drop", target);
+                auto* next = llvm::BasicBlock::Create(context, "resource.next", target);
+                builder.CreateCondBr(release, drop, next);
+                builder.SetInsertPoint(drop);
+                if (leaf.native) builder.CreateCall(functions.at(tir.types.get(*leaf.native).releaser->value), {leaf.data});
+                else {
+                    const auto runtime = module.getOrInsertFunction(leaf.string ? "__taipan_str_free" : "__taipan_buffer_free",
+                        llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
+                    builder.CreateCall(runtime, {leaf.data});
+                }
+                builder.CreateBr(next);
+                builder.SetInsertPoint(next);
+            }
+        };
+        auto store_slot = [&](std::size_t index, llvm::Value* value) {
+            std::vector<ResourceLeaf> retained;
+            leaves(buffer_slots[index].source_type, value, builder.getTrue(), retained);
+            discard_slot(index, retained);
+            builder.CreateStore(value, buffer_slots[index].value);
+            builder.CreateStore(builder.getTrue(), buffer_slots[index].active);
+        };
+        auto definition = [&](ValueId id, Span span) {
+            auto* value = values.at(id.value);
+            if (!value) throw DiagnosticError(DiagnosticKind::Internal, "missing TIR value definition", span);
+            return value;
+        };
+        auto array_index = [&](ValueId object, ValueId index, Span span) -> llvm::Value* {
+            const auto array = function.values.at(object.value).type;
+            const auto source = function.values.at(index.value).type;
+            auto* operand = definition(index, span);
+            const auto length = *tir.types.get(array).array_length;
+            if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(operand)) {
+                std::uint64_t normalized;
+                if (taipan_array_index(constant->getZExtValue(), tir.types.integer_width(source), tir.types.integer_signed(source), length, &normalized))
+                    return builder.getInt64(normalized);
+            }
+            const auto runtime = module.getOrInsertFunction("__taipan_array_index", llvm::FunctionType::get(builder.getInt64Ty(),
+                {builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt32Ty(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
+            return builder.CreateCall(runtime, {integer64(operand, source), builder.getInt32(tir.types.integer_width(source)),
+                builder.getInt32(tir.types.integer_signed(source)), builder.getInt64(length), builder.getInt64(span.start)});
+        };
+        std::map<std::size_t, llvm::Value*> array_storage;
+        auto materialize_array = [&](ValueId id, Span span, bool at_definition = false) -> llvm::Value* {
+            const auto root = memory.array_backings.at(id.value).value_or(id.value);
+            if (const auto found = array_storage.find(root); found != array_storage.end()) return found->second;
+            auto* object = root < function.values.size() ? definition(ValueId{static_cast<std::uint32_t>(root)}, span)
+                : target->getArg(root - function.values.size());
+            if (object->getType() != type(function.values[id.value].type))
+                throw DiagnosticError(DiagnosticKind::Internal, "array backing type does not match its logical version", span);
+            llvm::Value* storage;
+            if (auto* constant = llvm::dyn_cast<llvm::Constant>(object)) {
+                storage = constant_array(constant);
+            } else {
+                llvm::IRBuilder<> allocation(&target->getEntryBlock(), target->getEntryBlock().begin());
+                storage = allocation.CreateAlloca(object->getType(), nullptr, "array.read");
+                llvm::IRBuilder<> initialization(context);
+                if (at_definition) initialization.SetInsertPoint(builder.GetInsertBlock(), builder.GetInsertPoint());
+                else if (auto* instruction = llvm::dyn_cast<llvm::Instruction>(object)) {
+                    if (llvm::isa<llvm::PHINode>(instruction)) initialization.SetInsertPoint(instruction->getParent(), instruction->getParent()->getFirstNonPHIIt());
+                    else initialization.SetInsertPoint(instruction->getParent(), std::next(instruction->getIterator()));
+                } else initialization.SetInsertPoint(&target->getEntryBlock(), std::next(llvm::cast<llvm::Instruction>(storage)->getIterator()));
+                initialization.CreateStore(object, storage);
+            }
+            array_storage.emplace(root, storage);
+            return storage;
+        };
+        std::vector<std::vector<llvm::Value*>> outgoing(function.blocks.size());
+        std::vector<llvm::BasicBlock*> exits(function.blocks.size());
+        struct PendingPhi {
+            llvm::PHINode* phi;
+            BlockId block;
+            std::size_t place;
+        };
+        std::vector<PendingPhi> pending_phis;
+        std::vector<llvm::PHINode*> phis;
+        for (const auto block_id : flow.order) {
+            builder.SetInsertPoint(blocks[block_id.value]);
+            auto places = parameters;
+            if (block_id != function.entry) {
+                const auto& predecessors = flow.predecessors[block_id.value];
+                places.assign(function.places.size(), nullptr);
+                for (std::size_t j = 0; j < places.size(); ++j) {
+                    if (place_slots[j] || addressed[j]) continue;
+                    if (!memory.initialized_in[block_id.value][j]) continue;
+                    bool complete = true;
+                    bool same = true;
+                    for (const auto predecessor : predecessors) {
+                        if (outgoing[predecessor.value].empty()) {
+                            complete = false;
+                            continue;
+                        }
+                        auto* incoming = outgoing[predecessor.value][j];
+                        if (!incoming)
+                            throw DiagnosticError(DiagnosticKind::Internal, "missing TIR place definition", function.places[j].span);
+                        if (!places[j]) places[j] = incoming;
+                        else same &= incoming == places[j];
+                    }
+                    if (!complete || !same) {
+                        auto* phi = builder.CreatePHI(type(function.places[j].type), predecessors.size());
+                        pending_phis.push_back({phi, block_id, j});
+                        phis.push_back(phi);
+                        places[j] = phi;
+                    }
+                }
+            }
+            const auto& cleanups = memory.cleanups.at(block_id.value);
+            std::size_t next_cleanup = 0;
+            auto cleanup_before = [&](std::size_t position, const std::vector<ResourceLeaf>& retained) {
+                while (next_cleanup < cleanups.size() && cleanups[next_cleanup].before_instruction == position) {
+                    const auto& cleanup = cleanups[next_cleanup++];
+                    for (const auto id : cleanup.tasks) release_execution(task_slots.at(id.value), true);
+                    for (const auto id : cleanup.values) discard_slot(*value_slots.at(id.value), retained);
+                    for (const auto id : cleanup.places) discard_slot(*place_slots.at(id.value), retained);
+                    for (const auto id : cleanup.executors) release_execution(executor_slots.at(id.value), false);
+                }
+            };
+            const auto& instructions = function.blocks[block_id.value].instructions;
+            for (std::size_t instruction_index = 0; instruction_index < instructions.size(); ++instruction_index) {
+                cleanup_before(instruction_index, {});
+                const auto& instruction = instructions[instruction_index];
+                if (const auto* store = std::get_if<TirStore>(&instruction)) {
+                    builder.CreateStore(definition(store->value, store->span), definition(store->pointer, store->span));
+                    continue;
+                }
+                if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                    auto* value = definition(assign->value, function.places.at(assign->place.value).span);
+                    if (place_slots.at(assign->place.value)) store_slot(*place_slots[assign->place.value], value);
+                    if (addressed.at(assign->place.value)) builder.CreateStore(value, addressed[assign->place.value]);
+                    places.at(assign->place.value) = value;
+                    continue;
+                }
+                const auto id = std::get<ValueId>(instruction);
+                const auto& value = function.values.at(id.value);
+                llvm::Value* emitted;
+                if (const auto* executor = std::get_if<TirExecutorCreate>(&value.kind)) {
+                    const auto create = module.getOrInsertFunction("__taipan_executor_create",
+                        llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt32Ty(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
+                    emitted = builder.CreateCall(create, {builder.getInt32(static_cast<unsigned>(executor->mode)),
+                        executor->workers ? definition(*executor->workers, value.span) : builder.getInt64(0), builder.getInt64(value.span.start)});
+                    builder.CreateStore(emitted, executor_slots.at(id.value));
+                } else if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
+                    std::vector<llvm::Type*> fields;
+                    for (const auto argument : task->arguments) fields.push_back(type(function.values.at(argument.value).type));
+                    auto* frame_type = llvm::StructType::get(context, fields);
+                    llvm::IRBuilder<> allocation(&target->getEntryBlock(), target->getEntryBlock().begin());
+                    auto* frame = allocation.CreateAlloca(frame_type, nullptr, "task.arguments");
+                    for (unsigned j = 0; j < task->arguments.size(); ++j)
+                        builder.CreateStore(definition(task->arguments[j], value.span), builder.CreateStructGEP(frame_type, frame, j));
+                    auto* callback = llvm::Function::Create(
+                        llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false),
+                        llvm::Function::InternalLinkage, "__taipan_task_entry." + std::to_string(function.id.value) + "." + std::to_string(id.value), module);
+                    llvm::IRBuilder<> resume(llvm::BasicBlock::Create(context, "entry", callback));
+                    std::vector<llvm::Value*> arguments;
+                    for (unsigned j = 0; j < fields.size(); ++j)
+                        arguments.push_back(resume.CreateLoad(fields[j], resume.CreateStructGEP(frame_type, callback->getArg(0), j)));
+                    // Scalar results have no public retrieval operation in this stage.
+                    resume.CreateCall(functions.at(task->function.value), arguments);
+                    resume.CreateRetVoid();
+                    const auto submit = module.getOrInsertFunction("__taipan_task_start",
+                        llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy(), builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()}, false));
+                    emitted = builder.CreateCall(submit, {definition(task->executor, value.span), callback, frame, builder.getInt64(value.span.start)});
+                    builder.CreateStore(emitted, task_slots.at(id.value));
+                } else if (const auto* address = std::get_if<TirAddress>(&value.kind)) {
+                    emitted = addressed.at(address->place.value);
+                    auto element = function.places.at(address->place.value).type;
+                    for (const auto field : address->fields) {
+                        emitted = builder.CreateStructGEP(type(element), emitted, field);
+                        element = tir.types.get(element).parameters.at(field);
+                    }
+                } else if (const auto* load = std::get_if<TirLoad>(&value.kind)) {
+                    emitted = builder.CreateLoad(type(value.type), definition(load->pointer, value.span));
+                } else if (const auto* array = std::get_if<TirArray>(&value.kind)) {
+                    emitted = llvm::Constant::getNullValue(type(value.type));
+                    for (unsigned j = 0; j < array->elements.size(); ++j)
+                        emitted = builder.CreateInsertValue(emitted, definition(array->elements[j], value.span), {j});
+                } else if (const auto* index = std::get_if<TirArrayIndex>(&value.kind)) {
+                    auto* position = array_index(index->object, index->index, value.span);
+                    auto* object = definition(index->object, value.span);
+                    if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(position); constant && constant->getZExtValue() <= UINT32_MAX) {
+                        emitted = builder.CreateExtractValue(object, {static_cast<unsigned>(constant->getZExtValue())});
+                    } else {
+                        auto* storage = materialize_array(index->object, value.span);
+                        auto* element = builder.CreateInBoundsGEP(object->getType(), storage, {builder.getInt64(0), position});
+                        emitted = builder.CreateLoad(type(value.type), element);
+                    }
+                } else if (const auto* update = std::get_if<TirArrayUpdate>(&value.kind)) {
+                    auto* position = array_index(update->object, update->index, value.span);
+                    auto* object = definition(update->object, value.span);
+                    auto* replacement = definition(update->value, value.span);
+                    if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(position); constant && constant->getZExtValue() <= UINT32_MAX) {
+                        emitted = builder.CreateInsertValue(object, replacement, {static_cast<unsigned>(constant->getZExtValue())});
+                    } else {
+                        llvm::IRBuilder<> allocation(&target->getEntryBlock(), target->getEntryBlock().begin());
+                        auto* storage = allocation.CreateAlloca(object->getType(), nullptr, "array.update");
+                        builder.CreateStore(object, storage);
+                        auto* element = builder.CreateInBoundsGEP(object->getType(), storage, {builder.getInt64(0), position});
+                        builder.CreateStore(replacement, element);
+                        emitted = builder.CreateLoad(object->getType(), storage);
+                        if (memory.array_backings[id.value] == std::optional<std::size_t>{id.value})
+                            array_storage.emplace(id.value, storage);
+                    }
+                } else if (const auto* slice = std::get_if<TirSlice>(&value.kind)) {
+                    auto* source = definition(slice->object, value.span);
+                    const auto source_type = function.values[slice->object.value].type;
+                    llvm::Value *data, *length, *stride;
+                    if (tir.types.get(source_type).kind == TypeKind::Array) {
+                        llvm::Value* storage;
+                        if (memory.array_backings[slice->object.value]) storage = materialize_array(slice->object, value.span);
+                        else if (auto* constant = llvm::dyn_cast<llvm::Constant>(source)) storage = constant_array(constant);
+                        else {
+                            llvm::IRBuilder<> allocation(&target->getEntryBlock(), target->getEntryBlock().begin());
+                            storage = allocation.CreateAlloca(source->getType(), nullptr, "slice.backing");
+                            builder.CreateStore(source, storage);
+                        }
+                        data = builder.CreateInBoundsGEP(source->getType(), storage, {builder.getInt64(0), builder.getInt64(0)});
+                        length = builder.getInt64(*tir.types.get(source_type).array_length);
+                        stride = builder.getInt64(1);
+                    } else {
+                        data = builder.CreateExtractValue(source, {0});
+                        length = builder.CreateExtractValue(source, {1});
+                        stride = builder.CreateExtractValue(source, {2});
+                    }
+                    llvm::IRBuilder<> allocation(&target->getEntryBlock(), target->getEntryBlock().begin());
+                    auto* bounds = allocation.CreateAlloca(slice_bounds_type, nullptr, "slice.bounds");
+                    const auto runtime = module.getOrInsertFunction("__taipan_slice_normalize", llvm::FunctionType::get(builder.getVoidTy(),
+                        {builder.getPtrTy(), builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt64Ty()}, false));
+                    builder.CreateCall(runtime, {bounds, length,
+                        slice->start ? definition(*slice->start, value.span) : builder.getInt64(0),
+                        slice->stop ? definition(*slice->stop, value.span) : builder.getInt64(0),
+                        slice->step ? definition(*slice->step, value.span) : builder.getInt64(1),
+                        builder.getInt32((slice->start ? 1 : 0) | (slice->stop ? 2 : 0)), builder.getInt64(value.span.start)});
+                    auto* normalized = builder.CreateLoad(slice_bounds_type, bounds);
+                    auto* start = builder.CreateExtractValue(normalized, {0});
+                    auto* count = builder.CreateExtractValue(normalized, {1});
+                    auto* step = builder.CreateExtractValue(normalized, {2});
+                    const auto element = tir.types.get(value.type).parameters.front();
+                    auto* pointer = builder.CreateInBoundsGEP(type(element), data, builder.CreateMul(start, stride));
+                    emitted = llvm::UndefValue::get(slice_type);
+                    emitted = builder.CreateInsertValue(emitted, pointer, {0});
+                    emitted = builder.CreateInsertValue(emitted, count, {1});
+                    emitted = builder.CreateInsertValue(emitted, builder.CreateMul(step, stride), {2});
+                } else if (const auto* index = std::get_if<TirSliceIndex>(&value.kind)) {
+                    auto* source = definition(index->object, value.span);
+                    const auto index_type = function.values[index->index.value].type;
+                    auto* operand = integer64(definition(index->index, value.span), index_type);
+                    const auto runtime = module.getOrInsertFunction("__taipan_slice_index", llvm::FunctionType::get(builder.getInt64Ty(),
+                        {builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt32Ty(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
+                    auto* position = builder.CreateCall(runtime, {operand, builder.getInt32(tir.types.integer_width(index_type)), builder.getInt32(tir.types.integer_signed(index_type)),
+                        builder.CreateExtractValue(source, {1}), builder.getInt64(value.span.start)});
+                    auto* offset = builder.CreateMul(position, builder.CreateExtractValue(source, {2}));
+                    auto* pointer = builder.CreateInBoundsGEP(type(value.type), builder.CreateExtractValue(source, {0}), offset);
+                    emitted = builder.CreateLoad(type(value.type), pointer);
+                } else if (const auto* integer = std::get_if<TirInteger>(&value.kind)) {
+                    if (tir.types.is_float(value.type)) {
+                        llvm::APFloat number(value.type == tir.types.f32() ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble());
+                        auto status = number.convertFromString(std::to_string(integer->value), llvm::APFloat::rmNearestTiesToEven);
+                        if (!status) throw DiagnosticError(DiagnosticKind::Internal, llvm::toString(status.takeError()), value.span);
+                        emitted = llvm::ConstantFP::get(context, number);
+                    } else emitted = llvm::ConstantInt::get(type(value.type), integer->value, true);
+                } else if (const auto* floating = std::get_if<TirFloat>(&value.kind)) {
+                    llvm::APFloat number(value.type == tir.types.f32() ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble());
+                    auto status = number.convertFromString(floating->text, llvm::APFloat::rmNearestTiesToEven);
+                    if (!status) throw DiagnosticError(DiagnosticKind::Internal, llvm::toString(status.takeError()), value.span);
+                    emitted = llvm::ConstantFP::get(context, number);
+                } else if (const auto* unary = std::get_if<TirNegate>(&value.kind)) {
+                    auto* operand = definition(unary->operand, value.span);
+                    emitted = tir.types.is_float(value.type) ? builder.CreateFNeg(operand)
+                        : checked_integer(BinaryOp::Subtract, llvm::ConstantInt::get(operand->getType(), 0), operand, value.type, value.span);
+                } else if (const auto* unary = std::get_if<TirBitNot>(&value.kind)) {
+                    emitted = builder.CreateNot(definition(unary->operand, value.span));
+                } else if (const auto* character = std::get_if<TirChar>(&value.kind)) {
+                    emitted = builder.getInt32(character->value);
+                } else if (const auto* string = std::get_if<TirStringLiteral>(&value.kind)) {
+                    if (value.type != tir.types.string_literal() && value.type != tir.types.string()
+                        && tir.types.get(value.type).kind != TypeKind::Pointer) {
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid string literal type", value.span);
+                    }
+                    auto* data = builder.CreateGlobalString(
+                        llvm::StringRef(string->value.data(), string->value.size()), ".print.string");
+                    emitted = tir.types.get(value.type).kind == TypeKind::Pointer ? static_cast<llvm::Constant*>(data) : value.type == tir.types.string()
+                        ? llvm::ConstantStruct::get(managed_string_type, {data, builder.getInt64(string->value.size()), builder.getFalse()})
+                        : llvm::ConstantStruct::get(string_type, {data, llvm::ConstantInt::get(size_type, string->value.size())});
+                } else if (const auto* boolean = std::get_if<TirBool>(&value.kind)) {
+                    emitted = builder.getInt1(boolean->value);
+                } else if (std::holds_alternative<TirNone>(value.kind)) {
+                    emitted = llvm::Constant::getNullValue(type(value.type));
+                } else if (const auto* construct = std::get_if<TirEnumConstruct>(&value.kind)) {
+                    emitted = llvm::Constant::getNullValue(type(value.type));
+                    emitted = builder.CreateInsertValue(emitted, builder.getInt32(construct->variant), {0});
+                    const auto offset = tir.types.variant_offset(value.type, construct->variant);
+                    for (std::uint32_t i = 0; i < construct->arguments.size(); ++i)
+                        emitted = builder.CreateInsertValue(emitted, definition(construct->arguments[i], value.span), {1 + offset + i});
+                } else if (const auto* tag = std::get_if<TirTag>(&value.kind)) {
+                    emitted = builder.CreateExtractValue(definition(tag->object, value.span), {0});
+                } else if (const auto* field = std::get_if<TirEnumField>(&value.kind)) {
+                    emitted = builder.CreateExtractValue(definition(field->object, value.span), {1 + field->index});
+                } else if (const auto* read = std::get_if<TirRead>(&value.kind)) {
+                    emitted = addressed.at(read->place.value) ? builder.CreateLoad(type(value.type), addressed[read->place.value]) : place_slots.at(read->place.value)
+                        ? builder.CreateLoad(buffer_slots[*place_slots[read->place.value]].type, buffer_slots[*place_slots[read->place.value]].value)
+                        : places.at(read->place.value);
+                    if (!emitted) throw DiagnosticError(DiagnosticKind::Internal, "missing TIR place definition", value.span);
+                } else if (const auto* construct = std::get_if<TirConstruct>(&value.kind)) {
+                    emitted = llvm::PoisonValue::get(type(value.type));
+                    for (std::size_t index = 0; index < construct->arguments.size(); ++index)
+                        emitted = builder.CreateInsertValue(emitted,
+                            definition(construct->arguments[index], value.span), {construct->fields[index]});
+                } else if (const auto* field = std::get_if<TirField>(&value.kind)) {
+                    emitted = builder.CreateExtractValue(definition(field->object, value.span), {field->index});
+                } else if (const auto* update = std::get_if<TirUpdateField>(&value.kind)) {
+                    emitted = builder.CreateInsertValue(definition(update->object, value.span),
+                        definition(update->value, value.span), {update->index});
+                } else if (const auto* receiver = std::get_if<TirReceiver>(&value.kind)) {
+                    emitted = receiver_results.at(receiver->call.value);
+                    if (!emitted)
+                        throw DiagnosticError(DiagnosticKind::Internal, "missing LLVM receiver result", value.span);
+                } else if (const auto* binary = std::get_if<TirBinary>(&value.kind)) {
+                    auto* lhs = definition(binary->lhs, value.span);
+                    auto* rhs = definition(binary->rhs, value.span);
+                    const auto operand_type = function.values.at(binary->lhs.value).type;
+                    const bool unsigned_integer = operand_type == tir.types.character() || (tir.types.is_integer(operand_type) && !tir.types.integer_signed(operand_type));
+                    if (binary->op == BinaryOp::ShiftLeft || binary->op == BinaryOp::ShiftRight) {
+                        const auto count_type = function.values.at(binary->rhs.value).type;
+                        const auto runtime = module.getOrInsertFunction("__taipan_check_shift",
+                            llvm::FunctionType::get(builder.getVoidTy(), {builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt64Ty()}, false));
+                        builder.CreateCall(runtime, {integer64(rhs, count_type), builder.getInt32(tir.types.integer_width(operand_type)), builder.getInt64(value.span.start)});
+                        rhs = builder.CreateZExtOrTrunc(rhs, lhs->getType());
+                        emitted = binary->op == BinaryOp::ShiftLeft ? builder.CreateShl(lhs, rhs)
+                            : unsigned_integer ? builder.CreateLShr(lhs, rhs) : builder.CreateAShr(lhs, rhs);
+                    } else if (tir.types.is_integer(operand_type) &&
+                            (binary->op == BinaryOp::Divide || binary->op == BinaryOp::FloorDivide || binary->op == BinaryOp::Modulo)) {
+                        std::vector<llvm::Value*> arguments{integer64(lhs, operand_type), integer64(rhs, operand_type)};
+                        std::vector<llvm::Type*> parameters{builder.getInt64Ty(), builder.getInt64Ty()};
+                        const bool true_division = binary->op == BinaryOp::Divide;
+                        arguments.push_back(builder.getInt32(tir.types.integer_width(operand_type)));
+                        arguments.push_back(builder.getInt32(tir.types.integer_signed(operand_type)));
+                        parameters.push_back(builder.getInt32Ty());
+                        parameters.push_back(builder.getInt32Ty());
+                        if (!true_division) {
+                            arguments.push_back(builder.getInt32(binary->op == BinaryOp::Modulo ? TAIPAN_INT_MOD : TAIPAN_INT_FLOOR));
+                            parameters.push_back(builder.getInt32Ty());
+                        }
+                        arguments.push_back(builder.getInt64(value.span.start));
+                        parameters.push_back(builder.getInt64Ty());
+                        const auto runtime = module.getOrInsertFunction(true_division ? "__taipan_int_ratio" : "__taipan_int_binary",
+                            llvm::FunctionType::get(true_division ? builder.getDoubleTy() : builder.getInt64Ty(), parameters, false));
+                        emitted = builder.CreateCall(runtime, arguments);
+                        if (!true_division) emitted = builder.CreateTruncOrBitCast(emitted, type(value.type));
+                    } else if (tir.types.is_float(operand_type)) {
+                        switch (binary->op) {
+                        case BinaryOp::Add: emitted = builder.CreateFAdd(lhs, rhs); break;
+                        case BinaryOp::Subtract: emitted = builder.CreateFSub(lhs, rhs); break;
+                        case BinaryOp::Multiply: emitted = builder.CreateFMul(lhs, rhs); break;
+                        case BinaryOp::Divide: emitted = builder.CreateFDiv(lhs, rhs); break;
+                        case BinaryOp::Less: emitted = builder.CreateFCmpOLT(lhs, rhs); break;
+                        case BinaryOp::Greater: emitted = builder.CreateFCmpOGT(lhs, rhs); break;
+                        case BinaryOp::Equal: emitted = builder.CreateFCmpOEQ(lhs, rhs); break;
+                        case BinaryOp::NotEqual: emitted = builder.CreateFCmpUNE(lhs, rhs); break;
+                        case BinaryOp::LessEqual: emitted = builder.CreateFCmpOLE(lhs, rhs); break;
+                        case BinaryOp::GreaterEqual: emitted = builder.CreateFCmpOGE(lhs, rhs); break;
+                        default: throw DiagnosticError(DiagnosticKind::Internal, "invalid float operation", value.span);
+                        }
+                    } else if (operand_type == tir.types.string()) {
+                        const auto runtime = module.getOrInsertFunction("__taipan_str_compare", llvm::FunctionType::get(builder.getInt32Ty(),
+                            {builder.getPtrTy(), builder.getInt64Ty(), builder.getPtrTy(), builder.getInt64Ty()}, false));
+                        auto* compared = builder.CreateCall(runtime, {builder.CreateExtractValue(lhs, {0}), builder.CreateExtractValue(lhs, {1}),
+                            builder.CreateExtractValue(rhs, {0}), builder.CreateExtractValue(rhs, {1})});
+                        if (binary->op == BinaryOp::Equal) emitted = builder.CreateICmpEQ(compared, builder.getInt32(0));
+                        else if (binary->op == BinaryOp::NotEqual) emitted = builder.CreateICmpNE(compared, builder.getInt32(0));
+                        else if (binary->op == BinaryOp::Less) emitted = builder.CreateICmpSLT(compared, builder.getInt32(0));
+                        else if (binary->op == BinaryOp::Greater) emitted = builder.CreateICmpSGT(compared, builder.getInt32(0));
+                        else if (binary->op == BinaryOp::LessEqual) emitted = builder.CreateICmpSLE(compared, builder.getInt32(0));
+                        else if (binary->op == BinaryOp::GreaterEqual) emitted = builder.CreateICmpSGE(compared, builder.getInt32(0));
+                        else throw DiagnosticError(DiagnosticKind::Internal, "invalid str comparison", value.span);
+                    } else switch (binary->op) {
+                    case BinaryOp::Add:
+                    case BinaryOp::Subtract:
+                    case BinaryOp::Multiply: emitted = checked_integer(binary->op, lhs, rhs, operand_type, value.span); break;
+                    case BinaryOp::BitAnd: emitted = builder.CreateAnd(lhs, rhs); break;
+                    case BinaryOp::BitOr: emitted = builder.CreateOr(lhs, rhs); break;
+                    case BinaryOp::BitXor: emitted = builder.CreateXor(lhs, rhs); break;
+                    case BinaryOp::Divide:
+                        throw DiagnosticError(DiagnosticKind::Internal,
+                            "unsupported division reached LLVM backend", value.span);
+                    case BinaryOp::Less:
+                        emitted = unsigned_integer ? builder.CreateICmpULT(lhs, rhs) : builder.CreateICmpSLT(lhs, rhs); break;
+                    case BinaryOp::Greater:
+                        emitted = unsigned_integer ? builder.CreateICmpUGT(lhs, rhs) : builder.CreateICmpSGT(lhs, rhs); break;
+                    case BinaryOp::Equal: emitted = builder.CreateICmpEQ(lhs, rhs); break;
+                    case BinaryOp::NotEqual: emitted = builder.CreateICmpNE(lhs, rhs); break;
+                    case BinaryOp::LessEqual:
+                        emitted = unsigned_integer ? builder.CreateICmpULE(lhs, rhs) : builder.CreateICmpSLE(lhs, rhs); break;
+                    case BinaryOp::GreaterEqual:
+                        emitted = unsigned_integer ? builder.CreateICmpUGE(lhs, rhs) : builder.CreateICmpSGE(lhs, rhs); break;
+                    default: throw DiagnosticError(DiagnosticKind::Internal, "unknown binary operation", value.span);
+                    }
+                } else if (const auto* builtin = std::get_if<TirBuiltinCall>(&value.kind)) {
+                    if (auto* core = lower_core_builtin(builder, module, tir.types, function, *builtin, value,
+                            type, definition, materialize_array, checked_integer)) {
+                        emitted = core;
+                    } else if (builtin->builtin == BuiltinId::CharConvert) {
+                        const auto argument = builtin->arguments.at(0);
+                        const auto from = function.values.at(argument.value).type;
+                        auto* operand = definition(argument, value.span);
+                        if (from == tir.types.character()) emitted = operand;
+                        else if (from == tir.types.string()) {
+                            const auto runtime = module.getOrInsertFunction("__taipan_char_from_str", llvm::FunctionType::get(builder.getInt32Ty(),
+                                {builder.getPtrTy(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
+                            emitted = builder.CreateCall(runtime, {builder.CreateExtractValue(operand, {0}), builder.CreateExtractValue(operand, {1}), builder.getInt64(value.span.start)});
+                        } else {
+                            const auto runtime = module.getOrInsertFunction("__taipan_char_from_int", llvm::FunctionType::get(builder.getInt32Ty(),
+                                {builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt64Ty()}, false));
+                            emitted = builder.CreateCall(runtime, {integer64(operand, from), builder.getInt32(tir.types.integer_signed(from)), builder.getInt64(value.span.start)});
+                        }
+                    } else if (builtin->builtin == BuiltinId::StringFromChar) {
+                        const auto runtime = module.getOrInsertFunction("__taipan_str_from_char", llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt32Ty()}, false));
+                        auto* data = builder.CreateCall(runtime, {definition(builtin->arguments.at(0), value.span)});
+                        const auto bytes = module.getOrInsertFunction("__taipan_str_bytes", llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
+                        emitted = builder.CreateInsertValue(llvm::PoisonValue::get(managed_string_type), data, {0});
+                        emitted = builder.CreateInsertValue(emitted, builder.CreateCall(bytes, {data}), {1});
+                        emitted = builder.CreateInsertValue(emitted, builder.getTrue(), {2});
+                    } else if (builtin->builtin == BuiltinId::Length && tir.types.get(function.values.at(builtin->arguments.at(0).value).type).kind == TypeKind::Slice) {
+                        emitted = builder.CreateExtractValue(definition(builtin->arguments.at(0), value.span), {1});
+                    } else if (builtin->builtin == BuiltinId::Length && tir.types.get(function.values.at(builtin->arguments.at(0).value).type).kind == TypeKind::Array) {
+                        emitted = builder.getInt64(*tir.types.get(function.values.at(builtin->arguments.at(0).value).type).array_length);
+                    } else if (is_string_builtin(builtin->builtin)) {
+                        auto ids = builtin->arguments;
+                        if (builtin->builtin == BuiltinId::StringRepeat && function.values.at(ids.at(0).value).type != tir.types.string()) std::swap(ids[0], ids[1]);
+                        std::vector<llvm::Value*> arguments;
+                        for (const auto argument : ids) {
+                            auto* operand = definition(argument, value.span);
+                            if (function.values.at(argument.value).type == tir.types.string()) {
+                                arguments.push_back(builder.CreateExtractValue(operand, {0}));
+                                arguments.push_back(builder.CreateExtractValue(operand, {1}));
+                            } else arguments.push_back(operand);
+                        }
+                        const char* name;
+                        switch (builtin->builtin) {
+                        case BuiltinId::Length: name = "__taipan_str_len"; break;
+                        case BuiltinId::StringConcat: name = "__taipan_str_concat"; break;
+                        case BuiltinId::StringRepeat: name = "__taipan_str_repeat"; break;
+                        case BuiltinId::StringIndex: name = "__taipan_str_index"; break;
+                        case BuiltinId::StringSlice: name = "__taipan_str_slice"; break;
+                        case BuiltinId::StringFind: {
+                            name = "__taipan_str_find";
+                            if (ids.size() == 2) arguments.push_back(builder.getInt64(0));
+                            if (ids.size() < 4) {
+                                const auto length = module.getOrInsertFunction("__taipan_str_len", llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy(), builder.getInt64Ty()}, false));
+                                arguments.push_back(builder.CreateCall(length, {arguments[0], arguments[1]}));
+                            }
+                            break;
+                        }
+                        case BuiltinId::StringReplace:
+                            name = "__taipan_str_replace";
+                            if (ids.size() == 3) arguments.push_back(builder.getInt64(-1));
+                            break;
+                        case BuiltinId::StringStrip:
+                            name = "__taipan_str_strip";
+                            if (ids.size() == 1) { arguments.push_back(llvm::ConstantPointerNull::get(builder.getPtrTy())); arguments.push_back(builder.getInt64(0)); }
+                            arguments.push_back(builder.getInt32(ids.size() > 1));
+                            break;
+                        case BuiltinId::StringUpper:
+                        case BuiltinId::StringLower:
+                            name = "__taipan_str_case";
+                            arguments.push_back(builder.getInt32(builtin->builtin == BuiltinId::StringUpper));
+                            break;
+                        default: throw DiagnosticError(DiagnosticKind::Internal, "invalid string builtin", value.span);
+                        }
+                        std::vector<llvm::Type*> parameters;
+                        for (auto* argument : arguments) parameters.push_back(argument->getType());
+                        const bool string_result = value.type == tir.types.string();
+                        llvm::Type* result_type = string_result ? static_cast<llvm::Type*>(builder.getPtrTy()) : builder.getInt64Ty();
+                        const auto runtime = module.getOrInsertFunction(name, llvm::FunctionType::get(result_type, parameters, false));
+                        emitted = builder.CreateCall(runtime, arguments);
+                        if (string_result) {
+                            const auto bytes = module.getOrInsertFunction("__taipan_str_bytes", llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
+                            auto* length = builder.CreateCall(bytes, {emitted});
+                            emitted = builder.CreateInsertValue(llvm::PoisonValue::get(managed_string_type), emitted, {0});
+                            emitted = builder.CreateInsertValue(emitted, length, {1});
+                            emitted = builder.CreateInsertValue(emitted, builder.getTrue(), {2});
+                        }
+                    } else if (builtin->builtin == BuiltinId::BufferCreate) {
+                        auto* length = definition(builtin->arguments.at(0), value.span);
+                        const auto runtime = module.getOrInsertFunction("__taipan_buffer_alloc",
+                            llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty()}, false));
+                        auto* data = builder.CreateCall(runtime, {length});
+                        emitted = builder.CreateInsertValue(llvm::PoisonValue::get(buffer_type), data, {0});
+                        emitted = builder.CreateInsertValue(emitted, length, {1});
+                    } else if (builtin->builtin == BuiltinId::BufferRead || builtin->builtin == BuiltinId::BufferWrite || builtin->builtin == BuiltinId::BufferLength) {
+                        auto* handle = definition(builtin->arguments.at(0), value.span);
+                        auto* length = builder.CreateExtractValue(handle, {1});
+                        if (builtin->builtin == BuiltinId::BufferLength) emitted = length;
+                        else {
+                            const bool write = builtin->builtin == BuiltinId::BufferWrite;
+                            auto* data = builder.CreateExtractValue(handle, {0});
+                            auto* index = definition(builtin->arguments.at(1), value.span);
+                            std::vector<llvm::Type*> types{builder.getPtrTy(), builder.getInt64Ty(), builder.getInt64Ty()};
+                            std::vector<llvm::Value*> arguments{data, length, index};
+                            if (write) { types.push_back(builder.getInt32Ty()); arguments.push_back(definition(builtin->arguments.at(2), value.span)); }
+                            const auto runtime = module.getOrInsertFunction(write ? "__taipan_buffer_write" : "__taipan_buffer_read",
+                                llvm::FunctionType::get(write ? builder.getVoidTy() : builder.getInt32Ty(), types, false));
+                            emitted = builder.CreateCall(runtime, arguments);
+                        }
+                    } else {
+                    if (builtin->builtin == BuiltinId::Assert) {
+                        if (builtin->arguments.size() != 1 || value.type != tir.types.void_type()
+                                || function.values.at(builtin->arguments.front().value).type != tir.types.boolean())
+                            throw DiagnosticError(DiagnosticKind::Internal, "invalid assert builtin call", value.span);
+                        const auto runtime = module.getOrInsertFunction("__taipan_assert",
+                            llvm::FunctionType::get(builder.getVoidTy(), {builder.getInt32Ty(), builder.getInt64Ty()}, false));
+                        emitted = builder.CreateCall(runtime, {
+                            builder.CreateZExt(definition(builtin->arguments.front(), value.span), builder.getInt32Ty()),
+                            builder.getInt64(value.span.start)});
+                        values.at(id.value) = emitted;
+                        continue;
+                    }
+                    if (builtin->builtin == BuiltinId::CheckRangeStep) {
+                        if (builtin->arguments.size() != 1 || value.type != tir.types.void_type())
+                            throw DiagnosticError(DiagnosticKind::Internal, "invalid range step check", value.span);
+                        const auto argument = builtin->arguments.front();
+                        const auto argument_type = function.values.at(argument.value).type;
+                        if (!tir.types.is_integer(argument_type))
+                            throw DiagnosticError(DiagnosticKind::Internal, "invalid range step type", value.span);
+                        auto* step = definition(argument, value.span);
+                        step = integer64(step, argument_type);
+                        const auto runtime = module.getOrInsertFunction("__taipan_check_range_step",
+                            llvm::FunctionType::get(builder.getVoidTy(), {builder.getInt64Ty()}, false));
+                        emitted = builder.CreateCall(runtime, {step});
+                        values.at(id.value) = emitted;
+                        continue;
+                    }
+                    if (builtin->builtin != BuiltinId::Print || builtin->arguments.size() != 1
+                            || value.type != tir.types.void_type()) {
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid print builtin call", value.span);
+                    }
+                    const auto argument = builtin->arguments.front();
+                    auto* printed = definition(argument, value.span);
+                    std::uint32_t kind;
+                    llvm::Value* scalar = builder.getInt64(0);
+                    llvm::Value* data = llvm::ConstantPointerNull::get(builder.getPtrTy());
+                    llvm::Value* length = llvm::ConstantInt::get(size_type, 0);
+                    switch (tir.types.get(function.values.at(argument.value).type).kind) {
+                    case TypeKind::NoneValue:
+                        kind = TAIPAN_PRINT_STRING;
+                        data = builder.CreateGlobalString("None", ".none");
+                        length = llvm::ConstantInt::get(size_type, 4);
+                        break;
+                    case TypeKind::I8:
+                    case TypeKind::I16:
+                    case TypeKind::I32:
+                        kind = TAIPAN_PRINT_I32;
+                        scalar = builder.CreateSExt(printed, builder.getInt64Ty());
+                        break;
+                    case TypeKind::I64:
+                        kind = TAIPAN_PRINT_I64;
+                        scalar = printed;
+                        break;
+                    case TypeKind::U8:
+                    case TypeKind::U16:
+                    case TypeKind::U32:
+                        kind = TAIPAN_PRINT_U32;
+                        scalar = builder.CreateZExt(printed, builder.getInt64Ty());
+                        break;
+                    case TypeKind::U64:
+                        kind = TAIPAN_PRINT_U64;
+                        scalar = printed;
+                        break;
+                    case TypeKind::Char:
+                        kind = TAIPAN_PRINT_CHAR;
+                        scalar = builder.CreateZExt(printed, builder.getInt64Ty());
+                        break;
+                    case TypeKind::Bool:
+                        kind = TAIPAN_PRINT_BOOL;
+                        scalar = builder.CreateZExt(printed, builder.getInt64Ty());
+                        break;
+                    case TypeKind::StringLiteral:
+                    case TypeKind::String:
+                        kind = TAIPAN_PRINT_STRING;
+                        data = builder.CreateExtractValue(printed, 0);
+                        length = builder.CreateExtractValue(printed, 1);
+                        break;
+                    case TypeKind::F32:
+                    case TypeKind::F64:
+                        kind = tir.types.get(function.values.at(argument.value).type).kind == TypeKind::F32 ? TAIPAN_PRINT_F32 : TAIPAN_PRINT_F64;
+                        scalar = builder.CreateBitCast(kind == TAIPAN_PRINT_F32 ? builder.CreateFPExt(printed, builder.getDoubleTy()) : printed, builder.getInt64Ty());
+                        break;
+                    default:
+                        throw DiagnosticError(DiagnosticKind::Internal, "unsupported print argument", value.span);
+                    }
+                    const auto runtime = module.getOrInsertFunction("__taipan_print",
+                        llvm::FunctionType::get(builder.getVoidTy(),
+                            {builder.getInt32Ty(), builder.getInt64Ty(), builder.getPtrTy(), size_type}, false));
+                    emitted = builder.CreateCall(runtime,
+                        {builder.getInt32(kind), scalar, data, length});
+                    }
+                } else {
+                    const auto& call = std::get<TirCall>(value.kind);
+                    std::vector<llvm::Value*> arguments;
+                    for (const auto argument : call.arguments) arguments.push_back(definition(argument, value.span));
+                    const auto& callee = tir.functions.at(call.function.value);
+                    if (callee.foreign && callee.foreign->bridge) {
+                        // The bridge receives addresses of scalar cells; Clang owns the native ABI.
+                        // Allocate once in the entry block, including calls inside loops.
+                        llvm::IRBuilder<> allocation(&target->getEntryBlock(), target->getEntryBlock().begin());
+                        auto* array_type = llvm::ArrayType::get(builder.getPtrTy(), std::max<std::size_t>(1, arguments.size()));
+                        auto* cells = allocation.CreateAlloca(array_type, nullptr, "ffi.arguments");
+                        for (std::size_t j = 0; j < arguments.size(); ++j) {
+                            auto* cell = allocation.CreateAlloca(arguments[j]->getType(), nullptr, "ffi.argument");
+                            builder.CreateStore(arguments[j], cell);
+                            builder.CreateStore(cell, builder.CreateInBoundsGEP(array_type, cells, {builder.getInt32(0), builder.getInt32(j)}));
+                        }
+                        auto* result = value.type == tir.types.void_type() ? nullptr : allocation.CreateAlloca(type(value.type), nullptr, "ffi.result");
+                        emitted = builder.CreateCall(functions.at(call.function.value), {result ? static_cast<llvm::Value*>(result) : llvm::ConstantPointerNull::get(builder.getPtrTy()), cells});
+                        if (result) emitted = builder.CreateLoad(type(value.type), result);
+                    } else {
+                        auto* invocation = builder.CreateCall(functions.at(call.function.value), arguments);
+                        if (callee.foreign) invocation->setAttributes(functions.at(call.function.value)->getAttributes());
+                        emitted = invocation;
+                    }
+                    if (tir.functions.at(call.function.value).mutates_receiver) {
+                        receiver_results[id.value] = builder.CreateExtractValue(emitted, {0});
+                        if (value.type != tir.types.void_type()) emitted = builder.CreateExtractValue(emitted, {1});
+                    }
+                }
+                if (value_slots.at(id.value)) store_slot(*value_slots[id.value], emitted);
+                values.at(id.value) = emitted;
+                // A TIR read after a loop may forward a PHI defined inside it.
+                // Initialize shared snapshots at the TIR definition, not at
+                // that earlier LLVM PHI, to avoid copying on every iteration.
+                if (slice_roots.contains(id.value)) (void)materialize_array(id, value.span, true);
+            }
+            outgoing[block_id.value] = std::move(places);
+            const auto& terminator = function.blocks[block_id.value].terminator;
+            std::vector<ResourceLeaf> returned_data;
+            if (const auto* returned = std::get_if<TirReturn>(&terminator)) {
+                if (returned->value && tir.types.is_resource(function.return_type))
+                    leaves(function.return_type, definition(*returned->value, {}), builder.getTrue(), returned_data);
+                if (returned->receiver && tir.types.is_resource(function.parameters.front()))
+                    leaves(function.parameters.front(), definition(*returned->receiver, {}), builder.getTrue(), returned_data);
+            }
+            cleanup_before(instructions.size(), returned_data);
+            if (const auto* returned = std::get_if<TirReturn>(&terminator)) {
+                // Also cover manually built TIR without source scope metadata.
+                // Source cleanup points have already discarded exited scopes.
+                for (std::size_t j = task_slots.size(); j > 0; --j) release_execution(task_slots[j - 1], true);
+                for (std::size_t j = buffer_slots.size(); j > 0; --j) discard_slot(j - 1, returned_data);
+                for (std::size_t j = executor_slots.size(); j > 0; --j) release_execution(executor_slots[j - 1], false);
+                if (returned->receiver) {
+                    llvm::Value* result = llvm::PoisonValue::get(target->getReturnType());
+                    result = builder.CreateInsertValue(result, definition(*returned->receiver, {}), {0});
+                    if (returned->value) result = builder.CreateInsertValue(result, definition(*returned->value, {}), {1});
+                    builder.CreateRet(result);
+                } else if (returned->value)
+                    builder.CreateRet(definition(*returned->value, {}));
+                else
+                    builder.CreateRetVoid();
+            } else if (const auto* jump = std::get_if<TirJump>(&terminator)) {
+                builder.CreateBr(blocks[jump->target.value]);
+            } else {
+                const auto& branch = std::get<TirBranch>(terminator);
+                auto* condition = definition(branch.condition, {});
+                if (condition->getType() != builder.getInt1Ty()) {
+                    throw DiagnosticError(DiagnosticKind::Internal, "invalid LLVM branch condition", {});
+                }
+                builder.CreateCondBr(condition, blocks[branch.yes.value], blocks[branch.no.value]);
+            }
+            exits[block_id.value] = builder.GetInsertBlock();
+        }
+        for (const auto& pending : pending_phis) {
+            for (const auto predecessor : flow.predecessors[pending.block.value]) {
+                auto* incoming = outgoing[predecessor.value].at(pending.place);
+                if (!incoming)
+                    throw DiagnosticError(DiagnosticKind::Internal, "missing TIR place definition", function.places[pending.place].span);
+                pending.phi->addIncoming(incoming, exits[predecessor.value]);
+            }
+        }
+        bool simplified;
+        do {
+            simplified = false;
+            for (auto*& phi : phis) {
+                if (!phi) continue;
+                llvm::Value* replacement = nullptr;
+                bool same = true;
+                for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+                    auto* incoming = phi->getIncomingValue(index);
+                    if (incoming == phi) continue;
+                    if (!replacement) replacement = incoming;
+                    else same &= incoming == replacement;
+                }
+                if (same && replacement) {
+                    phi->replaceAllUsesWith(replacement);
+                    phi->eraseFromParent();
+                    phi = nullptr;
+                    simplified = true;
+                }
+            }
+        } while (simplified);
+    }
+    if (entrypoint != "main") {
+        if (auto* original = module.getFunction("main")) {
+            original->setName(".taipan.user.main");
+            original->setLinkage(llvm::Function::InternalLinkage);
+        }
+    }
+    if (auto* source_main = module.getFunction(llvm::StringRef(entrypoint.data(), entrypoint.size()));
+            source_main && source_main->getReturnType()->isVoidTy()) {
+        if (!source_main->arg_empty()) {
+            throw DiagnosticError(DiagnosticKind::Internal,
+                "None main with parameters reached LLVM backend", {});
+        }
+        source_main->setName(".taipan.main");
+        source_main->setLinkage(llvm::Function::InternalLinkage);
+        auto* entry = llvm::Function::Create(
+            llvm::FunctionType::get(builder.getInt32Ty(), false),
+            llvm::Function::ExternalLinkage, "main", module);
+        builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", entry));
+        builder.CreateCall(source_main);
+        builder.CreateRet(builder.getInt32(0));
+    }
+    for (const auto& path : bridges) {
+        auto buffer = llvm::MemoryBuffer::getFile(path);
+        if (!buffer) throw std::runtime_error("cannot read foreign bridge: " + buffer.getError().message());
+        auto imported = llvm::parseBitcodeFile((*buffer)->getMemBufferRef(), context);
+        if (!imported) throw std::runtime_error("cannot read Clang bridge bitcode: " + llvm::toString(imported.takeError()));
+        if ((*imported)->getDataLayout() != module.getDataLayout()
+            || (*imported)->getTargetTriple().getArch() != triple.getArch())
+            throw std::runtime_error("Clang bridge target does not match taipanc");
+        if (llvm::Linker::linkModules(module, std::move(*imported), llvm::Linker::Flags::LinkOnlyNeeded))
+            throw std::runtime_error("cannot link foreign bridge bitcode");
+    }
+    std::string errors;
+    llvm::raw_string_ostream error_stream(errors);
+    if (llvm::verifyModule(module, &error_stream)) {
+        throw DiagnosticError(DiagnosticKind::Internal, "invalid LLVM module: " + errors, {});
+    }
+    if (object && options.thin_lto) {
+        // Optimize the complete module before partitioning: pre-link DCE must
+        // see cross-partition uses of C++ linkonce_odr statics and COMDATs.
+        auto process = [&](llvm::Module& unit, bool prelink) {
+            llvm::LoopAnalysisManager loops;
+            llvm::FunctionAnalysisManager functions;
+            llvm::CGSCCAnalysisManager calls;
+            llvm::ModuleAnalysisManager modules;
+            llvm::PassBuilder passes(machine.get());
+            passes.registerModuleAnalyses(modules);
+            passes.registerCGSCCAnalyses(calls);
+            passes.registerFunctionAnalyses(functions);
+            passes.registerLoopAnalyses(loops);
+            passes.crossRegisterProxies(loops, functions, calls, modules);
+            if (prelink) {
+                auto pipeline = passes.buildThinLTOPreLinkDefaultPipeline(llvm::OptimizationLevel::O2);
+                pipeline.run(unit, modules);
+            }
+            std::string errors;
+            llvm::raw_string_ostream error_stream(errors);
+            if (llvm::verifyModule(unit, &error_stream))
+                throw DiagnosticError(DiagnosticKind::Internal, "invalid ThinLTO partition: " + errors, {});
+            if (prelink) return std::string{};
+            const auto& index = modules.getResult<llvm::ModuleSummaryIndexAnalysis>(unit);
+            std::string bytes;
+            llvm::raw_string_ostream stream(bytes);
+            llvm::WriteBitcodeToFile(unit, stream, false, &index, true);
+            return bytes;
+        };
+        (void)process(module, true);
+        std::size_t instructions = 0, largest = 0;
+        bool assembly = !module.getModuleInlineAsm().empty();
+        unsigned independent = 0;
+        for (const auto& function : module) if (!function.isDeclaration()) {
+            instructions += function.getInstructionCount();
+            largest = std::max<std::size_t>(largest, function.getInstructionCount());
+            for (const auto& block : function) for (const auto& instruction : block)
+                if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction); call && call->isInlineAsm()) assembly = true;
+            independent += function.getInstructionCount() >= 64;
+        }
+        // A single-output object remains one ThinLTO bitcode file. Executable
+        // builds can hand multiple independently optimized partitions to LLD.
+        unsigned units = !partitions || assembly ? 1 : std::max(1U, std::min({
+            std::max(1U, options.max_threads), independent,
+            static_cast<unsigned>(std::min<std::size_t>(instructions / 8192, 256)),
+            static_cast<unsigned>(std::min<std::size_t>(1 + (instructions - largest) / 8192, 256))}));
+        auto write = [&](llvm::Module& unit) { return process(unit, false); };
+        if (units == 1) {
+            auto bytes = write(module);
+            if (partitions) { partitions->push_back(std::move(bytes)); return {}; }
+            return bytes;
+        }
+        // SplitModule externalizes locals. Give them a content-derived private
+        // namespace before splitting so separate Taipan/C bitcode inputs cannot
+        // accidentally share internal state or a string/array symbol.
+        std::string original;
+        llvm::raw_string_ostream original_stream(original);
+        llvm::WriteBitcodeToFile(module, original_stream);
+        llvm::MD5 hash;
+        hash.update(original);
+        llvm::MD5::MD5Result digest;
+        hash.final(digest);
+        llvm::SmallString<32> identity;
+        llvm::MD5::stringifyResult(digest, identity);
+        const auto prefix = ".taipan.lto." + identity.str().str() + ".";
+        unsigned local = 0;
+        for (auto& value : module.global_values()) if (value.hasLocalLinkage()) {
+            value.setName(prefix + std::to_string(local++));
+        }
+        llvm::SplitModule(module, units, [&](std::unique_ptr<llvm::Module> unit) {
+            unit->setModuleIdentifier(prefix + std::to_string(partitions->size()));
+            for (auto& value : unit->global_values()) if (value.getName().starts_with(prefix) && !value.hasLocalLinkage())
+                value.setVisibility(llvm::GlobalValue::HiddenVisibility);
+            partitions->push_back(write(*unit));
+        });
+        if (options.used_units) *options.used_units = units;
+        return {};
+    }
+    if (object) {
+        llvm::SmallVector<char, 0> bytes;
+        llvm::raw_svector_ostream stream(bytes);
+        llvm::legacy::PassManager passes;
+        if (machine->addPassesToEmitFile(passes, stream, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+            throw DiagnosticError(DiagnosticKind::Internal, "target cannot emit object files", {});
+        }
+        passes.run(module);
+        return std::string(bytes.begin(), bytes.end());
+    }
+    std::string output;
+    llvm::raw_string_ostream stream(output);
+    module.print(stream, nullptr);
+    return output;
+}
+
+}

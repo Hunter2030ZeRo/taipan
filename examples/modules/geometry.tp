@@ -1,0 +1,12 @@
+proto Value:
+    def value(self) -> i32
+
+@follows(Value)
+struct Point:
+    x: i32
+    y: i32
+    def value(self) -> i32:
+        return self.x + self.y
+
+def identity[T](value: T) -> T:
+    return value

@@ -1,0 +1,139 @@
+enum Message:
+    Text(value: str)
+    Pair(first: str, second: str)
+    Number(value: i64)
+    Closed
+
+enum Envelope:
+    Value(message: Message)
+    Empty
+
+struct Point:
+    x: i64
+    def set_x(self, x: i64) -> None:
+        self.x = x
+
+def size(message: Message) -> i64:
+    match message:
+        case Message.Text(text):
+            return len(text)
+        case Message.Pair(first, second):
+            return len(first) + len(second)
+        case Message.Number(number):
+            return number
+        case Message.Closed:
+            return 0
+
+def identity(message: Message) -> Message:
+    return message
+
+def text(message: Message) -> Optional[str]:
+    match message:
+        case Message.Text(value):
+            return value
+        case _:
+            return None
+
+def make(flag: bool) -> Message:
+    if flag:
+        return Message.Text("가" + "🙂\0")
+    return Message.Number(7)
+
+def nested(envelope: Envelope) -> i64:
+    match envelope:
+        case Envelope.Value(message):
+            return size(message)
+        case Envelope.Empty:
+            return 0
+
+def choose(value: Optional[i64]) -> i64:
+    if value is None:
+        return 0
+    return value + 1
+
+def audit() -> i64:
+    point: Optional[Point] = Point(1)
+    old_point: auto = point
+    if point is not None:
+        point.set_x(2)
+        point.x = 3
+        assert(point.x == 3)
+    if old_point is not None:
+        assert(old_point.x == 1)
+    message: auto = make(True)
+    saved: auto = identity(message)
+    message = make(False)
+    assert(size(saved) == 3)
+    assert(size(message) == 7)
+    assert(nested(Envelope.Value(saved)) == 3)
+    assert(nested(Envelope.Empty) == 0)
+    optional: Optional[str] = text(saved)
+    previous: auto = optional
+    optional = None
+    assert(optional is None)
+    if previous is not None:
+        assert(len(previous) == 3)
+        assert(previous[2] == "\0")
+    else:
+        assert(False)
+    if optional is None or len(optional) > 0:
+        assert(True)
+    else:
+        assert(False)
+    match text(message):
+        case None:
+            assert(True)
+        case value:
+            assert(False)
+    buffer: auto = Buffer(1)
+    match True:
+        case True:
+            buffer.write(0, 11)
+        case False:
+            buffer.write(0, 12)
+    assert(buffer.read(0) == 11)
+    total: i64 = 0
+    for i in range(30):
+        temporary: auto = "x" + "y"
+        pair: auto = Message.Pair(temporary, temporary)
+        pair_saved: auto = pair
+        pair = Message.Closed
+        total = total + size(pair_saved)
+        match i == 0:
+            case True:
+                continue
+            case False:
+                total = total + 1
+    assert(total == 149)
+    count: Optional[i64] = 3
+    while count is not None:
+        if count > 0:
+            count = count - 1
+        else:
+            count = None
+    assert(count is None)
+    for i in range(3):
+        match i > 0:
+            case True:
+                break
+            case False:
+                total = total + i
+    assert(choose(None) == 0)
+    assert(choose(4) == 5)
+    lifted: Optional[Message] = make(True)
+    if lifted is not None:
+        assert(size(lifted) == 3)
+    match False:
+        case True:
+            return 1
+        case False:
+            return 42
+
+@test
+def enum_paths() -> None:
+    assert(audit() == 42)
+
+def main() -> None:
+    print(audit())
+    absent: auto = None
+    print(absent)

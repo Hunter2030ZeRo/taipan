@@ -1,0 +1,108 @@
+def bound(value: i64) -> i64:
+    print(value)
+    return value
+
+def descending(step: i32) -> None:
+    for i in range(3, -2, step):
+        print(i)
+    else:
+        print("descending done")
+
+def main() -> None:
+    for i in range(3):
+        print(i)
+    else:
+        print("done")
+    for i in range(2, 5):
+        print(i)
+    for i in range(1, 7, 2):
+        if i == 3:
+            continue
+        print(i)
+        i = 99
+    else:
+        print("continue done")
+    descending(-2)
+    for i in range(0):
+        print("wrong")
+    else:
+        print("empty")
+    for i in range(3, 1):
+        print("wrong")
+    else:
+        print("empty ascending")
+    for i in range(1, 3, -1):
+        print("wrong")
+    else:
+        print("empty descending")
+    for i in range(2):
+        for j in range(3):
+            print(j)
+            break
+        else:
+            print("wrong")
+    else:
+        print("outer done")
+    for i in range(3):
+        if i == 1:
+            break
+        print(i)
+    else:
+        print("wrong")
+    n: i32 = 0
+    while n < 4:
+        n = n + 1
+        if n == 2:
+            continue
+        if n == 3:
+            break
+        print(n)
+    else:
+        print("wrong")
+    while n < 4:
+        n = n + 1
+    else:
+        print(n)
+    while False:
+        print("wrong")
+    else:
+        print("while empty")
+    for i in range(bound(0), bound(3), bound(1)):
+        print(i)
+    stop: i64 = 3
+    step: i64 = 1
+    target: i64 = -1
+    for target in range(0, stop, step):
+        stop = 0
+        step = 0
+        print(target)
+        target = 99
+    print(target)
+    unsigned: u32 = 4294967295
+    for i in range(4294967294, unsigned, 2):
+        print(i)
+    signed: i32 = 2147483647
+    for i in range(2147483646, signed, 2):
+        print(i)
+    for i in range(9223372036854775806, 9223372036854775807, 2):
+        print(i)
+    for i in range(-9223372036854775807, -9223372036854775808, -2):
+        print(i)
+    for i in range(9223372036854775807, -9223372036854775808, -9223372036854775808):
+        print(i)
+    for i in range(-9223372036854775808, 9223372036854775807, 9223372036854775807):
+        print(i)
+    for i in range(2):
+        for j in range(0):
+            break
+        else:
+            continue
+        print("wrong")
+    else:
+        print("nested else continue")
+    while True:
+        for i in range(0):
+            break
+        else:
+            break
+    print("nested else break")

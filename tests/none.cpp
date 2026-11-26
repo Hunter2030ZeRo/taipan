@@ -47,6 +47,43 @@ int main() {
                     require(!returned->value, "None return carries a TIR value");
             }
         }
+        for (const auto* source : {
+            "def main() -> None:\n    return\n",
+            "def main() -> None:\n    print(1)\n",
+            "def main() -> None:\n    if True:\n        return\n    print(1)\n",
+            "def main() -> None:\n    if True:\n        return\n    else:\n        return\n"}) {
+            const auto llvm = compile(source, OutputKind::Llvm);
+            require(llvm.find("define internal void @.taipan.main()") != std::string::npos
+                        && llvm.find("define i32 @main()") != std::string::npos
+                        && llvm.find("call void @.taipan.main()") != std::string::npos
+                        && llvm.find("ret i32 0") != std::string::npos,
+                    "None main did not produce a successful C entry point");
+            require(llvm.find("define void @main()") == std::string::npos,
+                    "None main still exposes a void C entry point");
+        }
+        const auto calling_main = compile(
+            "def invoke() -> None:\n    main()\n"
+            "def main() -> None:\n    print(1)\n"
+            "def __taipan_main() -> i32:\n    return 42\n", OutputKind::Llvm);
+        const auto first_call = calling_main.find("call void @.taipan.main()");
+        require(first_call != std::string::npos
+                    && calling_main.find("call void @.taipan.main()", first_call + 1) != std::string::npos
+                    && calling_main.find("define i32 @__taipan_main()") != std::string::npos,
+                "entry wrapper changed source calls or user symbols");
+        for (const auto* source : {
+            "def main() -> i32:\n    return 42\n",
+            "def main() -> i64:\n    return 42\n",
+            "def main() -> u32:\n    return 42\n",
+            "def main() -> bool:\n    return True\n"}) {
+            try {
+                (void)compile(source, OutputKind::Llvm);
+                throw std::runtime_error("non-None main accepted");
+            } catch (const DiagnosticError& error) {
+                require(error.kind == DiagnosticKind::Semantic
+                            && std::string(error.what()).find("main must explicitly return None") != std::string::npos,
+                        "wrong main return diagnostic");
+            }
+        }
         const auto frontend = analyze_source(
             "def caller() -> None:\n    callee()\n"
             "def callee() -> None:\n    print(1)\n");

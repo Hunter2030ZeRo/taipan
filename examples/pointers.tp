@@ -1,0 +1,18 @@
+def write(pointer: i32*, value: i32) -> None:
+    unsafe:
+        *pointer = value
+
+def identity[T](value: T) -> T:
+    return value
+
+def main() -> None:
+    value: i32 = 10
+    previous: auto = value
+    unsafe:
+        pointer: i32* = &value
+        alias: auto = identity(pointer)
+        indirect: i32** = &pointer
+        write(*indirect, 42)
+        print(*alias)
+    print(value)
+    print(previous)

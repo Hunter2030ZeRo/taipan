@@ -1,0 +1,67 @@
+#include "taipan/frontend.hpp"
+#include "taipan/tools.hpp"
+#include "taipan/support/diagnostic.hpp"
+#include <iostream>
+#include <map>
+#include <stdexcept>
+
+using namespace taipan;
+namespace {
+struct Files {
+    std::map<std::string, std::string> text;
+    ModuleOptions options() const {
+        return {"/memory/main.tp", [this](const ModuleRequest& request) -> ModuleSource {
+            if (!text.contains(request.module)) throw DiagnosticError(DiagnosticKind::Semantic, "missing module " + request.module, request.span);
+            return {"/memory/" + request.module + ".tp", text.at(request.module)};
+        }};
+    }
+};
+void reject(const Files& files, const std::string& source, std::string_view message, std::string_view path = "/memory/main.tp") {
+    try { (void)analyze_source(source, {}, files.options()); }
+    catch (const DiagnosticError& error) {
+        if (std::string_view(error.what()).find(message) != std::string_view::npos && error.location
+            && error.location->path == path && error.location->line > 0 && error.location->column > 0) return;
+        throw std::runtime_error(std::string("unexpected diagnostic: ") + error.what());
+    }
+    throw std::runtime_error("invalid module program accepted");
+}
+}
+int main() {
+    try {
+        Files files{{{"geometry", "proto Value:\n    def value(self) -> i32\n@follows(Value)\nstruct Point:\n    x: i32\n    def value(self) -> i32:\n        return self.x\ndef identity[T](x: T) -> T:\n    return x\nenum Result[T]:\n    Some(value: T)\n    Empty\n"},
+                     {"left", "from geometry import Point\ndef make() -> Point:\n    return Point(1)\n"},
+                     {"right", "from geometry import Point\ndef make() -> Point:\n    return Point(2)\n"},
+                     {"pkg.tools", "def value() -> i32:\n    return 3\n"}}};
+        const std::string source = "import geometry as geo\nfrom geometry import (Point as P, identity,)\nimport left, right\nimport pkg.tools\ndef f() -> i32:\n    a: P = left.make()\n    b: geo.Point = right.make()\n    result: geo.Result[i32] = geo.Result.Some(identity(a.value()))\n    match result:\n        case geo.Result.Some(value):\n            return value + b.value() + pkg.tools.value()\n        case geo.Result.Empty:\n            return 0\n";
+        const auto result = analyze_source(source, {}, files.options());
+        if (result.sources.files.size() != 5) throw std::runtime_error("diamond import duplicated a source module");
+        std::optional<TypeId> point;
+        for (const auto& [id, variable] : result.semantics.variables) {
+            const auto* declaration = std::get_if<AstVariableStmt>(&result.ast.stmt(id).kind);
+            if (declaration && (declaration->name == "a" || declaration->name == "b")) {
+                if (point && *point != variable.type) throw std::runtime_error("one imported type acquired multiple identities");
+                point = variable.type;
+            }
+        }
+        (void)analyze_source("import geometry\nstruct Holder:\n    value: i32\ndef f(geometry: Holder) -> i32:\n    return geometry.value\n", {}, files.options());
+        reject(files, "import geometry\ndef f() -> None:\n    geometry.missing()\n", "no member");
+        reject(files, "from geometry import Missing\n", "has no member");
+        reject(files, "import geometry as a\nimport left as a\n", "conflicting");
+        reject(files, "import geometry\ndef f() -> None:\n    print(geometry)\n", "namespace cannot");
+        Files cycle{{{"a", "import b\n"}, {"b", "import a\n"}}};
+        reject(cycle, "import a\n", "cyclic module import", "/memory/b.tp");
+        Files invalid{{{"bad", "def f() -> i32:\n    return True\n"}}};
+        reject(invalid, "import bad\n", "expected i32", "/memory/bad.tp");
+        invalid.text["bad"] = "def f() -> i32:\n    return (1\n";
+        reject(invalid, "import bad\n", "unclosed delimiter", "/memory/bad.tp");
+        Files tests{{{"helper", "@test\ndef imported_case() -> None:\n    assert(True)\n"}}};
+        const auto list = discover_tests("import helper\n@test\ndef root_case() -> None:\n    assert(True)\n", {}, tests.options());
+        if (list.size() != 1 || list[0].name != "root_case") throw std::runtime_error("test discovery duplicated dependency cases");
+        if (!lint_source("import helper\ndef f(x: i32) -> i32:\n    return x\n", {}, tests.options()).empty()) throw std::runtime_error("imported lint scope leaked");
+        const auto formatted = format_source(source);
+        if (format_source(formatted) != formatted) throw std::runtime_error("module formatting unstable");
+        (void)analyze_source(formatted, {}, files.options());
+        std::cout << "module namespaces, from/aliases, diamond identities, generics/proto/enum, diagnostics, scopes and formatting passed\n";
+        return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

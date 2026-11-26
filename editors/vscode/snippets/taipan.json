@@ -1,0 +1,79 @@
+{
+  "Main function": {
+    "prefix": "tp-main",
+    "body": [
+      "def main() -> None:",
+      "    ${0:print(\"Hello, Taipan!\")}"
+    ],
+    "description": "Explicit None-returning Taipan entry point"
+  },
+  "Function": {
+    "prefix": "tp-def",
+    "body": [
+      "def ${1:calculate}(${2:value}: ${3:i32}) -> ${4:i32}:",
+      "    ${0:return value}"
+    ],
+    "description": "Typed function"
+  },
+  "Struct": {
+    "prefix": "tp-struct",
+    "body": [
+      "struct ${1:Point}:",
+      "    ${2:x}: ${3:i32}",
+      "    ${0:y: i32}"
+    ],
+    "description": "Value struct with typed fields"
+  },
+  "Protocol": {
+    "prefix": "tp-proto",
+    "body": [
+      "proto ${1:Readable}:",
+      "    def ${2:get}(self) -> ${3:i32}"
+    ],
+    "description": "Protocol method requirement"
+  },
+  "Protocol conformance": {
+    "prefix": "tp-follows",
+    "body": [
+      "@follows(${1:Readable})",
+      "struct ${2:Value}:",
+      "    ${3:value}: ${4:i32}",
+      "    def ${5:get}(self) -> ${4:i32}:",
+      "        return self.${3:value}"
+    ],
+    "description": "Struct explicitly following a protocol"
+  },
+  "Test": {
+    "prefix": "tp-test",
+    "body": [
+      "@test",
+      "def ${1:arithmetic}() -> None:",
+      "    assert(${0:2 + 3 == 5})"
+    ],
+    "description": "Hiss test function"
+  },
+  "Generic identity": {
+    "prefix": "tp-generic",
+    "body": [
+      "def ${1:identity}[T](value: T) -> T:",
+      "    return value"
+    ],
+    "description": "Generic function using the current [T] syntax"
+  },
+  "For range": {
+    "prefix": "tp-for",
+    "body": [
+      "for ${1:index} in range(${2:10}):",
+      "    ${0:print(index)}"
+    ],
+    "description": "Range loop"
+  },
+  "If branch": {
+    "prefix": "tp-if",
+    "body": [
+      "if ${1:True}:",
+      "    ${0:print(\"ready\")}"
+    ],
+    "description": "Conditional branch"
+  }
+}

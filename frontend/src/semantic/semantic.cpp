@@ -3,20 +3,105 @@
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/syntax/ast.hpp"
 #include <limits>
+#include <functional>
+#include <algorithm>
+#include <type_traits>
+#include "taipan/support/utf8.h"
+#include "taipan/semantic/generic.hpp"
+#include "taipan/support/integer.h"
 
 namespace taipan {
 
-TypeId Semantic::resolve_type(const AstNamedType &type) const {
+void Semantic::check_import_alias(std::string_view name, Span span) const {
+  for (const auto& source : ast_.imports) if (name == source.alias)
+    throw DiagnosticError(DiagnosticKind::Semantic, "import alias cannot be shadowed: " + std::string(name), span);
+}
+
+TypeId Semantic::resolve_type(const AstNamedType &type) {
+  if (type.pointers) {
+    auto element = type;
+    --element.pointers;
+    const auto target = resolve_type(element);
+    if (model_.types.get(target).kind == TypeKind::Slice)
+      throw DiagnosticError(DiagnosticKind::Semantic, "pointer target Slice awaits escape contracts", type.span);
+    if (target == model_.types.void_type() || model_.types.is_resource(target))
+      throw DiagnosticError(DiagnosticKind::Semantic, "pointer target must currently be a concrete value type", type.span);
+    return model_.types.pointer_type(target);
+  }
+  if (const auto found = foreign_types_.find(type.name); found != foreign_types_.end()) return found->second;
+  for (const auto& alias : ast_.foreign_types) if (alias.name == type.name) {
+    if (!resolving_foreign_types_.insert(type.name).second)
+      throw DiagnosticError(DiagnosticKind::Semantic, "recursive foreign type alias: " + type.name, type.span);
+    AstNamedType target{alias.type, type.span};
+    while (!target.name.empty() && target.name.back() == '*') { target.name.pop_back(); ++target.pointers; }
+    auto result = TypeId{};
+    if (alias.type.empty()) {
+      const auto identity = alias.identity.empty() ? alias.name : alias.identity;
+      if (const auto found = foreign_opaque_types_.find(identity); found != foreign_opaque_types_.end()) result = found->second;
+      else {
+        result = model_.types.nominal_type(TypeKind::Opaque, type.name);
+        foreign_opaque_types_.emplace(identity, result);
+      }
+    } else result = resolve_type(target);
+    resolving_foreign_types_.erase(type.name);
+    foreign_types_.emplace(type.name, result);
+    return result;
+  }
+  if (generics_)
+    if (const auto instance = generics_->type(type)) return resolve_type(AstNamedType{*instance, type.span});
+  if (type.name == "Array") {
+    if (type.arguments.size() != 1 || !type.array_length)
+      throw DiagnosticError(DiagnosticKind::Semantic, "Array requires an element type and literal length", type.span);
+    const auto element = resolve_type(type.arguments.front());
+    array_element_type(element, type.span);
+    return model_.types.array_type(element, *type.array_length);
+  }
+  if (type.name == "Slice") {
+    if (type.arguments.size() != 1) throw DiagnosticError(DiagnosticKind::Semantic, "Slice requires exactly one element type", type.span);
+    const auto element = resolve_type(type.arguments.front());
+    array_element_type(element, type.span);
+    return model_.types.slice_type(element);
+  }
+  if (type.name == "Optional") {
+    if (type.arguments.size() != 1) throw DiagnosticError(DiagnosticKind::Semantic, "Optional requires exactly one type argument", type.span);
+    const auto& argument = type.arguments.front();
+    const auto element = argument.name == "None" && argument.arguments.empty() ? model_.types.none() : resolve_type(argument);
+    if (model_.types.has_mutable_resource(element) && element != model_.types.buffer())
+      throw DiagnosticError(DiagnosticKind::Semantic, "resource in Optional awaits aggregate ownership contracts", type.span);
+    if (model_.types.get(element).kind == TypeKind::Slice)
+      throw DiagnosticError(DiagnosticKind::Semantic, "Slice in Optional awaits aggregate lifetime contracts", type.span);
+    if (element == model_.types.void_type() || element == model_.types.buffer() || model_.types.get(element).kind == TypeKind::Pointer)
+      throw DiagnosticError(DiagnosticKind::Semantic, "Optional currently requires a value type or immutable str; Buffer aggregates await memory contracts", type.span);
+    return model_.types.optional_type(element);
+  }
+  if (!type.arguments.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "type arguments currently require Optional", type.span);
+  if (type.name == "auto")
+    throw DiagnosticError(DiagnosticKind::Semantic,
+                          "auto is only allowed for initialized local variables", type.span);
+  if (const auto integer = model_.types.named_integer(type.name)) return *integer;
   if (type.name == "i32")
     return model_.types.i32();
+  if (type.name == "f32") return model_.types.f32();
+  if (type.name == "f64") return model_.types.f64();
+  if (type.name == "char") return model_.types.character();
+  if (type.name == "str") return model_.types.string();
   if (type.name == "i64")
     return model_.types.i64();
   if (type.name == "u32")
     return model_.types.u32();
   if (type.name == "bool")
     return model_.types.boolean();
+  if (type.name == "Buffer") return model_.types.buffer();
   if (type.name == "None")
     return model_.types.void_type();
+  if (const auto found = enum_names_.find(type.name); found != enum_names_.end()) return model_.enums[found->second.value].type;
+  if (type.name == "Self" && self_type_) return *self_type_;
+  if (const auto found = struct_names_.find(type.name); found != struct_names_.end())
+    return model_.structures[found->second.value].type;
+  if (proto_names_.contains(type.name))
+    throw DiagnosticError(DiagnosticKind::Semantic, "proto is a contract, not a concrete value type: " + type.name, type.span);
+  for (const auto& declaration : ast_.foreign_unsupported) if (declaration.name == type.name)
+    throw DiagnosticError(DiagnosticKind::Semantic, "unsupported foreign declaration " + type.name + ": " + declaration.reason, type.span);
   throw DiagnosticError(DiagnosticKind::Semantic, "unknown type: " + type.name,
                         type.span);
 }
@@ -31,156 +116,533 @@ void Semantic::require_type(TypeId actual, TypeId expected, Span span) const {
   }
 }
 
-std::optional<TypeId> Semantic::known_type(AstExprId id) const {
+void Semantic::check_runtime_symbols(Span span) const {
+  for (const auto& [name, function] : functions_) {
+    const auto& declaration = ast_.function(function.id);
+    const std::string_view symbol = declaration.foreign ? declaration.foreign->symbol : name;
+    if (symbol.starts_with("__taipan_char_") || symbol.starts_with("__taipan_str_") || symbol.starts_with("__taipan_int_") || symbol.starts_with("__taipan_parse_") || symbol.starts_with("__taipan_array_") || symbol.starts_with("__taipan_slice_") || symbol.starts_with("__taipan_task_") || symbol.starts_with("__taipan_executor_") || symbol == "__taipan_check_shift")
+      throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
+    for (const auto* runtime : {"__taipan_print", "__taipan_assert", "__taipan_builtin_empty", "__taipan_check_range_step", "__taipan_buffer_alloc", "__taipan_buffer_free", "__taipan_buffer_read", "__taipan_buffer_write"})
+      if (symbol == runtime) throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
+  }
+}
+
+TypeId Semantic::literal_context(AstExprId id) const {
+  const auto& kind = ast_.expr(id).kind;
+  if (std::holds_alternative<AstFloatExpr>(kind)) return model_.types.f64();
+  if (const auto* unary = std::get_if<AstNegateExpr>(&kind)) return literal_context(unary->operand);
+  if (const auto* unary = std::get_if<AstBitNotExpr>(&kind)) return literal_context(unary->operand);
+  if (const auto* binary = std::get_if<AstBinaryExpr>(&kind))
+    if (literal_context(binary->lhs) == model_.types.f64() || literal_context(binary->rhs) == model_.types.f64()) return model_.types.f64();
+  return model_.types.i64();
+}
+
+std::optional<TypeId> Semantic::known_type(AstExprId id) {
+  specialize(id);
   const auto &expr = ast_.expr(id);
+  if (const auto* pointer = std::get_if<AstAddressExpr>(&expr.kind)) {
+    const auto target = known_type(pointer->operand);
+    if (target) return model_.types.pointer_type(*target);
+  }
+  if (const auto* pointer = std::get_if<AstDereferenceExpr>(&expr.kind)) {
+    const auto type = known_type(pointer->operand);
+    if (type && model_.types.get(*type).kind == TypeKind::Pointer) return model_.types.get(*type).parameters.front();
+  }
+  if (std::holds_alternative<AstNoneExpr>(expr.kind)) return model_.types.none();
+  if (std::holds_alternative<AstIsNoneExpr>(expr.kind)) return model_.types.boolean();
+  if (const auto constructor = enum_constructor(id)) return constructor->type;
+  if (std::holds_alternative<AstCharExpr>(expr.kind)) return model_.types.character();
   if (std::holds_alternative<AstStringExpr>(expr.kind))
     return model_.types.string_literal();
   if (std::holds_alternative<AstBoolExpr>(expr.kind))
     return model_.types.boolean();
+  if (std::holds_alternative<AstNotExpr>(expr.kind))
+    return model_.types.boolean();
+  if (const auto* unary = std::get_if<AstNegateExpr>(&expr.kind)) return known_type(unary->operand);
+  if (const auto* unary = std::get_if<AstBitNotExpr>(&expr.kind)) return known_type(unary->operand);
+  if (const auto* array = std::get_if<AstArrayExpr>(&expr.kind)) {
+    if (array->elements.empty()) return {};
+    return array_literal_type(*array, expr.span);
+  }
+  if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind)) {
+    const auto owner = known_type(index->object);
+    if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice)) return model_.types.get(*owner).parameters.front();
+    return model_.types.string();
+  }
+  if (const auto* slice = std::get_if<AstSliceExpr>(&expr.kind)) {
+    const auto owner = known_type(slice->object);
+    if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice)) {
+      const auto element = model_.types.get(*owner).parameters.front();
+      return model_.types.slice_type(element);
+    }
+    return model_.types.string();
+  }
   if (const auto *name = std::get_if<AstNameExpr>(&expr.kind)) {
     if (const auto found = locals_.find(name->name); found != locals_.end())
-      return found->second.type;
+      return narrowed_.contains(found->second.id) ? narrowed_.at(found->second.id) : found->second.type;
+  }
+  if (const auto* member = std::get_if<AstMemberExpr>(&expr.kind)) {
+    const auto owner = known_type(member->object);
+    if (owner) {
+      if (const auto found = struct_types_.find(*owner); found != struct_types_.end())
+        for (const auto& field : model_.structures[found->second.value].fields)
+          if (field.name == member->name) return field.type;
+    }
   }
   if (const auto *call = std::get_if<AstCallExpr>(&expr.kind)) {
+    if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(call->callee).kind)) {
+      const auto owner = known_type(member->object);
+      if (owner == model_.types.string() || owner == model_.types.string_literal()) {
+        if (member->name == "find") return model_.types.i64();
+        if (member->name == "upper" || member->name == "lower" || member->name == "strip" || member->name == "replace") return model_.types.string();
+      }
+      if (known_type(member->object) == model_.types.buffer()) {
+        if (member->name == "read") return model_.types.u32();
+        if (member->name == "write") return model_.types.void_type();
+        if (member->name == "length") return model_.types.i64();
+      } else if (const auto* function = member_function(*member)) return function->return_type;
+    }
     if (const auto *name =
             std::get_if<AstNameExpr>(&ast_.expr(call->callee).kind)) {
       if (!locals_.contains(name->name)) {
+        if (const auto found = struct_names_.find(name->name); found != struct_names_.end())
+          return model_.structures[found->second.value].type;
         if (const auto found = functions_.find(name->name);
             found != functions_.end())
           return found->second.return_type;
-        if (find_builtin(name->name))
-          return model_.types.void_type();
+        if (name->name == "Executor" || name->name == "Task") return task_call_type(name->name, *call);
+        if (const auto builtin = find_builtin(name->name))
+          return builtin_type(*builtin, name->name, *call);
       }
     }
   }
   if (const auto *binary = std::get_if<AstBinaryExpr>(&expr.kind)) {
-    if (binary->op == BinaryOp::Less || binary->op == BinaryOp::Greater ||
-        binary->op == BinaryOp::Equal)
+    if (is_comparison(binary->op) || binary->op == BinaryOp::And ||
+        binary->op == BinaryOp::Or)
       return model_.types.boolean();
-    const auto lhs = known_type(binary->lhs);
-    return lhs ? lhs : known_type(binary->rhs);
+    const auto lhs = known_type(binary->lhs), rhs = known_type(binary->rhs);
+    if (binary->op == BinaryOp::ShiftLeft || binary->op == BinaryOp::ShiftRight) return lhs;
+    if (binary->op == BinaryOp::Divide) {
+      const auto operand = lhs ? lhs : rhs;
+      if ((operand && model_.types.is_integer(*operand)) || (!operand && literal_context(id) == model_.types.i64()))
+        return model_.types.f64();
+    }
+    if (lhs == model_.types.string_literal() || lhs == model_.types.string()
+        || rhs == model_.types.string_literal() || rhs == model_.types.string()) return model_.types.string();
+    return lhs ? lhs : rhs;
   }
   return {};
 }
 
 TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
+  specialize(id, expected);
   const auto &expr = ast_.expr(id);
+  if (expected && model_.types.get(*expected).kind == TypeKind::Optional) {
+    const auto known = known_type(id);
+    if (!known || model_.types.get(*known).kind != TypeKind::Optional) {
+      const auto element = model_.types.get(*expected).parameters.front();
+      (void)expression(id, known == model_.types.none() ? model_.types.none() : element);
+      model_.optional_promotions.insert_or_assign(id, *expected);
+      return *expected;
+    }
+  }
+  if (const auto constructor = enum_constructor(id)) {
+    const auto type = construct_enum(id, *constructor);
+    if (expected) require_type(type, *expected, expr.span);
+    return type;
+  }
   std::optional<SymbolId> symbol;
   TypeId type;
-  if (const auto *integer = std::get_if<AstIntegerExpr>(&expr.kind)) {
-    if (!expected || !model_.types.is_integer(*expected)) {
+  if (const auto* pointer = std::get_if<AstAddressExpr>(&expr.kind)) {
+    if (!unsafe_depth_) throw DiagnosticError(DiagnosticKind::Semantic, "address-of requires unsafe", expr.span);
+    const auto target = expression(pointer->operand);
+    if (model_.types.get(target).kind == TypeKind::Slice) throw DiagnosticError(DiagnosticKind::Semantic, "Slice addresses await escape contracts", expr.span);
+    if (!model_.types.is_copy_value(target)) throw DiagnosticError(DiagnosticKind::Semantic, "address-of currently requires a value type", expr.span);
+    const auto place = field_place(pointer->operand);
+    if (place) for (const auto& [name, local] : locals_) {
+      (void)name;
+      if (local.id == place->root && model_.types.is_resource(local.type))
+        throw DiagnosticError(DiagnosticKind::Semantic, "resource representation addresses are not exposed", expr.span);
+    }
+    if (!place || model_.narrowed_reads.contains(pointer->operand))
+      throw DiagnosticError(DiagnosticKind::Semantic, "address-of requires a stable local, parameter or struct field", expr.span);
+    model_.addresses.emplace(id, *place);
+    type = model_.types.pointer_type(target);
+  } else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&expr.kind)) {
+    if (!unsafe_depth_) throw DiagnosticError(DiagnosticKind::Semantic, "dereference requires unsafe", expr.span);
+    const auto source = expression(pointer->operand, known_type(pointer->operand).value_or(literal_context(pointer->operand)));
+    if (model_.types.get(source).kind != TypeKind::Pointer) throw DiagnosticError(DiagnosticKind::Semantic, "dereference requires a pointer", expr.span);
+    type = model_.types.get(source).parameters.front();
+    if (model_.types.get(type).kind == TypeKind::Opaque)
+      throw DiagnosticError(DiagnosticKind::Semantic, "opaque foreign type cannot be dereferenced", expr.span);
+  } else if (std::holds_alternative<AstNoneExpr>(expr.kind)) {
+    type = model_.types.none();
+  } else if (const auto* test = std::get_if<AstIsNoneExpr>(&expr.kind)) {
+    (void)expression(test->operand, known_type(test->operand));
+    type = model_.types.boolean();
+  } else if (const auto *integer = std::get_if<AstIntegerExpr>(&expr.kind)) {
+    if (!expected || !model_.types.is_numeric(*expected)) {
       throw DiagnosticError(DiagnosticKind::Semantic,
                             "integer literal requires an integer type context",
                             expr.span);
     }
     type = *expected;
-    const auto value = integer->value;
-    if ((type == model_.types.i32() &&
-         (value < std::numeric_limits<std::int32_t>::min() ||
-          value > std::numeric_limits<std::int32_t>::max())) ||
-        (type == model_.types.u32() &&
-         (value < 0 || static_cast<std::uint64_t>(value) >
-                           std::numeric_limits<std::uint32_t>::max()))) {
-      throw DiagnosticError(DiagnosticKind::Semantic,
-                            "integer literal out of range for " +
-                                std::string(model_.types.name(type)),
-                            expr.span);
+    if (model_.types.is_integer(type)) model_.integer_literals.insert_or_assign(id, parse_integer(*integer, type, expr.span));
+  } else if (std::holds_alternative<AstFloatExpr>(expr.kind)) {
+    type = expected && model_.types.is_float(*expected) ? *expected : model_.types.f64();
+  } else if (const auto* literal = std::get_if<AstCharExpr>(&expr.kind)) {
+    if (!taipan_unicode_scalar_valid(literal->value))
+      throw DiagnosticError(DiagnosticKind::Semantic, "char requires a Unicode scalar value", expr.span);
+    type = model_.types.character();
+  } else if (const auto* literal = std::get_if<AstStringExpr>(&expr.kind)) {
+    type = expected == model_.types.string() ? model_.types.string() : model_.types.string_literal();
+    if (type == model_.types.string()) {
+      std::size_t offset = 0;
+      std::uint32_t point;
+      while (offset < literal->value.size())
+        if (!taipan_utf8_next(literal->value.data(), literal->value.size(), &offset, &point))
+          throw DiagnosticError(DiagnosticKind::Semantic, "str requires valid UTF-8 Unicode scalar values", expr.span);
+      check_runtime_symbols(expr.span);
     }
-  } else if (std::holds_alternative<AstStringExpr>(expr.kind)) {
-    type = model_.types.string_literal();
+  } else if (const auto* unary = std::get_if<AstBitNotExpr>(&expr.kind)) {
+    type = known_type(unary->operand).value_or(expected.value_or(model_.types.i64()));
+    if (!model_.types.is_integer(type)) throw DiagnosticError(DiagnosticKind::Semantic, "bitwise inversion requires an integer", expr.span);
+    expression(unary->operand, type);
+  } else if (const auto* unary = std::get_if<AstNegateExpr>(&expr.kind)) {
+    type = known_type(unary->operand).value_or(expected.value_or(literal_context(unary->operand)));
+    if (!model_.types.is_numeric(type)) throw DiagnosticError(DiagnosticKind::Semantic, "negation requires a numeric value", expr.span);
+    expression(unary->operand, type);
+    if (model_.types.is_integer(type)) check_runtime_symbols(expr.span);
+  } else if (const auto* array = std::get_if<AstArrayExpr>(&expr.kind)) {
+    type = expected && model_.types.get(*expected).kind == TypeKind::Array ? *expected : array_literal_type(*array, expr.span);
+    const auto& shape = model_.types.get(type);
+    if (*shape.array_length != array->elements.size()) throw DiagnosticError(DiagnosticKind::Semantic, "array literal length does not match Array type", expr.span);
+    const auto element = shape.parameters.front();
+    for (const auto value : array->elements) expression(value, element);
+  } else if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind);
+             index && known_type(index->object) && (model_.types.get(*known_type(index->object)).kind == TypeKind::Array || model_.types.get(*known_type(index->object)).kind == TypeKind::Slice)) {
+    array_index(index->object, index->index);
+    type = model_.types.get(model_.expressions.at(index->object).type).parameters.front();
+  } else if (std::holds_alternative<AstIndexExpr>(expr.kind) || std::holds_alternative<AstSliceExpr>(expr.kind)) {
+    const auto* index = std::get_if<AstIndexExpr>(&expr.kind);
+    const auto* slice = std::get_if<AstSliceExpr>(&expr.kind);
+    if (slice) {
+      const auto owner = known_type(slice->object);
+      if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice)) {
+        expression(slice->object, owner);
+        for (const auto item : {slice->start, slice->stop, slice->step}) if (item) expression(*item, model_.types.i64());
+        if (slice->step) if (const auto constant = constant_integer(*slice->step); constant && constant->bits == 0)
+          throw DiagnosticError(DiagnosticKind::Semantic, "slice step must not be zero", ast_.expr(*slice->step).span);
+        const auto element = model_.types.get(*owner).parameters.front();
+        type = model_.types.slice_type(element);
+        check_runtime_symbols(expr.span);
+        model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
+        if (expected) require_type(type, *expected, expr.span);
+        return type;
+      }
+    }
+    expression(index ? index->object : slice->object, model_.types.string());
+    if (index) expression(index->index, model_.types.i64());
+    else for (const auto item : {slice->start, slice->stop, slice->step})
+      if (item) expression(*item, model_.types.i64());
+    if (slice && slice->step)
+      if (std::holds_alternative<AstIntegerExpr>(ast_.expr(*slice->step).kind) && model_.integer_literals.at(*slice->step) == 0)
+        throw DiagnosticError(DiagnosticKind::Semantic, "str slice step must not be zero", ast_.expr(*slice->step).span);
+    type = model_.types.string();
+    check_runtime_symbols(expr.span);
+    model_.expressions.emplace(id, ExpressionInfo{type, {}, {}, index ? BuiltinId::StringIndex : BuiltinId::StringSlice});
   } else if (std::holds_alternative<AstBoolExpr>(expr.kind)) {
     type = model_.types.boolean();
   } else if (const auto *name = std::get_if<AstNameExpr>(&expr.kind)) {
+    for (const auto& declaration : ast_.foreign_unsupported) if (declaration.name == name->name)
+      throw DiagnosticError(DiagnosticKind::Semantic, "unsupported foreign declaration " + name->name + ": " + declaration.reason, expr.span);
     const auto found = locals_.find(name->name);
     if (found == locals_.end()) {
       throw DiagnosticError(DiagnosticKind::Semantic,
                             "unknown local: " + name->name, expr.span);
     }
     type = found->second.type;
+    if (model_.types.is_scoped_handle(type) && executor_read_ != id)
+      throw DiagnosticError(DiagnosticKind::Semantic, "Task and Executor handles cannot be aliased, escaped or used as ordinary values", expr.span);
     symbol = found->second.id;
-  } else if (const auto *binary = std::get_if<AstBinaryExpr>(&expr.kind)) {
-    if (binary->op == BinaryOp::Divide) {
-      throw DiagnosticError(DiagnosticKind::Semantic,
-                            "division awaits rounding and failure semantics",
-                            expr.span);
+    if (const auto narrow = narrowed_.find(*symbol); narrow != narrowed_.end()) {
+      model_.narrowed_reads.emplace(id, type);
+      type = narrow->second;
     }
-    const bool comparison = binary->op == BinaryOp::Less ||
-                            binary->op == BinaryOp::Greater ||
-                            binary->op == BinaryOp::Equal;
+  } else if (const auto* member = std::get_if<AstMemberExpr>(&expr.kind)) {
+    const auto owner = expression(member->object);
+    if (model_.types.get(owner).resource && !unsafe_depth_)
+      throw DiagnosticError(DiagnosticKind::Semantic, "resource representation fields require unsafe; use its safe methods", expr.span);
+    const auto found = struct_types_.find(owner);
+    if (found == struct_types_.end())
+      throw DiagnosticError(DiagnosticKind::Semantic, "member access requires a struct value", expr.span);
+    const auto& fields = model_.structures[found->second.value].fields;
+    std::optional<std::uint32_t> index;
+    for (std::size_t i = 0; i < fields.size(); ++i)
+      if (fields[i].name == member->name) index = static_cast<std::uint32_t>(i);
+    if (!index)
+      throw DiagnosticError(DiagnosticKind::Semantic, "unknown field or method requires a call: " + member->name, expr.span);
+    type = fields[*index].type;
+    model_.expressions.emplace(id, ExpressionInfo{type, {}, {}, {}, {}, index});
+  } else if (const auto *negated = std::get_if<AstNotExpr>(&expr.kind)) {
+    expression(negated->operand, model_.types.boolean());
+    type = model_.types.boolean();
+  } else if (const auto *binary = std::get_if<AstBinaryExpr>(&expr.kind);
+             binary && (binary->op == BinaryOp::And || binary->op == BinaryOp::Or)) {
+    expression(binary->lhs, model_.types.boolean());
+    const auto saved_narrowing = narrowed_;
+    refine_condition(binary->lhs, binary->op == BinaryOp::And);
+    expression(binary->rhs, model_.types.boolean());
+    narrowed_ = saved_narrowing;
+    type = model_.types.boolean();
+  } else if (const auto *binary = std::get_if<AstBinaryExpr>(&expr.kind)) {
+    if (binary->op == BinaryOp::ShiftLeft || binary->op == BinaryOp::ShiftRight) {
+      type = known_type(binary->lhs).value_or(expected.value_or(model_.types.i64()));
+      const auto count_type = known_type(binary->rhs).value_or(model_.types.i64());
+      if (!model_.types.is_integer(type) || !model_.types.is_integer(count_type))
+        throw DiagnosticError(DiagnosticKind::Semantic, "shift requires integer operands", expr.span);
+      expression(binary->lhs, type);
+      expression(binary->rhs, count_type);
+      const auto count = constant_integer(binary->rhs);
+      const auto width = model_.types.integer_width(type);
+      if (count && (taipan_integer_negative(count->bits, model_.types.integer_width(count->type), model_.types.integer_signed(count->type)) || count->bits >= width))
+        throw DiagnosticError(DiagnosticKind::Semantic, "shift count must be nonnegative and less than the type bit width", ast_.expr(binary->rhs).span);
+      check_runtime_symbols(expr.span);
+      if (expected) require_type(type, *expected, expr.span);
+      model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
+      return type;
+    }
     auto operand_type = known_type(binary->lhs);
-    if (!operand_type)
-      operand_type = known_type(binary->rhs);
+    if (!operand_type) operand_type = known_type(binary->rhs);
+    const auto rhs_type = known_type(binary->rhs);
+    if ((binary->op == BinaryOp::Multiply || binary->op == BinaryOp::Add)
+        && (rhs_type == model_.types.string() || rhs_type == model_.types.string_literal())) operand_type = model_.types.string();
+    if (operand_type == model_.types.string_literal()) operand_type = model_.types.string();
+    if (operand_type == model_.types.string()) {
+      if (binary->op == BinaryOp::Add || binary->op == BinaryOp::Multiply) {
+        const auto lhs = known_type(binary->lhs);
+        const bool reversed = binary->op == BinaryOp::Multiply && lhs != model_.types.string() && lhs != model_.types.string_literal();
+        expression(binary->lhs, reversed ? model_.types.i64() : model_.types.string());
+        expression(binary->rhs, binary->op == BinaryOp::Multiply && !reversed ? model_.types.i64() : model_.types.string());
+        type = model_.types.string();
+        check_runtime_symbols(expr.span);
+        model_.expressions.emplace(id, ExpressionInfo{type, {}, {}, binary->op == BinaryOp::Add ? BuiltinId::StringConcat : BuiltinId::StringRepeat});
+        if (expected) require_type(type, *expected, expr.span);
+        return type;
+      }
+      if (!is_comparison(binary->op))
+        throw DiagnosticError(DiagnosticKind::Semantic, "invalid binary operand type", expr.span);
+    }
+    if (!operand_type && binary->op == BinaryOp::Divide)
+      operand_type = literal_context(id) == model_.types.f64() && expected && model_.types.is_float(*expected)
+          ? *expected : literal_context(id);
+    const bool comparison = is_comparison(binary->op);
     if (!operand_type && !comparison)
       operand_type = expected;
+    if (!operand_type && comparison)
+      operand_type = literal_context(id);
     if (!operand_type) {
       throw DiagnosticError(DiagnosticKind::Semantic,
                             "operands require a concrete type context",
                             expr.span);
     }
-    if (!model_.types.is_integer(*operand_type) &&
-        !(binary->op == BinaryOp::Equal &&
+    if (!model_.types.is_numeric(*operand_type) && *operand_type != model_.types.string() &&
+        !(comparison && *operand_type == model_.types.character()) &&
+        !((binary->op == BinaryOp::Equal || binary->op == BinaryOp::NotEqual) &&
           *operand_type == model_.types.boolean())) {
       throw DiagnosticError(DiagnosticKind::Semantic,
                             "invalid binary operand type", expr.span);
     }
+    const bool integer_only = binary->op == BinaryOp::FloorDivide || binary->op == BinaryOp::Modulo
+        || binary->op == BinaryOp::BitAnd || binary->op == BinaryOp::BitOr || binary->op == BinaryOp::BitXor;
+    if (integer_only && !model_.types.is_integer(*operand_type))
+      throw DiagnosticError(DiagnosticKind::Semantic, "operator requires integer operands", expr.span);
     expression(binary->lhs, operand_type);
     expression(binary->rhs, operand_type);
     type = comparison ? model_.types.boolean() : *operand_type;
+    if (model_.types.is_integer(*operand_type) && (binary->op == BinaryOp::Add || binary->op == BinaryOp::Subtract || binary->op == BinaryOp::Multiply))
+      check_runtime_symbols(expr.span);
+    if ((binary->op == BinaryOp::Divide || binary->op == BinaryOp::FloorDivide || binary->op == BinaryOp::Modulo)
+        && model_.types.is_integer(*operand_type)) {
+      const auto rhs = constant_integer(binary->rhs);
+      if (rhs && rhs->bits == 0)
+        throw DiagnosticError(DiagnosticKind::Semantic, "integer division or modulo by zero", ast_.expr(binary->rhs).span);
+      if (binary->op == BinaryOp::Divide) type = model_.types.f64();
+      check_runtime_symbols(expr.span);
+    }
   } else {
     const auto &call = std::get<AstCallExpr>(expr.kind);
+    if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(call.callee).kind)) {
+      if (known_type(member->object) == model_.types.buffer()) {
+        BuiltinId builtin;
+        std::vector<TypeId> parameters{model_.types.buffer()};
+        if (member->name == "read") {
+          builtin = BuiltinId::BufferRead; parameters.push_back(model_.types.i64()); type = model_.types.u32();
+        } else if (member->name == "write") {
+          builtin = BuiltinId::BufferWrite; parameters.push_back(model_.types.i64()); parameters.push_back(model_.types.u32()); type = model_.types.void_type();
+        } else if (member->name == "length") {
+          builtin = BuiltinId::BufferLength; type = model_.types.i64();
+        } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Buffer method: " + member->name, expr.span);
+        if (call.arguments.size() + 1 != parameters.size())
+          throw DiagnosticError(DiagnosticKind::Semantic, "incorrect Buffer method argument count", expr.span);
+        for (const auto& name : call.argument_names)
+          if (!name.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "Buffer methods require positional arguments", expr.span);
+        check_runtime_symbols(expr.span);
+        expression(member->object, parameters[0]);
+        for (std::size_t i = 0; i < call.arguments.size(); ++i) expression(call.arguments[i], parameters[i + 1]);
+        if (builtin == BuiltinId::BufferWrite)
+          if (std::holds_alternative<AstIntegerExpr>(ast_.expr(call.arguments[1]).kind) && model_.integer_literals.at(call.arguments[1]) > 255)
+            throw DiagnosticError(DiagnosticKind::Semantic, "Buffer byte value must be between 0 and 255", ast_.expr(call.arguments[1]).span);
+        model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type(parameters, type), {}, {}, builtin, {}, {}, true});
+        if (expected) require_type(type, *expected, expr.span);
+        model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
+        return type;
+      }
+      const auto owner = known_type(member->object);
+      if (owner == model_.types.string() || owner == model_.types.string_literal()) {
+        BuiltinId builtin;
+        type = model_.types.string();
+        std::vector<TypeId> parameters{model_.types.string()};
+        const auto count = call.arguments.size();
+        if (member->name == "upper" || member->name == "lower") {
+          builtin = member->name == "upper" ? BuiltinId::StringUpper : BuiltinId::StringLower;
+          if (count) throw DiagnosticError(DiagnosticKind::Semantic, "case conversion takes no arguments", expr.span);
+        } else if (member->name == "strip") {
+          builtin = BuiltinId::StringStrip;
+          if (count > 1) throw DiagnosticError(DiagnosticKind::Semantic, "strip takes zero or one argument", expr.span);
+          if (count) parameters.push_back(model_.types.string());
+        } else if (member->name == "find") {
+          builtin = BuiltinId::StringFind; type = model_.types.i64();
+          if (count < 1 || count > 3) throw DiagnosticError(DiagnosticKind::Semantic, "find takes one to three arguments", expr.span);
+          parameters.push_back(model_.types.string());
+          for (std::size_t i = 1; i < count; ++i) parameters.push_back(model_.types.i64());
+        } else if (member->name == "replace") {
+          builtin = BuiltinId::StringReplace;
+          if (count < 2 || count > 3) throw DiagnosticError(DiagnosticKind::Semantic, "replace takes two or three arguments", expr.span);
+          parameters.insert(parameters.end(), {model_.types.string(), model_.types.string()});
+          if (count == 3) parameters.push_back(model_.types.i64());
+        } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown str method: " + member->name, expr.span);
+        for (const auto& name : call.argument_names)
+          if (!name.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "str methods require positional arguments", expr.span);
+        expression(member->object, parameters.front());
+        for (std::size_t i = 0; i < count; ++i) expression(call.arguments[i], parameters[i + 1]);
+        check_runtime_symbols(expr.span);
+        model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type(parameters, type), {}, {}, builtin, {}, {}, true});
+        if (expected) require_type(type, *expected, expr.span);
+        model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
+        return type;
+      }
+      const auto* function = member_function(*member);
+      if (!function)
+        throw DiagnosticError(DiagnosticKind::Semantic, "unknown struct method/function: " + member->name, ast_.expr(call.callee).span);
+      bool type_access = false;
+      if (const auto* owner = std::get_if<AstNameExpr>(&ast_.expr(member->object).kind))
+        type_access = !locals_.contains(owner->name) && struct_names_.contains(owner->name);
+      if (type_access == function->receiver)
+        throw DiagnosticError(DiagnosticKind::Semantic, "instance methods require a value; associated functions require the struct name", expr.span);
+      const std::size_t offset = function->receiver ? 1 : 0;
+      if (call.arguments.size() + offset != function->parameters.size())
+        throw DiagnosticError(DiagnosticKind::Semantic, "incorrect argument count for " + member->name, expr.span);
+      for (const auto& name : call.argument_names)
+        if (!name.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "named arguments currently require a struct constructor", expr.span);
+      if (function->receiver) expression(member->object, function->parameters[0]);
+      for (std::size_t i = 0; i < call.arguments.size(); ++i)
+        expression(call.arguments[i], function->parameters[i + offset]);
+      type = function->return_type;
+      model_.expressions.emplace(call.callee, ExpressionInfo{function->type, {}, function->id, {}, {}, {}, function->receiver});
+      if (expected) require_type(type, *expected, expr.span);
+      model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
+      return type;
+    }
     const auto *name = std::get_if<AstNameExpr>(&ast_.expr(call.callee).kind);
     if (!name || locals_.contains(name->name)) {
       throw DiagnosticError(DiagnosticKind::Semantic,
                             "expected direct function call",
                             ast_.expr(call.callee).span);
     }
+    if (const auto found = struct_names_.find(name->name); found != struct_names_.end()) {
+      const auto& structure = model_.structures[found->second.value];
+      if (model_.types.get(structure.type).resource && !unsafe_depth_)
+        throw DiagnosticError(DiagnosticKind::Semantic, "adopting an external resource requires unsafe", expr.span);
+      if (call.arguments.size() != structure.fields.size())
+        throw DiagnosticError(DiagnosticKind::Semantic, "constructor requires every field exactly once: " + name->name, expr.span);
+      std::vector<std::uint32_t> indices;
+      std::vector<bool> seen(structure.fields.size());
+      bool named = false;
+      for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+        const auto argument_name = call.argument_names.empty() ? std::string{} : call.argument_names.at(i);
+        auto index = i;
+        if (!argument_name.empty()) {
+          named = true;
+          index = structure.fields.size();
+          for (std::size_t j = 0; j < structure.fields.size(); ++j)
+            if (structure.fields[j].name == argument_name) index = j;
+          if (index == structure.fields.size())
+            throw DiagnosticError(DiagnosticKind::Semantic, "unknown constructor field: " + argument_name, ast_.expr(call.arguments[i]).span);
+        } else if (named) {
+          throw DiagnosticError(DiagnosticKind::Semantic, "positional argument follows named argument", ast_.expr(call.arguments[i]).span);
+        }
+        if (seen[index])
+          throw DiagnosticError(DiagnosticKind::Semantic, "duplicate constructor field: " + structure.fields[index].name, ast_.expr(call.arguments[i]).span);
+        seen[index] = true;
+        expression(call.arguments[i], structure.fields[index].type);
+        indices.push_back(static_cast<std::uint32_t>(index));
+      }
+      type = structure.type;
+      model_.constructors.emplace(id, ConstructInfo{structure.id, std::move(indices)});
+      model_.expressions.emplace(call.callee, ExpressionInfo{
+          model_.types.function_type(model_.types.get(type).parameters, type), {}, {}, {}, structure.id});
+      if (expected) require_type(type, *expected, expr.span);
+      model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
+      return type;
+    }
+    if (proto_names_.contains(name->name))
+      throw DiagnosticError(DiagnosticKind::Semantic, "proto cannot be instantiated: " + name->name, expr.span);
     const auto found = functions_.find(name->name);
+    if (found == functions_.end() && (name->name == "Executor" || name->name == "Task"))
+      return task_expression(id, name->name, expected);
     const auto builtin = find_builtin(name->name);
+    for (std::size_t i = 0; i < call.argument_names.size(); ++i)
+      if (!call.argument_names[i].empty()
+          && !(found == functions_.end() && i == 1
+              && ((builtin == BuiltinId::Sum && call.argument_names[i] == "start")
+                  || (builtin == BuiltinId::IntConvert && call.argument_names[i] == "base"))))
+        throw DiagnosticError(DiagnosticKind::Semantic, "named arguments currently require a struct constructor, sum start or int base", expr.span);
+    if (found != functions_.end()) for (std::size_t i = 0; i < model_.types.size(); ++i)
+      if (model_.types.get(TypeId{static_cast<std::uint32_t>(i)}).releaser == found->second.id)
+        throw DiagnosticError(DiagnosticKind::Semantic, "resource release function is reserved for automatic cleanup", expr.span);
+    for (const auto& unsupported : ast_.foreign_unsupported) if (unsupported.name == name->name)
+      throw DiagnosticError(DiagnosticKind::Semantic, "unsupported foreign declaration " + name->name + ": " + unsupported.reason, ast_.expr(call.callee).span);
     if (found == functions_.end() && builtin) {
-      if (functions_.contains("__taipan_print")) {
-        throw DiagnosticError(
-            DiagnosticKind::Semantic,
-            "print runtime symbol conflicts with user function: __taipan_print",
-            ast_.expr(call.callee).span);
-      }
-      if (call.arguments.size() != 1) {
-        throw DiagnosticError(DiagnosticKind::Semantic,
-                              "print requires exactly one argument", expr.span);
-      }
-      const auto argument = call.arguments.front();
-      const auto argument_type =
-          known_type(argument).value_or(model_.types.i64());
-      if (!model_.types.is_integer(argument_type) &&
-          argument_type != model_.types.boolean() &&
-          argument_type != model_.types.string_literal()) {
-        throw DiagnosticError(
-            DiagnosticKind::Semantic,
-            "print requires an integer or bool or string literal argument",
-            ast_.expr(argument).span);
-      }
-      expression(argument, argument_type);
-      type = model_.types.void_type();
-      model_.expressions.emplace(
-          call.callee,
-          ExpressionInfo{model_.types.function_type({argument_type}, type),
-                         {},
-                         {},
-                         *builtin});
+      return builtin_expression(id, *builtin, name->name, expected);
     } else if (found == functions_.end()) {
       throw DiagnosticError(DiagnosticKind::Semantic,
                             "unknown function: " + name->name,
                             ast_.expr(call.callee).span);
     } else {
       const auto &function = found->second;
+      const auto& foreign = ast_.function(function.id).foreign;
+      if (foreign && !unsafe_depth_)
+        throw DiagnosticError(DiagnosticKind::Semantic, "FFI call requires unsafe", expr.span);
+      if (!unsafe_depth_ && (model_.types.get(function.return_type).kind == TypeKind::Pointer ||
+          std::any_of(function.parameters.begin(), function.parameters.end(), [&](TypeId type) { return model_.types.get(type).kind == TypeKind::Pointer; })))
+        throw DiagnosticError(DiagnosticKind::Semantic, "pointer call requires unsafe", expr.span);
       if (call.arguments.size() != function.parameters.size()) {
         throw DiagnosticError(DiagnosticKind::Semantic,
                               "incorrect argument count for " + name->name,
                               expr.span);
       }
       for (std::size_t i = 0; i < call.arguments.size(); ++i) {
-        expression(call.arguments[i], function.parameters[i]);
+        const auto argument = call.arguments[i];
+        if (foreign && foreign->bridge && foreign->c_strings.at(i)
+            && std::holds_alternative<AstStringExpr>(ast_.expr(argument).kind)) {
+          model_.expressions.emplace(argument, ExpressionInfo{function.parameters[i], {}, {}});
+        } else expression(argument, function.parameters[i]);
       }
       type = function.return_type;
+      if (std::any_of(function.parameters.begin(), function.parameters.end(), [&](TypeId type) { return model_.types.get(type).kind == TypeKind::Pointer; })) {
+        narrowed_.clear(); constant_initializers_.clear();
+      }
       model_.expressions.emplace(
           call.callee, ExpressionInfo{function.type, {}, function.id});
     }
@@ -188,41 +650,197 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
   if (expected)
     require_type(type, *expected, expr.span);
   model_.expressions.emplace(id, ExpressionInfo{type, symbol, {}});
+  if (model_.types.is_integer(type)) validate_integer_constant(id);
   return type;
 }
 
-bool Semantic::statements(const std::vector<AstStmtId> &body,
+TypeId Semantic::range(AstExprId id) {
+  const auto& expr = ast_.expr(id);
+  const auto* call = std::get_if<AstCallExpr>(&expr.kind);
+  const auto* name = call ? std::get_if<AstNameExpr>(&ast_.expr(call->callee).kind) : nullptr;
+  if (!name || name->name != "range" || locals_.contains(name->name) || functions_.contains(name->name))
+    throw DiagnosticError(DiagnosticKind::Semantic, "for requires the builtin range iterable", expr.span);
+  if (call->arguments.empty() || call->arguments.size() > 3)
+    throw DiagnosticError(DiagnosticKind::Semantic, "range requires one to three arguments", expr.span);
+  for (const auto& name : call->argument_names)
+    if (!name.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "named arguments currently require a struct constructor", expr.span);
+  auto element = model_.types.i64();
+  for (const auto argument : call->arguments) {
+    if (const auto known = known_type(argument)) { element = *known; break; }
+  }
+  if (!model_.types.is_integer(element))
+    throw DiagnosticError(DiagnosticKind::Semantic, "range requires integer arguments", expr.span);
+  for (const auto argument : call->arguments) expression(argument, element);
+  bool check_step = call->arguments.size() == 3;
+  if (check_step) {
+    const auto step = constant_integer(call->arguments[2]);
+    if (step && step->bits == 0)
+      throw DiagnosticError(DiagnosticKind::Semantic, "range step must not be zero", ast_.expr(call->arguments[2]).span);
+    check_step = !step.has_value();
+    if (check_step) check_runtime_symbols(expr.span);
+  }
+  const auto type = model_.types.range_type(element);
+  model_.expressions.emplace(call->callee, ExpressionInfo{
+      model_.types.function_type(std::vector<TypeId>(call->arguments.size(), element), type), {}, {}, BuiltinId::Range});
+  model_.expressions.emplace(id, ExpressionInfo{type, {}, {}, BuiltinId::Range});
+  model_.ranges.emplace(id, RangeInfo{element, call->arguments, check_step});
+  return element;
+}
+
+unsigned Semantic::statements(const std::vector<AstStmtId> &body,
                           TypeId return_type) {
-  bool returned = false;
+  constexpr unsigned fallthrough = 1, returned = 2, broken = 4, continued = 8;
+  unsigned flow = fallthrough;
   for (const auto id : body) {
     const auto &stmt = ast_.stmt(id);
-    if (returned)
+    if (!(flow & fallthrough))
       throw DiagnosticError(DiagnosticKind::Semantic,
-                            "unreachable statement after return", stmt.span);
-    if (const auto *variable = std::get_if<AstVariableStmt>(&stmt.kind)) {
+                            "unreachable statement after control transfer", stmt.span);
+    unsigned next = fallthrough;
+    if (const auto* region = std::get_if<AstUnsafeStmt>(&stmt.kind)) {
+      const auto outer = locals_;
+      ++unsafe_depth_;
+      next = statements(region->body, return_type);
+      --unsafe_depth_;
+      locals_ = outer;
+      narrowed_.clear();
+    } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
+      if (!unsafe_depth_) throw DiagnosticError(DiagnosticKind::Semantic, "pointer store requires unsafe", stmt.span);
+      const auto pointer_type = expression(store->pointer, known_type(store->pointer));
+      if (model_.types.get(pointer_type).kind != TypeKind::Pointer) throw DiagnosticError(DiagnosticKind::Semantic, "pointer store requires a pointer", stmt.span);
+      expression(store->value, model_.types.get(pointer_type).parameters.front());
+      // A raw write can invalidate a previous proof about an addressed value.
+      narrowed_.clear();
+      constant_initializers_.clear();
+    } else if (const auto *variable = std::get_if<AstVariableStmt>(&stmt.kind)) {
+      check_import_alias(variable->name, stmt.span);
       if (locals_.contains(variable->name)) {
         throw DiagnosticError(DiagnosticKind::Semantic,
                               "duplicate local: " + variable->name, stmt.span);
       }
-      const auto type = resolve_type(variable->type);
+      const bool inferred = variable->type.name == "auto";
+      auto context = inferred
+          ? known_type(variable->initializer).value_or(literal_context(variable->initializer))
+          : resolve_type(variable->type);
+      if (inferred && context == model_.types.string_literal()) context = model_.types.string();
+      const auto previous_creation = scoped_creation_;
+      if (inferred) scoped_creation_ = variable->initializer;
+      const auto type = inferred ? expression(variable->initializer, context) : context;
+      scoped_creation_ = previous_creation;
       if (type == model_.types.void_type())
         throw DiagnosticError(DiagnosticKind::Semantic,
-                              "None is only allowed as a return type",
+                              inferred ? "auto initializer must produce a value"
+                                       : "None is only allowed as a return type",
                               variable->type.span);
-      expression(variable->initializer, type);
+      if (!inferred) expression(variable->initializer, type);
       const SymbolId symbol{next_symbol_++};
       locals_.emplace(variable->name, LocalSymbol{symbol, type});
       model_.variables.emplace(id, VariableInfo{symbol, type});
+      if (!assigned_names_.contains(variable->name))
+        constant_initializers_.emplace(symbol, variable->initializer);
+    } else if (const auto *assign = std::get_if<AstAssignStmt>(&stmt.kind)) {
+      const auto found = locals_.find(assign->name);
+      if (found == locals_.end())
+        throw DiagnosticError(DiagnosticKind::Semantic,
+                              "unknown assignment target: " + assign->name,
+                              stmt.span);
+      const auto local = found->second;
+      if (model_.types.is_scoped_handle(local.type))
+        throw DiagnosticError(DiagnosticKind::Semantic, "Task and Executor handles cannot be reassigned", stmt.span);
+      if (receiver_ == local.id && model_.types.get(local.type).resource)
+        throw DiagnosticError(DiagnosticKind::Semantic, "resource receiver replacement requires an ownership transfer contract", stmt.span);
+      expression(assign->value, local.type);
+      narrowed_.erase(local.id);
+      model_.assignments.emplace(id, VariableInfo{local.id, local.type});
+    } else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&stmt.kind)) {
+      const auto known = known_type(assign->target);
+      if (known) expression(assign->value, known);
+      const auto type = expression(assign->target);
+      const auto place = field_place(assign->target);
+      if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(assign->target).kind);
+          member && model_.types.get(model_.expressions.at(member->object).type).resource)
+        throw DiagnosticError(DiagnosticKind::Semantic, "resource representation is fixed after adoption; rebind the whole resource", stmt.span);
+      if (place) for (const auto& [name, local] : locals_) {
+        (void)name;
+        if (local.id == place->root && model_.types.get(local.type).resource)
+          throw DiagnosticError(DiagnosticKind::Semantic, "resource representation is fixed after adoption; rebind the whole resource", stmt.span);
+      }
+      if (!place) indexed_assignment(id, assign->target);
+      if (!known) expression(assign->value, type);
+      if (place) model_.field_assignments.emplace(id, *place);
     } else if (const auto *expr = std::get_if<AstExprStmt>(&stmt.kind)) {
+      const auto previous_creation = scoped_creation_;
+      const auto known = known_type(expr->value);
+      if (known && model_.types.get(*known).kind == TypeKind::Task) scoped_creation_ = expr->value;
       (void)expression(expr->value);
+      scoped_creation_ = previous_creation;
     } else if (const auto *branch = std::get_if<AstIfStmt>(&stmt.kind)) {
       expression(branch->condition, model_.types.boolean());
       const auto outer = locals_;
-      const bool yes_returns = statements(branch->yes, return_type);
+      const auto before = narrowed_;
+      refine_condition(branch->condition, true);
+      const auto yes_flow = statements(branch->yes, return_type);
+      const auto yes_narrow = narrowed_;
       locals_ = outer;
-      const bool no_returns = statements(branch->no, return_type);
+      narrowed_ = before;
+      refine_condition(branch->condition, false);
+      const auto no_flow = statements(branch->no, return_type);
+      const auto no_narrow = narrowed_;
       locals_ = outer;
-      returned = yes_returns && no_returns;
+      narrowed_.clear();
+      if (!(yes_flow & fallthrough)) narrowed_ = no_narrow;
+      else if (!(no_flow & fallthrough)) narrowed_ = yes_narrow;
+      else for (const auto& [symbol, type] : yes_narrow)
+        if (no_narrow.contains(symbol) && no_narrow.at(symbol) == type) narrowed_.emplace(symbol, type);
+      next = yes_flow | no_flow;
+    } else if (const auto* match = std::get_if<AstMatchStmt>(&stmt.kind)) {
+      next = match_statement(id, *match, return_type);
+    } else if (std::holds_alternative<AstWhileStmt>(stmt.kind) || std::holds_alternative<AstForStmt>(stmt.kind)) {
+      const auto outer = locals_;
+      // Facts about reassigned values cannot be carried around a back edge.
+      for (const auto& [name, local] : locals_)
+        if (assigned_names_.contains(name)) narrowed_.erase(local.id);
+      const std::vector<AstStmtId>* loop_body;
+      const std::vector<AstStmtId>* otherwise;
+      if (const auto* loop = std::get_if<AstWhileStmt>(&stmt.kind)) {
+        expression(loop->condition, model_.types.boolean());
+        refine_condition(loop->condition, true);
+        loop_body = &loop->body;
+        otherwise = &loop->otherwise;
+      } else {
+        const auto& for_loop = std::get<AstForStmt>(stmt.kind);
+        check_import_alias(for_loop.name, stmt.span);
+        const auto iterable_type = known_type(for_loop.iterable);
+        TypeId type;
+        if (iterable_type && (model_.types.get(*iterable_type).kind == TypeKind::Array || model_.types.get(*iterable_type).kind == TypeKind::Slice)) {
+          expression(for_loop.iterable, iterable_type);
+          model_.array_iterations.emplace(for_loop.iterable, *iterable_type);
+          type = model_.types.get(*iterable_type).parameters.front();
+        } else type = range(for_loop.iterable);
+        if (const auto found = locals_.find(for_loop.name); found != locals_.end()) {
+          require_type(type, found->second.type, stmt.span);
+          model_.assignments.emplace(id, VariableInfo{found->second.id, type});
+        } else {
+          const SymbolId symbol{next_symbol_++};
+          locals_.emplace(for_loop.name, LocalSymbol{symbol, type});
+          model_.variables.emplace(id, VariableInfo{symbol, type});
+        }
+        loop_body = &for_loop.body;
+        otherwise = &for_loop.otherwise;
+      }
+      ++loop_depth_;
+      const auto body_flow = statements(*loop_body, return_type);
+      --loop_depth_;
+      locals_ = outer;
+      narrowed_.clear();
+      next = statements(*otherwise, return_type) | (body_flow & returned);
+      if (body_flow & broken) next |= fallthrough;
+      locals_ = outer;
+      narrowed_.clear();
+    } else if (std::holds_alternative<AstBreakStmt>(stmt.kind) || std::holds_alternative<AstContinueStmt>(stmt.kind)) {
+      if (!loop_depth_)
+        throw DiagnosticError(DiagnosticKind::Semantic, "loop control requires an enclosing loop body", stmt.span);
+      next = std::holds_alternative<AstBreakStmt>(stmt.kind) ? broken : continued;
     } else {
       const auto &return_stmt = std::get<AstReturnStmt>(stmt.kind);
       if (return_type == model_.types.void_type()) {
@@ -235,42 +853,122 @@ bool Semantic::statements(const std::vector<AstStmtId> &body,
                                 "return requires a value", stmt.span);
         expression(*return_stmt.value, return_type);
       }
-      returned = true;
+      next = returned;
     }
+    flow = (flow & ~fallthrough) | next;
   }
-  return returned;
+  return flow;
 }
 
 SemanticModel Semantic::analyze() {
-  for (const auto &function : ast_.functions()) {
-    FunctionSymbol symbol{
-        AstFunctionId{static_cast<std::uint32_t>(functions_.size())},
-        {},
-        resolve_type(function.return_type)};
-    for (const auto &parameter : function.parameters) {
-      const auto type = resolve_type(parameter.type);
-      if (type == model_.types.void_type())
-        throw DiagnosticError(DiagnosticKind::Semantic,
-                              "None is only allowed as a return type",
-                              parameter.type.span);
-      symbol.parameters.push_back(type);
-    }
-    symbol.type =
-        model_.types.function_type(symbol.parameters, symbol.return_type);
-    if (!functions_.emplace(function.name, symbol).second) {
-      throw DiagnosticError(DiagnosticKind::Semantic,
-                            "duplicate function: " + function.name,
-                            function.span);
-    }
-  }
+  declarations();
+  generic_bounds();
   for (const auto &function : ast_.functions()) {
     locals_.clear();
-    const auto &signature = functions_.at(function.name);
+    narrowed_.clear();
+    assigned_names_.clear();
+    constant_initializers_.clear();
+    std::function<void(AstExprId)> collect_written_root = [&](AstExprId id) {
+      const auto& kind = ast_.expr(id).kind;
+      if (const auto* name = std::get_if<AstNameExpr>(&kind)) assigned_names_.insert(name->name);
+      else if (const auto* member = std::get_if<AstMemberExpr>(&kind)) collect_written_root(member->object);
+      else if (const auto* index = std::get_if<AstIndexExpr>(&kind)) collect_written_root(index->object);
+    };
+    // Address-taken values may change through a pointer on a later loop
+    // iteration. Their initializer cannot prove a check unnecessary anywhere
+    // in the function, even before the first syntactic pointer write.
+    std::function<void(AstExprId)> collect_addresses = [&](AstExprId id) {
+      std::visit([&](const auto& node) {
+        using Node = std::remove_cvref_t<decltype(node)>;
+        if constexpr (std::is_same_v<Node, AstAddressExpr>) collect_written_root(node.operand);
+        if constexpr (requires { node.operand; }) collect_addresses(node.operand);
+        if constexpr (requires { node.object; }) collect_addresses(node.object);
+        if constexpr (requires { node.lhs; node.rhs; }) { collect_addresses(node.lhs); collect_addresses(node.rhs); }
+        if constexpr (requires { node.callee; }) {
+          collect_addresses(node.callee);
+          for (const auto argument : node.arguments) collect_addresses(argument);
+        }
+        if constexpr (requires { node.elements; }) for (const auto element : node.elements) collect_addresses(element);
+        if constexpr (std::is_same_v<Node, AstIndexExpr>) collect_addresses(node.index);
+        if constexpr (std::is_same_v<Node, AstSliceExpr>)
+          for (const auto bound : {node.start, node.stop, node.step}) if (bound) collect_addresses(*bound);
+      }, ast_.expr(id).kind);
+    };
+    std::function<void(const std::vector<AstStmtId>&)> collect_assignments = [&](const auto& body) {
+      for (const auto id : body) {
+        const auto& kind = ast_.stmt(id).kind;
+        if (const auto* variable = std::get_if<AstVariableStmt>(&kind)) collect_addresses(variable->initializer);
+        else if (const auto* assign = std::get_if<AstAssignStmt>(&kind)) {
+          assigned_names_.insert(assign->name); collect_addresses(assign->value);
+        } else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&kind)) {
+          collect_written_root(assign->target); collect_addresses(assign->target); collect_addresses(assign->value);
+        } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&kind)) {
+          collect_addresses(store->pointer); collect_addresses(store->value);
+        } else if (const auto* expression = std::get_if<AstExprStmt>(&kind)) collect_addresses(expression->value);
+        else if (const auto* returned = std::get_if<AstReturnStmt>(&kind)) {
+          if (returned->value) collect_addresses(*returned->value);
+        } else if (const auto* branch = std::get_if<AstIfStmt>(&kind)) {
+          collect_addresses(branch->condition); collect_assignments(branch->yes); collect_assignments(branch->no);
+        } else if (const auto* loop = std::get_if<AstWhileStmt>(&kind)) {
+          collect_addresses(loop->condition); collect_assignments(loop->body); collect_assignments(loop->otherwise);
+        } else if (const auto* loop = std::get_if<AstForStmt>(&kind)) {
+          assigned_names_.insert(loop->name); collect_addresses(loop->iterable);
+          collect_assignments(loop->body); collect_assignments(loop->otherwise);
+        } else if (const auto* match = std::get_if<AstMatchStmt>(&kind)) {
+          collect_addresses(match->value);
+          for (const auto& arm : match->arms) collect_assignments(arm.body);
+        } else if (const auto* region = std::get_if<AstUnsafeStmt>(&kind)) collect_assignments(region->body);
+      }
+    };
+    collect_assignments(function.body);
+    self_type_ = function.owner ? std::optional{model_.structures[function.owner->value].type} : std::nullopt;
+    receiver_.reset();
+    const auto &signature = functions_.at(function_name(function));
     FunctionInfo result;
     result.id = signature.id;
     result.return_type = signature.return_type;
+    if (function.foreign) {
+      result.foreign_contracts = function.foreign->contracts;
+      if (result.foreign_contracts.empty()) result.foreign_contracts.resize(function.parameters.size());
+      if (result.foreign_contracts.size() != function.parameters.size())
+        throw DiagnosticError(DiagnosticKind::Semantic, "foreign contract parameter count mismatch", function.span);
+      for (std::size_t i = 0; i < result.foreign_contracts.size(); ++i)
+        if ((result.foreign_contracts[i].access != ForeignAccess::Unknown || result.foreign_contracts[i].noescape)
+            && model_.types.get(signature.parameters[i]).kind != TypeKind::Pointer)
+          throw DiagnosticError(DiagnosticKind::Semantic, "foreign memory contract requires a pointer parameter", function.parameters[i].span);
+    }
+    unsigned extern_attributes = 0;
     for (const auto &attribute : function.attributes) {
-      if (attribute.name != "inline" && attribute.name != "no_alloc") {
+      if (attribute.name == "reads" || attribute.name == "writes" || attribute.name == "read_write" || attribute.name == "noescape") {
+        if (!function.foreign || attribute.arguments.empty())
+          throw DiagnosticError(DiagnosticKind::Semantic, "memory contract requires an external function and pointer parameter names", attribute.span);
+        for (const auto argument : attribute.arguments) {
+          const auto& expression = ast_.expr(argument);
+          const auto* name = std::get_if<AstNameExpr>(&expression.kind);
+          std::size_t index = function.parameters.size();
+          if (name) for (std::size_t i = 0; i < function.parameters.size(); ++i)
+            if (function.parameters[i].name == name->name) index = i;
+          if (index == function.parameters.size() || model_.types.get(signature.parameters[index]).kind != TypeKind::Pointer)
+            throw DiagnosticError(DiagnosticKind::Semantic, "memory contract requires a pointer parameter name", expression.span);
+          auto& contract = result.foreign_contracts[index];
+          if (attribute.name == "noescape") {
+            if (contract.noescape) throw DiagnosticError(DiagnosticKind::Semantic, "duplicate noescape contract", expression.span);
+            contract.noescape = true;
+          } else {
+            if (contract.access != ForeignAccess::Unknown) throw DiagnosticError(DiagnosticKind::Semantic, "conflicting or duplicate pointer access contract", expression.span);
+            contract.access = attribute.name == "reads" ? ForeignAccess::Read : attribute.name == "writes" ? ForeignAccess::Write : ForeignAccess::ReadWrite;
+          }
+        }
+        continue;
+      }
+      if (attribute.name == "extern") {
+        ++extern_attributes;
+        const auto* abi = attribute.arguments.size() == 1 ? std::get_if<AstStringExpr>(&ast_.expr(attribute.arguments[0]).kind) : nullptr;
+        if (!function.foreign || !abi || abi->value != "C" || extern_attributes != 1)
+          throw DiagnosticError(DiagnosticKind::Semantic, "extern requires exactly one C ABI string: @extern(\"C\")", attribute.span);
+        continue;
+      }
+      if (attribute.name != "inline" && attribute.name != "no_alloc" && attribute.name != "test") {
         throw DiagnosticError(DiagnosticKind::Semantic,
                               "unsupported declaration attribute: " +
                                   attribute.name,
@@ -282,13 +980,20 @@ SemanticModel Semantic::analyze() {
                                   attribute.name,
                               attribute.span);
       }
-      if (attribute.name == "inline")
+      if (attribute.name == "test") {
+        if (result.test)
+          throw DiagnosticError(DiagnosticKind::Semantic, "duplicate test attribute", attribute.span);
+        if (function.owner || !function.parameters.empty() || result.return_type != model_.types.void_type())
+          throw DiagnosticError(DiagnosticKind::Semantic, "test requires a top-level function with no parameters returning None", attribute.span);
+        result.test = true;
+      } else if (attribute.name == "inline")
         result.inline_hint = true;
       else
         result.no_alloc = true;
     }
     for (std::size_t i = 0; i < function.parameters.size(); ++i) {
       const auto &parameter = function.parameters[i];
+      check_import_alias(parameter.name, parameter.span);
       const SymbolId symbol{next_symbol_++};
       const auto type = signature.parameters[i];
       if (!locals_.emplace(parameter.name, LocalSymbol{symbol, type}).second) {
@@ -296,15 +1001,28 @@ SemanticModel Semantic::analyze() {
                               "duplicate parameter: " + parameter.name,
                               parameter.span);
       }
-      result.parameters.push_back({symbol, type, AccessMode::Inferred});
+        result.parameters.push_back({symbol, type, model_.types.is_resource(type) ? AccessMode::Let : AccessMode::Inferred});
+      if (i == 0 && signature.receiver) receiver_ = symbol;
     }
-    const bool returns = statements(function.body, signature.return_type);
-    if (!returns && signature.return_type != model_.types.void_type())
+    if (function.foreign && (result.test || result.inline_hint || function.owner || !function.generics.empty() || function.name == "main"))
+      throw DiagnosticError(DiagnosticKind::Semantic, "external declarations require a non-generic top-level signature; main/test/inline are not allowed", function.span);
+    const auto flow = function.foreign ? 0 : statements(function.body, signature.return_type);
+    if ((flow & 1) && signature.return_type != model_.types.void_type())
       throw DiagnosticError(DiagnosticKind::Semantic,
                             "function must return a value on every path",
                             function.span);
     model_.functions.push_back(std::move(result));
   }
+  std::map<std::string, std::vector<ForeignParameterContract>> external_contracts;
+  for (const auto& function : model_.functions) if (const auto& foreign = ast_.function(function.id).foreign) {
+    const auto [previous, inserted] = external_contracts.emplace(foreign->symbol, function.foreign_contracts);
+    if (!inserted && previous->second != function.foreign_contracts)
+      throw DiagnosticError(DiagnosticKind::Semantic, "conflicting external memory contracts for symbol: " + foreign->symbol, ast_.function(function.id).span);
+  }
+  pointer_access();
+  receiver_effects();
+  buffer_access();
+  task_access();
   return std::move(model_);
 }
 

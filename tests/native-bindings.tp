@@ -1,0 +1,152 @@
+def main() -> None:
+    preserve()
+    update_alias()
+    print(branch(True, 10))
+    print(branch(False, 10))
+    print(partial(True, 10))
+    print(partial(False, 10))
+    print(early(True, 10))
+    print(early(False, 10))
+    print(rebind(10, 20))
+    scalar_types()
+    split_values(1, 2, 3)
+    split_values(4, 5, 6)
+    print(separate_branches(True, 10))
+    print(separate_branches(False, 10))
+    print(nested_writes(True, True, 10))
+    print(nested_writes(True, False, 10))
+    print(nested_writes(False, True, 10))
+    capture_versions()
+    rebind_scalars()
+
+def preserve() -> None:
+    a: i32 = 1
+    b: i32 = a
+    c: i32 = b
+    a = 2
+    a = a + 1
+    print(a)
+    print(b)
+    print(c)
+
+def update_alias() -> None:
+    a: i32 = 4
+    b: i32 = a
+    b = 5
+    print(a)
+    print(b)
+
+def branch(flag: bool, a: i32) -> i32:
+    b: i32 = a
+    if flag:
+        a = a + 1
+    else:
+        a = a + 2
+    return a + b
+
+def partial(flag: bool, a: i32) -> i32:
+    b: i32 = a
+    if flag:
+        a = a + 1
+    return a + b
+
+def early(flag: bool, a: i32) -> i32:
+    b: i32 = a
+    if flag:
+        a = 100
+        return b
+    a = 200
+    return a + b
+
+def rebind(a: i32, replacement: i32) -> i32:
+    b: i32 = a
+    a = replacement
+    return b
+
+def scalar_types() -> None:
+    x: i64 = 1
+    y: i64 = x
+    x = -9223372036854775808
+    print(x)
+    print(y)
+    u: u32 = 0
+    v: u32 = u
+    u = 4294967295
+    print(u)
+    print(v)
+    flag: bool = False
+    saved: bool = flag
+    flag = True
+    print(flag)
+    print(saved)
+
+def split_values(x: i32, left: i32, right: i32) -> None:
+    a: i32 = x
+    b: i32 = a
+    saved: i32 = b
+    a = left
+    b = right
+    print(a)
+    print(b)
+    print(saved)
+    print(x)
+
+def separate_branches(flag: bool, a: i32) -> i32:
+    b: i32 = a
+    saved: i32 = b
+    if flag:
+        a = a + 1
+    else:
+        b = b + 2
+    return a + b + saved
+
+def nested_writes(flag: bool, inner: bool, a: i32) -> i32:
+    b: i32 = a
+    saved: i32 = b
+    if flag:
+        a = a + 1
+        if inner:
+            b = b + 2
+        else:
+            b = b + 3
+    else:
+        a = a + 4
+        b = b + 5
+    return a + b + saved
+
+def capture_versions() -> None:
+    a: i32 = 1
+    first: i32 = a
+    a = 2
+    second: i32 = a
+    second = 3
+    a = 4
+    print(first)
+    print(second)
+    print(a)
+
+def rebind_scalars() -> None:
+    a: i64 = -1
+    b: i64 = a
+    saved: i64 = b
+    a = -9223372036854775808
+    b = 9223372036854775807
+    print(a)
+    print(b)
+    print(saved)
+    u: u32 = 0
+    v: u32 = u
+    kept: u32 = v
+    u = 4294967295
+    v = 7
+    print(u)
+    print(v)
+    print(kept)
+    flag: bool = False
+    other: bool = flag
+    original: bool = other
+    flag = True
+    other = True
+    print(flag)
+    print(other)
+    print(original)

@@ -1,2 +1,69 @@
 # taipan
 Reliable, efficient and performant softwares made easy.
+
+The initial Go toolchain provides `hiss build`, `run`, `check`, `explain`, `test`, `fmt` and
+`lint`. See [Hiss usage and build instructions](hiss/README.md).
+
+The compiler can select parallel local TIR analysis for substantial independent
+work. Optional ThinLTO adds summary bitcode and bounded parallel backend jobs;
+Hiss coordinates the total thread budget. See [parallel build and ThinLTO](docs/parallel-build.md).
+
+The compiler is split into the frontend, shared TIR, `libmemprove` middle-end,
+and LLVM backend. The native C++ checker uses initialization rules defined by
+Lean and verified in proof-enabled builds, without linking Lean; existing ownership/resource analyses
+remain in the middle-end. See [libmemprove architecture and proof limits](docs/libmemprove.md).
+
+For tagged enums, exhaustive `match/case` and `Optional[T]` with Python-style
+None checks, see [the runnable example](examples/enum.tp) and
+[the current implementation scope](docs/stage0-implementation.md).
+
+User-defined `[T]` generics and unsafe `T*` pointers have runnable examples in
+[generics.tp](examples/generics.tp) and [pointers.tp](examples/pointers.tp).
+
+C header imports, `@extern("C")`, and initial C++ function bridges are available.
+See [ffi.tp](examples/ffi.tp) and [interop scope and usage](docs/interop.md).
+
+Taipan adopts compiler-inferred RAII as its default memory/resource policy,
+while preserving logical-value aliases and automatic mutability inference.
+Block exits, loop transfers, statement temporaries and function returns have
+generated cleanup that preserves retained aliases and returned resources.
+See [the policy and current implementation boundary](docs/memory-management.md).
+
+Managed native handles use `@resource(release_function)` with inferred access and
+automatic cleanup. External pointer contracts use `@reads`, `@writes`,
+`@read_write` and `@noescape`. See [the C/C++ example](examples/resources/main.tp)
+and [resource contracts and current limits](docs/resources.md).
+
+Ordinary and generic structs can contain managed strings, Buffers and native
+resources, with inferred field return dependencies and automatic cleanup. See
+[managed-structs.tp](examples/managed-structs.tp) and
+[managed aggregate semantics](docs/managed-aggregates.md).
+
+Unicode `char` values use single-quoted literals such as `'가'`, checked scalar
+conversions and UTF-8 output. See [characters.tp](examples/characters.tp) and
+[character semantics](docs/characters.md).
+
+All fixed-width 8/16/32/64-bit integers use checked arithmetic and explicit numeric
+conversions. See [numbers.tp](examples/numbers.tp) for u64 limits and conversion examples.
+
+Python-style builtin calls include `abs`, `min`, `max`, `sum`, `all`, `any`,
+`bool`, `int`, `float`, `ord` and `chr`, with checked static types and no Python
+runtime. See [builtins.tp](examples/builtins.tp) and [supported overloads and
+differences from Python](docs/builtins.md). The [minimal runtime and Task/async
+design](docs/runtime-and-tasks.md) separates current support from proposed
+freestanding execution. The [private Task executor core](docs/task-executor.md)
+is available. [Scoped Executor/Task calls](docs/executors.md) support ordinary
+functions on local, pool and dedicated-thread executors; async lowering is pending.
+
+`int(text, base=...)` and `float(text)` parse numeric strings with Python-style
+signs, whitespace, separators and Unicode decimal digits. Integer parsing stays
+within checked `i64`; float text parsing uses the hosted C numeric locale.
+
+Fixed-length `Array[T, N]` values support literals, checked negative indices,
+element replacement, `len` and `for`. Saved bindings retain their previous values.
+See [arrays.tp](examples/arrays.tp). Read-only `Slice[T]` views support Python-style
+slicing and inferred borrowed return dependencies; see [slices.tp](examples/slices.tp).
+
+Python-style source module imports (`import geometry as geo`, `from geometry import Point`)
+support functions, structs, protocols and generics. See [the module example](examples/modules/main.tp)
+and [module resolution and current limits](docs/modules.md).

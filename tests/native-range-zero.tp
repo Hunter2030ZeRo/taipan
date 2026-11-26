@@ -1,0 +1,8 @@
+def zero() -> i64:
+    return 0
+
+def main() -> None:
+    for i in range(0, 0, zero()):
+        print("wrong")
+    else:
+        print("wrong")

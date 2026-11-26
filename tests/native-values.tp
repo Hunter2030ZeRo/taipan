@@ -1,0 +1,72 @@
+def identity(text: str) -> str:
+    return text
+
+def recursive(text: str, depth: i64) -> str:
+    if depth == 0:
+        return text
+    return recursive(text, depth - 1)
+
+def make(flag: i32) -> str:
+    if flag > 0:
+        return "abc".upper()
+    return "static"
+
+def audit() -> i64:
+    text: auto = make(1)
+    kept: auto = identity(text)
+    text = "z".upper()
+    returned: auto = recursive(kept, 3)
+    assert(kept == "ABC")
+    assert(returned == "ABC")
+    total: auto = 0
+    for i in range(20):
+        s: auto = ("가ß🙂" + "x" * 2).upper().lower().strip()
+        old: auto = s
+        s = s.replace("x", "Y")
+        piece: auto = s[::-1]
+        total = total + len(piece) + len(old)
+    assert(make(0) == "static")
+    assert("Straße".upper() == "STRASSE")
+    assert("ΟΣ".lower() == "ος")
+    assert(len("가🙂나") == 3)
+    assert("가🙂나"[-2] == "🙂")
+    assert("가🙂나"[::-1] == "나🙂가")
+    assert("A\0B".find("\0") == 1)
+    assert("ab".replace("", "X") == "XaXbX")
+    assert("abba".replace("b", "🙂", 1) == "a🙂ba")
+    assert("abc"[::9223372036854775807] == "a")
+    assert("abc"[::-9223372036854775808] == "c")
+    return total
+
+def divide(a: f64, b: f64) -> f64:
+    return a / b
+
+def round32(a: f64) -> f32:
+    return f32(a)
+
+def main() -> None:
+    print(audit())
+    a: f32 = 1.5
+    b: auto = .25e1
+    assert(a + 2 == 3.5)
+    assert(f64(a) + b == 4.0)
+    assert(round32(16777217.0) == 16777216.0)
+    exact: f32 = 1.0000000596046448
+    assert(exact > 1.0)
+    nan: auto = divide(0.0, 0.0)
+    assert(not (nan == nan))
+    assert(not (nan < 0.0))
+    assert(not (nan > 0.0))
+    infinity: auto = divide(1.0, 0.0)
+    assert(infinity > 1e300)
+    negative_zero: f64 = -0.0
+    assert(divide(1.0, negative_zero) < 0.0)
+    print(a)
+    print(b / 2)
+
+@test
+def values_test() -> None:
+    s: auto = "가나"
+    assert(len(s) == 2)
+    f: auto = 1.25
+    assert(f * 2.0 == 2.5)

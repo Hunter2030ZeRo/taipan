@@ -1,0 +1,16 @@
+def answer() -> i32:
+    return 42
+
+def main() -> None:
+    count: auto = 1
+    saved: auto = count
+    count = 2
+    enabled: auto = saved < count
+    value: auto = answer()
+    data: auto = Buffer(1)
+    data.write(0, 65)
+    print(saved)
+    print(count)
+    print(enabled)
+    print(value)
+    print(data.read(0))

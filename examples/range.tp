@@ -1,0 +1,9 @@
+def main() -> None:
+    for i in range(5):
+        if i == 2:
+            continue
+        print(i)
+    else:
+        print("done")
+    for i in range(3, 0, -1):
+        print(i)

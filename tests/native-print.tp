@@ -1,4 +1,4 @@
-def main() -> i32:
+def main() -> None:
     a: i32 = -2147483648
     b: i64 = -9223372036854775808
     c: u32 = 4294967295
@@ -19,7 +19,6 @@ def main() -> i32:
     print("\0")
     print("\0끝\0")
     print("line\ncarriage\rtab\tend\\")
-    return 0
 
 def next(x: i32) -> i32:
     return x * 2

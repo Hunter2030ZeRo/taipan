@@ -1,0 +1,31 @@
+struct Document:
+    name: str
+    data: Buffer
+    def rename(self, name: str) -> None:
+        self.name = name
+    def buffer(self) -> Buffer:
+        return self.data
+    def replace(self) -> Buffer:
+        self.data = Buffer(2)
+        return self.data
+
+struct Box[T]:
+    value: T
+    def get(self) -> T:
+        return self.value
+
+def main() -> None:
+    current: auto = Document("first".upper(), Buffer(2))
+    current.data.write(0, 7)
+    saved: auto = current
+    current.rename("second".upper())
+    current.data = Buffer(2)
+    current.data.write(0, 9)
+    print(saved.name)
+    print(saved.data.read(0))
+    print(current.name)
+    print(current.data.read(0))
+    boxed: Box[Document] = Box(current)
+    previous: auto = boxed.get().buffer()
+    current = Document("third", Buffer(1))
+    print(previous.read(0))

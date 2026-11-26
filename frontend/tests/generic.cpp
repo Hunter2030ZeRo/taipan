@@ -1,0 +1,80 @@
+#include "taipan/frontend.hpp"
+#include "taipan/tools.hpp"
+#include "taipan/support/diagnostic.hpp"
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+void require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
+void reject(const std::string& source, const char* message) {
+    try { (void)taipan::analyze_source(source); }
+    catch (const taipan::DiagnosticError& error) {
+        require(std::string(error.what()).find(message) != std::string::npos, error.what());
+        require(error.span.start < error.span.end && error.span.end <= source.size(), "invalid diagnostic span");
+        return;
+    }
+    throw std::runtime_error("invalid generic or pointer program accepted");
+}
+}
+int main() {
+    using namespace taipan;
+    try {
+        const std::string identity = "def identity[T](value: T) -> T:\n    return value\n";
+        const auto source = identity +
+            "struct Pair[T]:\n    first: T\n    second: T\n    def get(self) -> T:\n        return self.first\n"
+            "def f() -> None:\n    a: i32 = identity(1)\n    b: auto = identity[i32](a)\n"
+            "    pair: Pair[i64] = Pair(1, 2)\n    print(pair.get())\n    print(identity(\"a\"))\n"
+            "    unsafe:\n        pointer: i32* = &a\n        nested: i32** = &pointer\n        *pointer = 3\n        print(**nested)\n";
+        const auto result = analyze_source(source);
+        require(result.ast.generic_source() && !result.ast.generic_source()->functions()[0].generics.empty(), "original generic source was lost");
+        unsigned instances = 0;
+        for (const auto& function : result.ast.functions()) if (function.name == "identity[i32]") ++instances;
+        require(instances == 1, "generic instance was not reused");
+        require(!result.semantics.addresses.empty(), "address annotation missing");
+        const auto formatted = format_source(source);
+        require(format_source(formatted) == formatted, "generic/pointer formatter is not idempotent");
+        require(formatted.find("nested: i32** = &pointer") != std::string::npos, "pointer type formatting is not canonical");
+        (void)analyze_source(formatted);
+        (void)analyze_source(identity + "def f() -> None:\n    x: auto = identity(None)\n    y: Optional[i64] = identity(None)\n    z: auto = identity[Optional[i64]](1)\n    print(x)\n");
+        const auto effects = analyze_source(
+            "def change_local(p: i64*) -> None:\n    value: i64 = 0\n    unsafe:\n        slot: auto = &p\n        *slot = &value\n"
+            "struct S:\n    x: i64\n    def read(self) -> i64:\n        unsafe:\n            p: auto = &self.x\n            return *p\n"
+            "    def touch(self) -> None:\n        unsafe:\n            p: auto = &self.x\n            change_local(p)\n");
+        for (const auto& info : effects.semantics.functions) {
+            require(!info.mutates_receiver, "read/rebinding a local pointer falsely mutates the receiver");
+            if (effects.ast.function(info.id).name == "change_local") require(info.parameters.front().access != AccessMode::InOut, "local pointer rebinding was classified as a pointee write");
+        }
+        (void)analyze_source("proto P[R]:\n    def combine(self, other: R) -> Self\n"
+            "@follows(P[A])\nstruct A:\n    x: i64\n    def combine(self, other: A) -> Self:\n        return A(self.x + other.x)\n"
+            "def combine[T: P[T]](a: T, b: T) -> T:\n    return a.combine(b)\n"
+            "def f() -> None:\n    print(combine(A(1), A(2)).x)\n");
+        reject(identity + "def f() -> None:\n    x: auto = identity[i64, i32](1)\n", "type argument count");
+        reject("struct Pair[T]:\n    a: T\n    b: T\ndef f(a: i32, b: i64) -> None:\n    x: auto = Pair(a, b)\n", "conflicting inference");
+        reject("def f[T, T](x: T) -> T:\n    return x\n", "duplicate type parameter");
+        reject("def f[T: i32](x: T) -> T:\n    return x\n", "bound must name a proto");
+        reject("def f[T](x: T) -> T:\n    return x.unknown()\n", "requires a proto bound");
+        reject("def f[T](x: T) -> T:\n    return x + x\n", "explicit proto operation");
+        reject("def f[T](x: T) -> T:\n    return 1\n", "arbitrary return type");
+        reject("def f[T](x: T) -> bool:\n    return not x\n", "explicit proto operation");
+        reject("def f[T](x: T) -> None:\n    if x:\n        return\n", "condition requires bool");
+        reject("def f[T](x: T) -> str:\n    return x[0]\n", "indexing requires");
+        reject("def f[T](x: T) -> T:\n    return missing\n", "unknown local");
+        reject("proto P:\n    def combine(self, other: Self) -> Self\ndef f[T: P, U](x: T, y: U) -> T:\n    return x.combine(y)\n", "not guaranteed by its proto contract");
+        reject("proto P:\n    def value(self) -> i32\ndef inner[T: P](x: T) -> i32:\n    return x.value()\ndef outer[T](x: T) -> i32:\n    return inner(x)\n", "guaranteed by the caller");
+        reject("struct Pair[T]:\n    first: T\ndef f[U](pair: Pair[U]) -> i32:\n    return pair.first.unknown()\n", "requires a proto bound");
+        reject("struct Box[T]:\n    value: T\n    def invalid(self) -> None:\n        print(self.value)\n", "builtin on a type parameter");
+        reject("proto P:\n    def valid(self) -> i32\ndef f[T: P](x: T) -> i32:\n    return x.unknown()\n", "not provided");
+        reject("proto P:\n    def value(self) -> i32\nstruct S:\n    def value(self) -> i32:\n        return 1\n"
+            "def f[T: P](x: T) -> i32:\n    return x.value()\ndef main() -> None:\n    print(f(S()))\n", "does not follow required proto");
+        reject("def f() -> None:\n    x: i32 = 1\n    p: auto = &x\n", "requires unsafe");
+        reject("def f(p: i32*) -> i32:\n    return *p\n", "requires unsafe");
+        reject("def f() -> None:\n    x: i32 = 1\n    unsafe:\n        p: auto = &x\n    print(*p)\n", "requires unsafe");
+        reject("def f() -> None:\n    unsafe:\n        x: auto = *1\n", "requires a pointer");
+        reject("def f() -> None:\n    unsafe:\n        p: auto = &1\n", "integer type context");
+        reject("def f() -> None:\n    x: str = \"a\"\n    unsafe:\n        p: auto = &x\n", "value type");
+        reject("def f(p: i32*) -> None:\n    unsafe:\n        *p = True\n", "expected i32");
+        require(lint_source("def f(p: i32*) -> None:\n    unsafe:\n        *p = 1\n").empty(), "unsafe/pointer operand lost lint reads");
+        std::cout << "generic and pointer frontend checks passed\n";
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

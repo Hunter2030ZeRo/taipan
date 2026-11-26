@@ -1,0 +1,240 @@
+#include "taipan/semantic/semantic.hpp"
+#include "taipan/support/diagnostic.hpp"
+#include "taipan/support/integer.h"
+#include "taipan/support/numeric_parse.h"
+#include "taipan/support/utf8.h"
+
+namespace taipan {
+
+std::optional<TypeId> Semantic::builtin_type(BuiltinId builtin, std::string_view name, const AstCallExpr& call) {
+    switch (builtin) {
+    case BuiltinId::Print: case BuiltinId::Assert: return model_.types.void_type();
+    case BuiltinId::BufferCreate: return model_.types.buffer();
+    case BuiltinId::Float32: return model_.types.f32();
+    case BuiltinId::Float64: case BuiltinId::FloatConvert: return model_.types.f64();
+    case BuiltinId::IntegerConvert: return model_.types.named_integer(name);
+    case BuiltinId::IntConvert: case BuiltinId::Length: case BuiltinId::Ord: return model_.types.i64();
+    case BuiltinId::CharConvert: return model_.types.character();
+    case BuiltinId::StringFromChar: case BuiltinId::Chr: return model_.types.string();
+    case BuiltinId::BoolConvert: case BuiltinId::All: case BuiltinId::Any: return model_.types.boolean();
+    case BuiltinId::Abs:
+        if (!call.arguments.empty()) {
+            if (const auto known = known_type(call.arguments.front())) return known;
+            if (literal_context(call.arguments.front()) == model_.types.f64()) return model_.types.f64();
+        }
+        return {};
+    case BuiltinId::Min: case BuiltinId::Max: case BuiltinId::Sum:
+        if (call.arguments.empty()) return {};
+        if (const auto known = known_type(call.arguments.front())) {
+            const auto& type = model_.types.get(*known);
+            if (type.kind == TypeKind::Array || type.kind == TypeKind::Slice) return type.parameters.front();
+            if (builtin != BuiltinId::Sum) return known;
+        }
+        for (const auto argument : call.arguments) if (const auto known = known_type(argument)) return known;
+        for (const auto argument : call.arguments) if (literal_context(argument) == model_.types.f64()) return model_.types.f64();
+        return {};
+    default: return {};
+    }
+}
+
+TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string_view name, std::optional<TypeId> expected) {
+    const auto& expr = ast_.expr(id);
+    const auto& call = std::get<AstCallExpr>(expr.kind);
+    auto fail = [&](const std::string& message) -> void { throw DiagnosticError(DiagnosticKind::Semantic, message, expr.span); };
+    auto count = [&](std::size_t low, std::size_t high, const char* message) {
+        if (call.arguments.size() < low || call.arguments.size() > high) fail(message);
+    };
+    auto source_type = [&](AstExprId argument) {
+        auto type = known_type(argument).value_or(literal_context(argument));
+        return type == model_.types.string_literal() ? model_.types.string() : type;
+    };
+    auto finish = [&](TypeId type, const std::vector<TypeId>& parameters, BuiltinId resolved) {
+        model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type(parameters, type), {}, {}, resolved});
+        model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
+        if (expected) require_type(type, *expected, expr.span);
+        if (model_.types.is_integer(type)) validate_integer_constant(id);
+        return type;
+    };
+    auto scalar_truth = [&](TypeId type) {
+        return model_.types.is_numeric(type) || type == model_.types.boolean() || type == model_.types.character();
+    };
+    // Empty literals get a concrete element type from the operation. Other
+    // sequence types retain their declared element type.
+    auto sequence_type = [&](AstExprId argument, TypeId empty_element) {
+        if (const auto known = known_type(argument)) return *known;
+        if (const auto* array = std::get_if<AstArrayExpr>(&ast_.expr(argument).kind); array && array->elements.empty())
+            return model_.types.array_type(empty_element, 0);
+        return source_type(argument);
+    };
+    switch (builtin) {
+    case BuiltinId::Abs: {
+        count(1, 1, "abs requires exactly one numeric argument");
+        const auto argument = call.arguments.front();
+        const auto type = known_type(argument).value_or(expected && model_.types.is_numeric(*expected) ? *expected : literal_context(argument));
+        if (!model_.types.is_numeric(type)) fail("abs requires a numeric value");
+        expression(argument, type);
+        if (model_.types.is_integer(type)) check_runtime_symbols(expr.span);
+        return finish(type, {type}, builtin);
+    }
+    case BuiltinId::Min: case BuiltinId::Max: case BuiltinId::Sum:
+    case BuiltinId::All: case BuiltinId::Any: {
+        const bool extrema = builtin == BuiltinId::Min || builtin == BuiltinId::Max;
+        const bool logical = builtin == BuiltinId::All || builtin == BuiltinId::Any;
+        if (extrema && call.arguments.size() >= 2) {
+            std::optional<TypeId> type;
+            for (const auto argument : call.arguments) if (const auto known = known_type(argument)) { type = known; break; }
+            if (!type && expected && model_.types.is_numeric(*expected)) type = expected;
+            if (!type) {
+                type = model_.types.i64();
+                for (const auto argument : call.arguments) if (literal_context(argument) == model_.types.f64()) type = model_.types.f64();
+            }
+            if (!model_.types.is_numeric(*type) && *type != model_.types.character()) fail("min/max require numeric or char values of one type");
+            for (const auto argument : call.arguments) expression(argument, *type);
+            return finish(*type, std::vector<TypeId>(call.arguments.size(), *type), builtin);
+        }
+        if (builtin == BuiltinId::Sum) count(1, 2, "sum requires an Array or Slice and optional start value");
+        else count(1, 1, "builtin requires one Array or Slice argument");
+        const auto argument = call.arguments.front();
+        auto empty_element = logical ? model_.types.boolean() : expected && model_.types.is_numeric(*expected) ? *expected : model_.types.i64();
+        if (builtin == BuiltinId::Sum && call.arguments.size() == 2) empty_element = source_type(call.arguments[1]);
+        const auto sequence = sequence_type(argument, empty_element);
+        const auto& shape = model_.types.get(sequence);
+        if (shape.kind != TypeKind::Array && shape.kind != TypeKind::Slice) fail("builtin requires an Array or Slice argument");
+        const auto element = shape.parameters.front();
+        if (logical ? !scalar_truth(element) : !model_.types.is_numeric(element) && !(extrema && element == model_.types.character()))
+            fail(logical ? "all/any require numeric, bool or char elements" : "reduction requires numeric elements (min/max also accept char)");
+        expression(argument, sequence);
+        if (extrema) if (const auto length = sequence_length(argument); length && *length == 0)
+            fail("min/max require a non-empty sequence");
+        std::vector<TypeId> parameters{sequence};
+        if (builtin == BuiltinId::Sum && call.arguments.size() == 2) {
+            expression(call.arguments[1], element);
+            parameters.push_back(element);
+        }
+        if (extrema || (builtin == BuiltinId::Sum && model_.types.is_integer(element))) check_runtime_symbols(expr.span);
+        return finish(logical ? model_.types.boolean() : element, parameters, builtin);
+    }
+    case BuiltinId::BoolConvert: {
+        count(0, 1, "bool accepts zero or one argument");
+        if (call.arguments.empty()) return finish(model_.types.boolean(), {}, builtin);
+        const auto argument = call.arguments.front();
+        const auto type = sequence_type(argument, model_.types.i64());
+        const auto kind = model_.types.get(type).kind;
+        if (!scalar_truth(type) && type != model_.types.none() && type != model_.types.string() && type != model_.types.string_literal()
+            && kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer)
+            fail("bool requires a number, bool, char, None, str, Array, Slice or Buffer");
+        const auto normalized = type == model_.types.string_literal() ? model_.types.string() : type;
+        expression(argument, normalized);
+        return finish(model_.types.boolean(), {normalized}, builtin);
+    }
+    case BuiltinId::IntConvert: case BuiltinId::FloatConvert: {
+        const bool integer = builtin == BuiltinId::IntConvert;
+        count(0, integer ? 2 : 1, integer ? "int accepts a value and optional base" : "float accepts zero or one argument");
+        const auto target = integer ? model_.types.i64() : model_.types.f64();
+        if (call.arguments.empty()) return finish(target, {}, builtin);
+        const auto argument = call.arguments.front();
+        const auto source = source_type(argument);
+        if (!model_.types.is_numeric(source) && source != model_.types.boolean() && source != model_.types.string()
+            && !(integer && source == model_.types.character()))
+            fail(integer ? "int requires a numeric, bool, char or str value" : "float requires a numeric, bool or str value");
+        expression(argument, source);
+        std::vector<TypeId> parameters{source};
+        if (call.arguments.size() == 2) {
+            if (source != model_.types.string()) fail("int with explicit base requires a str value");
+            const auto base_type = source_type(call.arguments[1]);
+            if (!model_.types.is_integer(base_type)) fail("int base requires an integer");
+            expression(call.arguments[1], base_type);
+            if (const auto base = constant_integer(call.arguments[1]))
+                if (taipan_integer_negative(base->bits, model_.types.integer_width(base->type), model_.types.integer_signed(base->type))
+                    || (base->bits != 0 && (base->bits < 2 || base->bits > 36))) fail("int base must be 0 or between 2 and 36");
+            parameters.push_back(base_type);
+        }
+        if (integer || source == model_.types.string()) check_runtime_symbols(expr.span);
+        const auto result = finish(target, parameters, builtin);
+        if (!integer && source == model_.types.string()) (void)constant_float(id);
+        return result;
+    }
+    case BuiltinId::Ord: case BuiltinId::Chr: {
+        count(1, 1, "ord/chr require exactly one argument");
+        const auto argument = call.arguments.front();
+        const auto source = source_type(argument);
+        if (builtin == BuiltinId::Chr ? !model_.types.is_integer(source) : source != model_.types.character() && source != model_.types.string())
+            fail(builtin == BuiltinId::Chr ? "chr requires an integer Unicode scalar value" : "ord requires a char or one-scalar str");
+        expression(argument, source);
+        check_runtime_symbols(expr.span);
+        if (builtin == BuiltinId::Chr) if (const auto value = constant_integer(argument)) {
+            if (taipan_integer_negative(value->bits, model_.types.integer_width(value->type), model_.types.integer_signed(value->type))
+                || !taipan_unicode_scalar_valid(value->bits)) fail("chr requires a Unicode scalar value (0..1114111 excluding surrogates)");
+        }
+        return finish(builtin == BuiltinId::Chr ? model_.types.string() : model_.types.i64(), {source}, builtin);
+    }
+    case BuiltinId::CharConvert: case BuiltinId::StringFromChar: {
+        count(1, 1, "builtin requires exactly one argument");
+        const auto argument = call.arguments.front();
+        const auto source = source_type(argument);
+        if (builtin == BuiltinId::StringFromChar ? source != model_.types.character()
+            : !model_.types.is_integer(source) && source != model_.types.string() && source != model_.types.character())
+            fail(builtin == BuiltinId::StringFromChar ? "str conversion requires a char" : "char conversion requires an integer, str or char");
+        expression(argument, source);
+        check_runtime_symbols(expr.span);
+        const auto type = finish(builtin == BuiltinId::CharConvert ? model_.types.character() : model_.types.string(), {source}, builtin);
+        if (builtin == BuiltinId::CharConvert) (void)constant_character(id);
+        return type;
+    }
+    case BuiltinId::Length: {
+        count(1, 1, "builtin requires exactly one argument");
+        const auto argument = call.arguments.front();
+        const auto type = sequence_type(argument, model_.types.i64());
+        const auto kind = model_.types.get(type).kind;
+        if (kind != TypeKind::Array && kind != TypeKind::Slice && type != model_.types.buffer()
+            && type != model_.types.string() && type != model_.types.string_literal()) fail("len requires str, Array, Slice or Buffer");
+        const auto source = type == model_.types.string_literal() ? model_.types.string() : type;
+        expression(argument, source);
+        check_runtime_symbols(expr.span);
+        return finish(model_.types.i64(), {source}, source == model_.types.buffer() ? BuiltinId::BufferLength : builtin);
+    }
+    case BuiltinId::Float32: case BuiltinId::Float64: case BuiltinId::IntegerConvert: {
+        count(1, 1, "builtin requires exactly one argument");
+        const auto integer_target = model_.types.named_integer(name);
+        auto source = source_type(call.arguments.front());
+        if (integer_target && std::holds_alternative<AstIntegerExpr>(ast_.expr(call.arguments.front()).kind)) source = *integer_target;
+        if (!model_.types.is_numeric(source) && !(integer_target && source == model_.types.character())) fail("numeric conversion requires a numeric value");
+        expression(call.arguments.front(), source);
+        const auto type = integer_target ? *integer_target : builtin == BuiltinId::Float32 ? model_.types.f32() : model_.types.f64();
+        if (integer_target) check_runtime_symbols(expr.span);
+        return finish(type, {source}, builtin);
+    }
+    case BuiltinId::Assert: {
+        count(1, 1, "assert requires exactly one bool argument");
+        check_runtime_symbols(expr.span);
+        if (std::holds_alternative<AstIntegerExpr>(ast_.expr(call.arguments.front()).kind))
+            require_type(model_.types.i64(), model_.types.boolean(), ast_.expr(call.arguments.front()).span);
+        expression(call.arguments.front(), model_.types.boolean());
+        return finish(model_.types.void_type(), {model_.types.boolean()}, builtin);
+    }
+    case BuiltinId::BufferCreate: {
+        count(1, 1, "Buffer requires one size argument");
+        check_runtime_symbols(expr.span);
+        expression(call.arguments.front(), model_.types.i64());
+        if (std::holds_alternative<AstIntegerExpr>(ast_.expr(call.arguments.front()).kind)
+            && taipan_integer_negative(model_.integer_literals.at(call.arguments.front()), 64, 1)) fail("Buffer size must not be negative");
+        return finish(model_.types.buffer(), {model_.types.i64()}, builtin);
+    }
+    case BuiltinId::Range: fail("range is currently supported only as a for iterable"); break;
+    case BuiltinId::Print: {
+        count(1, 1, "print requires exactly one argument");
+        check_runtime_symbols(ast_.expr(call.callee).span);
+        const auto argument = call.arguments.front();
+        const auto type = known_type(argument).value_or(literal_context(argument));
+        if (!model_.types.is_numeric(type) && type != model_.types.character() && type != model_.types.string()
+            && type != model_.types.none() && type != model_.types.boolean() && type != model_.types.string_literal())
+            throw DiagnosticError(DiagnosticKind::Semantic, "print requires an integer or bool or string literal argument, or f32/f64/str/char", ast_.expr(argument).span);
+        expression(argument, type);
+        return finish(model_.types.void_type(), {type}, builtin);
+    }
+    default: fail("internal builtin cannot be called directly"); break;
+    }
+    throw DiagnosticError(DiagnosticKind::Semantic, "unsupported builtin", expr.span);
+}
+
+}

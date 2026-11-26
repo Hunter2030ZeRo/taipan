@@ -1,0 +1,18 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+#include "analysis/memory.hpp"
+
+namespace taipan {
+
+struct CodegenOptions {
+    bool thin_lto{};
+    unsigned max_threads{1};
+    unsigned* used_units{};
+};
+[[nodiscard]] std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object = false,
+                                  std::string_view entrypoint = "main", const std::vector<std::string>& bridges = {},
+                                  const CodegenOptions& options = {}, std::vector<std::string>* partitions = nullptr);
+
+}

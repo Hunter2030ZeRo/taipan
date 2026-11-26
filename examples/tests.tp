@@ -1,0 +1,14 @@
+@test
+@no_alloc
+def arithmetic() -> None:
+    assert(2 + 3 == 5)
+
+@test
+def buffer() -> None:
+    data: Buffer = Buffer(2)
+    data.write(0, 42)
+    assert(data.read(0) == 42)
+    assert(data.length() == 2)
+
+def main() -> None:
+    print("Run these cases with hiss test.")

@@ -1,0 +1,68 @@
+@no_alloc
+def divide(a: i64, b: i64) -> f64:
+    return a / b
+
+@no_alloc
+def floor(a: i64, b: i64) -> i64:
+    return a // b
+
+@no_alloc
+def remainder(a: i64, b: i64) -> i64:
+    return a % b
+
+def left() -> i64:
+    print(1)
+    return -7
+
+def right() -> i64:
+    print(2)
+    return 3
+
+def main() -> None:
+    assert(7 / 2 == 3.5)
+    assert(-7 / 2 == -3.5)
+    assert(-7 // 3 == -3)
+    assert(7 // -3 == -3)
+    assert(-7 // -3 == 2)
+    assert(-7 % 3 == 2)
+    assert(7 % -3 == -2)
+    assert(-7 % -3 == -1)
+    assert(floor(-9223372036854775808, 9223372036854775807) == -2)
+    assert(remainder(-9223372036854775808, -1) == 0)
+    assert(remainder(9223372036854775807, -9223372036854775808) == -1)
+    assert(divide(9007199254740993, 3) == 3002399751580331.0)
+    assert(divide(-9223372036854775808, -1) == 9223372036854775808.0)
+    maximum: u32 = 4294967295
+    signed: i32 = -2147483648
+    assert(maximum // 2 == 2147483647)
+    assert(maximum % 2 == 1)
+    assert(maximum / 2 == 2147483647.5)
+    assert(signed // 3 == -715827883)
+    assert(signed % 3 == 1)
+    assert(~maximum == 0)
+    assert(~signed == 2147483647)
+    assert(~(-1) == 0)
+    assert(~~7 == 7)
+    assert(-~1 == 2)
+    assert(6 & 3 == 2)
+    assert(4 | 3 == 7)
+    assert(6 ^ 3 == 5)
+    assert(1 | 2 ^ 3 & 4 << 1 + 1 == 3)
+    assert(32 >> 1 + 2 == 4)
+    assert(7 % 4 * 2 == 6)
+    assert(9 // 2 // 2 == 2)
+    assert(8 / 2 / 2 == 2.0)
+    assert(maximum >> 31 == 1)
+    assert(signed >> 31 == -1)
+    assert(1 << 63 == -9223372036854775808)
+    assert(-1 << 1 == -2)
+    count: i64 = 31
+    assert(maximum << count == 2147483648)
+    print(left() // right())
+    print("integer operators passed")
+
+@test
+def integer_operators() -> None:
+    assert(-7 // 3 == -3)
+    assert(-7 % 3 == 2)
+    assert(1 << 4 == 16)

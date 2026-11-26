@@ -1,0 +1,83 @@
+#include "taipan/semantic/semantic.hpp"
+
+#include <functional>
+
+namespace taipan {
+
+void Semantic::buffer_access() {
+    std::vector<std::vector<AstExprId>> calls(model_.functions.size());
+    for (auto& function : model_.functions) {
+        for (auto& parameter : function.parameters)
+            if (parameter.type == model_.types.buffer()) parameter.access = AccessMode::Let;
+        std::function<void(AstExprId)> expression = [&](AstExprId id) {
+            const auto& kind = ast_.expr(id).kind;
+            if (const auto* call = std::get_if<AstCallExpr>(&kind)) {
+                calls[function.id.value].push_back(id);
+                if (model_.expressions.at(call->callee).receiver_call)
+                    expression(std::get<AstMemberExpr>(ast_.expr(call->callee).kind).object);
+                for (const auto arg : call->arguments) expression(arg);
+            } else if (const auto* member = std::get_if<AstMemberExpr>(&kind)) expression(member->object);
+            else if (const auto* binary = std::get_if<AstBinaryExpr>(&kind)) { expression(binary->lhs); expression(binary->rhs); }
+            else if (const auto* negated = std::get_if<AstNotExpr>(&kind)) expression(negated->operand);
+            else if (const auto* test = std::get_if<AstIsNoneExpr>(&kind)) expression(test->operand);
+            else if (const auto* pointer = std::get_if<AstAddressExpr>(&kind)) expression(pointer->operand);
+            else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&kind)) expression(pointer->operand);
+            else if (const auto* unary = std::get_if<AstNegateExpr>(&kind)) expression(unary->operand);
+            else if (const auto* unary = std::get_if<AstBitNotExpr>(&kind)) expression(unary->operand);
+            else if (const auto* index = std::get_if<AstIndexExpr>(&kind)) { expression(index->object); expression(index->index); }
+            else if (const auto* array = std::get_if<AstArrayExpr>(&kind)) { for (const auto element : array->elements) expression(element); }
+            else if (const auto* slice = std::get_if<AstSliceExpr>(&kind)) {
+                expression(slice->object);
+                for (const auto item : {slice->start, slice->stop, slice->step}) if (item) expression(*item);
+            }
+        };
+        std::function<void(const std::vector<AstStmtId>&)> body = [&](const auto& statements) {
+            for (const auto id : statements) {
+                const auto& kind = ast_.stmt(id).kind;
+                if (const auto* region = std::get_if<AstUnsafeStmt>(&kind)) body(region->body);
+                else if (const auto* store = std::get_if<AstPointerAssignStmt>(&kind)) { expression(store->pointer); expression(store->value); }
+                else if (const auto* local = std::get_if<AstVariableStmt>(&kind)) expression(local->initializer);
+                else if (const auto* assign = std::get_if<AstAssignStmt>(&kind)) expression(assign->value);
+                else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&kind)) { expression(assign->target); expression(assign->value); }
+                else if (const auto* stmt = std::get_if<AstExprStmt>(&kind)) expression(stmt->value);
+                else if (const auto* returned = std::get_if<AstReturnStmt>(&kind)) { if (returned->value) expression(*returned->value); }
+                else if (const auto* branch = std::get_if<AstIfStmt>(&kind)) { expression(branch->condition); body(branch->yes); body(branch->no); }
+                else if (const auto* match = std::get_if<AstMatchStmt>(&kind)) {
+                    expression(match->value);
+                    for (const auto& arm : match->arms) body(arm.body);
+                }
+                else if (const auto* loop = std::get_if<AstWhileStmt>(&kind)) { expression(loop->condition); body(loop->body); body(loop->otherwise); }
+                else if (const auto* loop = std::get_if<AstForStmt>(&kind)) {
+                    if (model_.array_iterations.contains(loop->iterable)) expression(loop->iterable);
+                    else for (const auto arg : model_.ranges.at(loop->iterable).arguments) expression(arg);
+                    body(loop->body); body(loop->otherwise);
+                }
+            }
+        };
+        body(ast_.function(function.id).body);
+    }
+    bool changed;
+    do {
+        changed = false;
+        for (auto& function : model_.functions) for (const auto id : calls[function.id.value]) {
+            const auto& call = std::get<AstCallExpr>(ast_.expr(id).kind);
+            const auto& callee = model_.expressions.at(call.callee);
+            std::vector<AstExprId> arguments;
+            if (callee.receiver_call) arguments.push_back(std::get<AstMemberExpr>(ast_.expr(call.callee).kind).object);
+            arguments.insert(arguments.end(), call.arguments.begin(), call.arguments.end());
+            for (std::size_t i = 0; i < arguments.size(); ++i) {
+                const bool writes = callee.builtin == BuiltinId::BufferWrite ? i == 0
+                    : callee.function && model_.functions.at(callee.function->value).parameters.at(i).access == AccessMode::InOut;
+                if (!writes) continue;
+                const auto place = field_place(arguments[i]);
+                if (!place) continue;
+                for (auto& parameter : function.parameters)
+                    if (model_.types.is_resource(parameter.type) && parameter.symbol == place->root && parameter.access != AccessMode::InOut) {
+                        parameter.access = AccessMode::InOut; changed = true;
+                    }
+            }
+        }
+    } while (changed);
+}
+
+}

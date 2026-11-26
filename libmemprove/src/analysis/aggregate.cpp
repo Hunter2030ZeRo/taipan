@@ -1,0 +1,495 @@
+#include "analysis/memory.hpp"
+#include "taipan/support/diagnostic.hpp"
+#include <map>
+#include <set>
+
+namespace taipan {
+namespace {
+using Path = std::vector<std::uint32_t>;
+struct Output { bool receiver{}; Path path; auto operator<=>(const Output&) const = default; };
+struct Origin {
+    bool input{};
+    std::size_t index{};
+    Path path;
+    Output fresh;
+    TypeId kind;
+    auto operator<=>(const Origin&) const = default;
+};
+struct Dependency {
+    bool input{};
+    std::size_t parameter{};
+    Path path;
+    Output fresh;
+    auto operator<=>(const Dependency&) const = default;
+};
+struct Location { std::size_t place; Path path; auto operator<=>(const Location&) const = default; };
+using Origins = std::set<Origin>;
+using Data = std::map<Path, Origins>;
+using Owners = std::map<Path, std::set<Location>>;
+using Demand = std::set<Path>;
+template<class T> bool merge(std::set<T>& target, const std::set<T>& source) {
+    const auto size = target.size(); target.insert(source.begin(), source.end()); return size != target.size();
+}
+template<class T> bool merge(std::map<Path, std::set<T>>& target, const std::map<Path, std::set<T>>& source) {
+    bool changed = false;
+    for (const auto& [path, values] : source) changed |= merge(target[path], values);
+    return changed;
+}
+template<class T> const T& at(const std::map<Path, T>& source, const Path& path) {
+    static const T empty{};
+    const auto found = source.find(path); return found == source.end() ? empty : found->second;
+}
+bool prefix(const Path& path, std::uint32_t field) { return !path.empty() && path.front() == field; }
+Path prepend(std::uint32_t field, Path path) { path.insert(path.begin(), field); return path; }
+template<class T> std::map<Path, T> field(const std::map<Path, T>& source, std::uint32_t index) {
+    std::map<Path, T> result;
+    for (const auto& [path, values] : source) if (prefix(path, index)) result.emplace(Path(path.begin() + 1, path.end()), values);
+    return result;
+}
+template<class T> void insert_field(std::map<Path, T>& target, const std::map<Path, T>& value, std::uint32_t index) {
+    for (const auto& [path, values] : value) target[prepend(index, path)] = values;
+}
+template<class T> void erase_field(std::map<Path, T>& target, std::uint32_t index) {
+    for (auto it = target.begin(); it != target.end();) if (prefix(it->first, index)) it = target.erase(it); else ++it;
+}
+struct Shapes {
+    const TypeStore& types;
+    std::map<TypeId, std::map<Path, TypeId>> cache;
+    const std::map<Path, TypeId>& get(TypeId id) {
+        if (const auto found = cache.find(id); found != cache.end()) return found->second;
+        auto& result = cache[id];
+        const auto& type = types.get(id);
+        if (id == types.buffer() || type.resource || type.kind == TypeKind::Pointer) result.emplace(Path{}, id);
+        else if (type.kind == TypeKind::Struct)
+            for (std::uint32_t i = 0; i < type.parameters.size(); ++i)
+                for (const auto& [path, kind] : get(type.parameters[i])) result.emplace(prepend(i, path), kind);
+        return result;
+    }
+};
+struct Summary {
+    std::map<Output, std::set<Dependency>> outputs;
+    std::vector<Demand> accesses, writes;
+};
+struct State { std::vector<Data> values; std::vector<Owners> owners; bool operator==(const State&) const = default; };
+struct Flow { std::vector<State> incoming; std::vector<Data> values; std::vector<Owners> owners; };
+struct Live { std::vector<Demand> places, values; bool operator==(const Live&) const = default; };
+struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> after; };
+struct Carrier { bool value{}; std::size_t index{}; Path path; auto operator<=>(const Carrier&) const = default; };
+using Aliases = std::vector<std::set<std::size_t>>;
+struct AliasFlow {
+    std::map<Carrier, std::size_t> ids;
+    std::vector<Aliases> incoming;
+};
+void fresh(Aliases& state, std::size_t destination) {
+    const auto old = state[destination];
+    for (const auto other : old) state[other].erase(destination);
+    state[destination] = {destination};
+}
+void reference(Aliases& state, std::size_t destination, const std::vector<std::size_t>& sources) {
+    std::set<std::size_t> links;
+    for (const auto source : sources) merge(links, state[source]);
+    fresh(state, destination);
+    for (const auto other : links) { state[destination].insert(other); state[other].insert(destination); }
+}
+std::optional<std::size_t> carrier(const AliasFlow& flow, bool value, std::size_t index, const Path& path) {
+    const auto found = flow.ids.find({value, index, path});
+    return found == flow.ids.end() ? std::nullopt : std::optional{found->second};
+}
+void transition(const Tir& tir, const TirFunction& function, const TirInstruction& instruction,
+                const std::vector<Summary>& summaries, Shapes& shapes, const AliasFlow& flow, Aliases& state) {
+    auto source = [&](ValueId id, const Path& path) {
+        std::vector<std::size_t> result;
+        if (const auto found = carrier(flow, true, id.value, path)) result.push_back(*found);
+        return result;
+    };
+    if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+        for (const auto& [path, kind] : shapes.get(function.places[assign->place.value].type)) { (void)kind;
+            reference(state, *carrier(flow, false, assign->place.value, path), source(assign->value, path));
+        }
+        return;
+    }
+    const auto* id = std::get_if<ValueId>(&instruction);
+    if (!id) return;
+    const auto& value = function.values[id->value];
+    if (std::holds_alternative<TirReceiver>(value.kind)) return; // Initialized together with the call result.
+    if (const auto* call = std::get_if<TirCall>(&value.kind)) {
+        struct Copy { std::size_t destination; std::vector<std::size_t> sources; };
+        std::vector<Copy> copies;
+        std::map<Output, std::set<std::size_t>> shared;
+        auto output = [&](ValueId destination, bool receiver) {
+            for (const auto& [path, kind] : shapes.get(function.values[destination.value].type)) { (void)kind;
+                const auto target = *carrier(flow, true, destination.value, path);
+                fresh(state, target);
+                Copy copy{target, {}};
+                const auto found = summaries[call->function.value].outputs.find({receiver, path});
+                if (found != summaries[call->function.value].outputs.end()) for (const auto& dependency : found->second) {
+                    if (dependency.input) {
+                        const auto roots = source(call->arguments[dependency.parameter], dependency.path);
+                        copy.sources.insert(copy.sources.end(), roots.begin(), roots.end());
+                    } else shared[dependency.fresh].insert(target);
+                }
+                copies.push_back(std::move(copy));
+            }
+        };
+        output(*id, false);
+        for (std::size_t i = 0; i < function.values.size(); ++i)
+            if (const auto* result = std::get_if<TirReceiver>(&function.values[i].kind); result && result->call == *id) output(ValueId{static_cast<std::uint32_t>(i)}, true);
+        for (const auto& copy : copies) if (!copy.sources.empty()) reference(state, copy.destination, copy.sources);
+        for (const auto& [key, group] : shared) { (void)key;
+            for (const auto a : group) for (const auto b : group) { state[a].insert(b); state[b].insert(a); }
+        }
+        return;
+    }
+    for (const auto& [path, kind] : shapes.get(value.type)) { (void)kind;
+        const auto destination = *carrier(flow, true, id->value, path);
+        std::vector<std::size_t> roots;
+        if (const auto* read = std::get_if<TirRead>(&value.kind)) {
+            if (const auto found = carrier(flow, false, read->place.value, path)) roots.push_back(*found);
+        } else if (const auto* projection = std::get_if<TirField>(&value.kind))
+            roots = source(projection->object, tir.types.get(function.values[projection->object.value].type).resource ? Path{} : prepend(projection->index, path));
+        else if (const auto* update = std::get_if<TirUpdateField>(&value.kind))
+            roots = prefix(path, update->index) ? source(update->value, Path(path.begin() + 1, path.end())) : source(update->object, path);
+        else if (const auto* construct = std::get_if<TirConstruct>(&value.kind); construct && !tir.types.get(value.type).resource) {
+            for (std::size_t i = 0; i < construct->arguments.size(); ++i) if (prefix(path, construct->fields[i])) roots = source(construct->arguments[i], Path(path.begin() + 1, path.end()));
+        } else if (const auto* load = std::get_if<TirLoad>(&value.kind)) roots = source(load->pointer, {});
+        if (roots.empty()) fresh(state, destination); else reference(state, destination, roots);
+    }
+}
+AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries, Shapes& shapes) {
+    AliasFlow result;
+    for (std::size_t i = 0; i < function.places.size(); ++i)
+        for (const auto& [path, kind] : shapes.get(function.places[i].type)) { (void)kind; result.ids.emplace(Carrier{false, i, path}, result.ids.size()); }
+    for (std::size_t i = 0; i < function.values.size(); ++i)
+        for (const auto& [path, kind] : shapes.get(function.values[i].type)) { (void)kind; result.ids.emplace(Carrier{true, i, path}, result.ids.size()); }
+    Aliases empty(result.ids.size());
+    for (std::size_t i = 0; i < empty.size(); ++i) empty[i].insert(i);
+    result.incoming.resize(function.blocks.size(), empty);
+    std::vector<Aliases> outgoing(function.blocks.size(), empty);
+    const auto control = analyze_control_flow(function);
+    bool changed;
+    do {
+        changed = false;
+        for (const auto block : control.order) {
+            auto state = empty;
+            if (block != function.entry) for (const auto previous : control.predecessors[block.value])
+                for (std::size_t i = 0; i < state.size(); ++i) merge(state[i], outgoing[previous.value][i]);
+            result.incoming[block.value] = state;
+            for (const auto& instruction : function.blocks[block.value].instructions) transition(tir, function, instruction, summaries, shapes, result, state);
+            changed |= state != outgoing[block.value]; outgoing[block.value] = std::move(state);
+        }
+    } while (changed);
+    return result;
+}
+
+Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries, Shapes& shapes) {
+    const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
+    const State empty{std::vector<Data>(pc), std::vector<Owners>(pc)};
+    auto entry = empty;
+    for (std::size_t i = 0; i < pc; ++i) if (const auto parameter = function.places[i].parameter)
+        for (const auto& [path, kind] : shapes.get(function.places[i].type)) {
+            entry.values[i][path].insert({true, *parameter, path, {}, kind});
+            entry.owners[i][path].insert({i, path});
+        }
+    Flow result{std::vector<State>(bc, empty), std::vector<Data>(vc), std::vector<Owners>(vc)};
+    std::vector<State> outgoing(bc, empty);
+    const auto control = analyze_control_flow(function);
+    bool changed;
+    do {
+        changed = false;
+        for (const auto block : control.order) {
+            auto state = block == function.entry ? entry : empty;
+            if (block != function.entry) for (const auto predecessor : control.predecessors[block.value])
+                for (std::size_t i = 0; i < pc; ++i) { merge(state.values[i], outgoing[predecessor.value].values[i]); merge(state.owners[i], outgoing[predecessor.value].owners[i]); }
+            result.incoming[block.value] = state;
+            for (const auto& instruction : function.blocks[block.value].instructions) {
+                if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                    state.values[assign->place.value] = result.values[assign->value.value];
+                    state.owners[assign->place.value] = result.owners[assign->value.value];
+                    continue;
+                }
+                const auto* id = std::get_if<ValueId>(&instruction);
+                if (!id) continue;
+                const auto& value = function.values[id->value];
+                Data data; Owners owners;
+                if (const auto* read = std::get_if<TirRead>(&value.kind)) {
+                    data = state.values[read->place.value];
+                    if (tir.types.get(value.type).kind == TypeKind::Pointer) owners = state.owners[read->place.value];
+                    else for (const auto& [path, kind] : shapes.get(value.type)) { (void)kind; owners[path].insert({read->place.value, path}); }
+                } else if (const auto* projection = std::get_if<TirField>(&value.kind)) {
+                    if (tir.types.get(function.values[projection->object.value].type).resource) {
+                        if (tir.types.get(value.type).kind == TypeKind::Pointer) { data = result.values[projection->object.value]; owners = result.owners[projection->object.value]; }
+                    } else { data = field(result.values[projection->object.value], projection->index); owners = field(result.owners[projection->object.value], projection->index); }
+                } else if (const auto* update = std::get_if<TirUpdateField>(&value.kind)) {
+                    data = result.values[update->object.value]; owners = result.owners[update->object.value];
+                    erase_field(data, update->index); erase_field(owners, update->index);
+                    insert_field(data, result.values[update->value.value], update->index); insert_field(owners, result.owners[update->value.value], update->index);
+                } else if (const auto* construct = std::get_if<TirConstruct>(&value.kind); construct && !tir.types.get(value.type).resource) {
+                    for (std::size_t i = 0; i < construct->arguments.size(); ++i) {
+                        insert_field(data, result.values[construct->arguments[i].value], construct->fields[i]);
+                        insert_field(owners, result.owners[construct->arguments[i].value], construct->fields[i]);
+                    }
+                } else {
+                    const auto* call = std::get_if<TirCall>(&value.kind);
+                    bool receiver = false;
+                    ValueId site = *id;
+                    if (const auto* returned = std::get_if<TirReceiver>(&value.kind)) {
+                        call = std::get_if<TirCall>(&function.values[returned->call.value].kind);
+                        receiver = true; site = returned->call;
+                    }
+                    if (call) {
+                        const auto& summary = summaries.at(call->function.value);
+                        for (const auto& [path, kind] : shapes.get(value.type))
+                            if (const auto found = summary.outputs.find({receiver, path}); found != summary.outputs.end())
+                                for (const auto& dependency : found->second) {
+                                    if (dependency.input) {
+                                        const auto argument = call->arguments.at(dependency.parameter).value;
+                                        merge(data[path], at(result.values[argument], dependency.path));
+                                        merge(owners[path], at(result.owners[argument], dependency.path));
+                                    } else data[path].insert({false, site.value, {}, dependency.fresh, kind});
+                                }
+                    } else if (const auto* load = std::get_if<TirLoad>(&value.kind); load && tir.types.get(value.type).kind == TypeKind::Pointer) {
+                        data = result.values[load->pointer.value]; owners = result.owners[load->pointer.value];
+                    } else for (const auto& [path, kind] : shapes.get(value.type)) data[path].insert({false, id->value, {}, {false, path}, kind});
+                }
+                changed |= merge(result.values[id->value], data);
+                changed |= merge(result.owners[id->value], owners);
+            }
+            changed |= state != outgoing[block.value]; outgoing[block.value] = std::move(state);
+        }
+    } while (changed);
+    return result;
+}
+
+using Targets = std::vector<std::pair<ValueId, Path>>;
+Targets writes(const TirFunction& function, const TirValue& value, const std::vector<Summary>& summaries) {
+    Targets result;
+    if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && call->builtin == BuiltinId::BufferWrite) result.push_back({call->arguments.at(0), {}});
+    if (const auto* call = std::get_if<TirCall>(&value.kind))
+        for (std::size_t i = 0; i < call->arguments.size(); ++i)
+            for (const auto& path : summaries.at(call->function.value).writes[i]) result.push_back({call->arguments[i], path});
+    (void)function;
+    return result;
+}
+
+Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries, Shapes& shapes) {
+    const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
+    const Live empty{std::vector<Demand>(pc), std::vector<Demand>(vc)};
+    Liveness result{std::vector<Live>(bc, empty), std::vector<std::vector<Live>>(bc)};
+    std::vector<Live> outgoing(bc, empty);
+    const auto control = analyze_control_flow(function);
+    auto backwards = [&](BlockId block, Live live, bool record) {
+        const auto& source = function.blocks[block.value];
+        auto all = [&](ValueId id) { for (const auto& [path, kind] : shapes.get(function.values[id.value].type)) { (void)kind; live.values[id.value].insert(path); } };
+        if (const auto* returned = std::get_if<TirReturn>(&source.terminator)) {
+            if (returned->value) all(*returned->value);
+            if (returned->receiver) all(*returned->receiver);
+        }
+        if (record) result.after[block.value].resize(source.instructions.size());
+        for (std::size_t i = source.instructions.size(); i-- > 0;) {
+            if (record) result.after[block.value][i] = live;
+            const auto& instruction = source.instructions[i];
+            if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                merge(live.values[assign->value.value], live.places[assign->place.value]); live.places[assign->place.value].clear();
+                continue;
+            }
+            if (const auto* store = std::get_if<TirStore>(&instruction)) { all(store->pointer); all(store->value); continue; }
+            const auto id = std::get<ValueId>(instruction);
+            const auto& value = function.values[id.value];
+            auto needed = std::move(live.values[id.value]); live.values[id.value].clear();
+            if (const auto* read = std::get_if<TirRead>(&value.kind)) merge(live.places[read->place.value], needed);
+            else if (const auto* projection = std::get_if<TirField>(&value.kind)) {
+                if (tir.types.get(function.values[projection->object.value].type).resource) live.values[projection->object.value].insert(Path{});
+                else for (const auto& path : needed) live.values[projection->object.value].insert(prepend(projection->index, path));
+            } else if (const auto* update = std::get_if<TirUpdateField>(&value.kind)) {
+                for (const auto& path : needed) {
+                    if (prefix(path, update->index)) live.values[update->value.value].insert(Path(path.begin() + 1, path.end()));
+                    else live.values[update->object.value].insert(path);
+                }
+            } else if (const auto* construct = std::get_if<TirConstruct>(&value.kind); construct && !tir.types.get(value.type).resource) {
+                for (std::size_t j = 0; j < construct->arguments.size(); ++j)
+                    for (const auto& path : needed) if (prefix(path, construct->fields[j])) live.values[construct->arguments[j].value].insert(Path(path.begin() + 1, path.end()));
+            } else if (const auto* builtin = std::get_if<TirBuiltinCall>(&value.kind)) {
+                for (const auto argument : builtin->arguments) all(argument);
+            } else if (const auto* load = std::get_if<TirLoad>(&value.kind)) all(load->pointer);
+            else {
+                const auto* call = std::get_if<TirCall>(&value.kind);
+                bool receiver = false;
+                if (const auto* returned = std::get_if<TirReceiver>(&value.kind)) { call = std::get_if<TirCall>(&function.values[returned->call.value].kind); receiver = true; }
+                if (call) {
+                    const auto& summary = summaries.at(call->function.value);
+                    if (!receiver) for (std::size_t j = 0; j < call->arguments.size(); ++j) merge(live.values[call->arguments[j].value], summary.accesses[j]);
+                    for (const auto& path : needed) if (const auto found = summary.outputs.find({receiver, path}); found != summary.outputs.end())
+                        for (const auto& dependency : found->second) if (dependency.input) live.values[call->arguments.at(dependency.parameter).value].insert(dependency.path);
+                }
+            }
+        }
+        return live;
+    };
+    bool changed;
+    do {
+        changed = false;
+        for (auto it = control.order.rbegin(); it != control.order.rend(); ++it) {
+            auto live = empty;
+            for (const auto successor : control.successors[it->value]) {
+                for (std::size_t i = 0; i < pc; ++i) merge(live.places[i], result.incoming[successor.value].places[i]);
+                for (std::size_t i = 0; i < vc; ++i) merge(live.values[i], result.incoming[successor.value].values[i]);
+            }
+            outgoing[it->value] = live;
+            live = backwards(*it, std::move(live), false);
+            changed |= live != result.incoming[it->value]; result.incoming[it->value] = std::move(live);
+        }
+    } while (changed);
+    for (const auto block : control.order) (void)backwards(block, outgoing[block.value], true);
+    return result;
+}
+
+std::map<Output, Origins> returned(const TirFunction& function, const Flow& flow) {
+    std::map<Output, Origins> result;
+    for (const auto block : analyze_control_flow(function).order)
+        if (const auto* value = std::get_if<TirReturn>(&function.blocks[block.value].terminator)) {
+            if (value->value) for (const auto& [path, roots] : flow.values[value->value->value]) merge(result[{false, path}], roots);
+            if (value->receiver) for (const auto& [path, roots] : flow.values[value->receiver->value]) merge(result[{true, path}], roots);
+        }
+    return result;
+}
+bool mutable_origin(const Tir& tir, const Origin& origin) { return tir.types.has_mutable_resource(origin.kind); }
+}
+
+void analyze_aggregates(const Tir& tir, Analysis& analysis) {
+    Shapes shapes{tir.types, {}};
+    std::vector<Summary> summaries(tir.functions.size());
+    std::vector<bool> active(tir.functions.size());
+    for (const auto& function : tir.functions) {
+        auto& summary = summaries[function.id.value];
+        summary.accesses.resize(function.parameters.size()); summary.writes.resize(function.parameters.size());
+        if (!function.foreign) {
+            active[function.id.value] = !shapes.get(function.return_type).empty();
+            for (const auto parameter : function.parameters) active[function.id.value] = active[function.id.value] || !shapes.get(parameter).empty();
+            for (const auto& value : function.values) active[function.id.value] = active[function.id.value] || !shapes.get(value.type).empty();
+            continue;
+        }
+        for (std::size_t i = 0; i < function.parameters.size(); ++i) if (tir.types.get(function.parameters[i]).kind == TypeKind::Pointer) {
+            const auto contract = function.foreign_contracts.empty() ? ForeignParameterContract{} : function.foreign_contracts.at(i);
+            summary.accesses[i].insert(Path{});
+            if (contract.access != ForeignAccess::Read) summary.writes[i].insert(Path{});
+            if (!contract.noescape && tir.types.get(function.return_type).kind == TypeKind::Pointer) summary.outputs[{false, {}}].insert({true, i, {}, {}});
+        }
+        if (tir.types.get(function.return_type).kind == TypeKind::Pointer) summary.outputs[{false, {}}].insert({false, 0, {}, {false, {}}});
+    }
+    bool changed;
+    do {
+        changed = false;
+        for (const auto& function : tir.functions) if (active[function.id.value]) {
+            auto& summary = summaries[function.id.value];
+            const auto flow = origins(tir, function, summaries, shapes);
+            const auto outputs = returned(function, flow);
+            // Canonical output positions preserve aliases shared by the primary
+            // result and changing receiver, without unbounded recursive identities.
+            std::map<Origin, Output> fresh;
+            for (const auto& [output, roots] : outputs) for (const auto& root : roots) if (!root.input) fresh.try_emplace(root, output);
+            for (const auto& [output, roots] : outputs) for (const auto& root : roots)
+                changed |= summary.outputs[output].insert(root.input ? Dependency{true, root.index, root.path, {}} : Dependency{false, 0, {}, fresh.at(root)}).second;
+            auto write = [&](ValueId value, const Path& path) {
+                for (const auto& root : at(flow.values[value.value], path)) if (root.input) changed |= summary.writes[root.index].insert(root.path).second;
+            };
+            for (const auto block : analyze_control_flow(function).order)
+                for (const auto& instruction : function.blocks[block.value].instructions) {
+                    if (const auto* store = std::get_if<TirStore>(&instruction)) write(store->pointer, {});
+                    else if (const auto* id = std::get_if<ValueId>(&instruction))
+                        for (const auto& [value, path] : writes(function, function.values[id->value], summaries)) write(value, path);
+                }
+            const auto live = liveness(tir, function, summaries, shapes);
+            for (std::size_t i = 0; i < function.places.size(); ++i) if (const auto parameter = function.places[i].parameter)
+                changed |= merge(summary.accesses[*parameter], live.incoming[function.entry.value].places[i]);
+        }
+    } while (changed);
+
+    for (const auto& function : tir.functions) if (active[function.id.value]) {
+        const auto& summary = summaries[function.id.value];
+        auto& facts = analysis.functions[function.id.value];
+        const auto flow = origins(tir, function, summaries, shapes);
+        const auto live = liveness(tir, function, summaries, shapes);
+        const auto alias = aliases(tir, function, summaries, shapes);
+        for (const auto& [output, dependencies] : summary.outputs) {
+            const auto type = output.receiver ? function.parameters.front() : function.return_type;
+            const auto leaf = shapes.get(type).find(output.path);
+            if (leaf == shapes.get(type).end() || !tir.types.has_mutable_resource(leaf->second)) continue;
+            for (const auto& dependency : dependencies) if (dependency.input)
+                facts.resource_returns.push_back({output.receiver, output.path, dependency.parameter, dependency.path});
+        }
+        for (const auto block : analyze_control_flow(function).order) {
+            auto state = flow.incoming[block.value];
+            auto relations = alias.incoming[block.value];
+            const auto& instructions = function.blocks[block.value].instructions;
+            for (std::size_t i = 0; i < instructions.size(); ++i) {
+                auto mutate = [&](ValueId target, const Path& path, Span span) {
+                    const auto& roots = at(flow.values[target.value], path);
+                    bool relevant = false;
+                    for (const auto& root : roots) if (mutable_origin(tir, root) && tir.types.get(root.kind).releaser != function.id) relevant = true;
+                    if (!relevant) return;
+                    const auto& owners = at(flow.owners[target.value], path);
+                    const auto owner = owners.size() == 1 ? std::optional{*owners.begin()} : std::nullopt;
+                    const auto& after = live.after[block.value][i];
+                    const auto target_id = carrier(alias, true, target.value, path);
+                    auto overlaps = [&](bool value, std::size_t index, const Path& other) {
+                        const auto id = carrier(alias, value, index, other);
+                        return target_id && id && relations[*target_id].contains(*id);
+                    };
+                    auto conflict = [&] { throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live aggregate field or read reference", span); };
+                    for (std::size_t j = 0; j < function.places.size(); ++j) for (const auto& needed : after.places[j])
+                        if ((!owner || *owner != Location{j, needed}) && overlaps(false, j, needed)) conflict();
+                    for (std::size_t j = 0; j < function.values.size(); ++j) for (const auto& needed : after.values[j])
+                        if (j != target.value || needed != path) {
+                            // Values produced by this call observe its result, not
+                            // a snapshot that existed before the mutation.
+                            const auto* current = std::get_if<ValueId>(&instructions[i]);
+                            if (current && std::holds_alternative<TirCall>(function.values[current->value].kind)) {
+                                if (j == current->value) continue;
+                                if (const auto* result = std::get_if<TirReceiver>(&function.values[j].kind); result && result->call == *current) continue;
+                            }
+                            if (overlaps(true, j, needed)) conflict();
+                        }
+                    if (owner) facts.places[owner->place].mutability = BindingMutability::Mutable;
+                };
+                const auto& instruction = instructions[i];
+                if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                    state.values[assign->place.value] = flow.values[assign->value.value];
+                    state.owners[assign->place.value] = flow.owners[assign->value.value];
+                } else if (const auto* store = std::get_if<TirStore>(&instruction)) {
+                    mutate(store->pointer, {}, store->span);
+                    for (const auto& [path, roots] : flow.values[store->value.value]) { (void)path;
+                        for (const auto& root : roots) if (mutable_origin(tir, root)) throw DiagnosticError(DiagnosticKind::Semantic, "managed aggregate pointer cannot escape through an indirect store", store->span);
+                    }
+                } else {
+                    const auto id = std::get<ValueId>(instruction);
+                    const auto& value = function.values[id.value];
+                    for (const auto& [target, path] : writes(function, value, summaries)) {
+                        mutate(target, path, value.span);
+                    }
+                    if (const auto* call = std::get_if<TirCall>(&value.kind); call && !tir.functions[call->function.value].foreign)
+                        for (std::size_t w = 0; w < call->arguments.size(); ++w) for (const auto& path : summaries[call->function.value].writes[w]) {
+                            bool relevant = false;
+                            for (const auto& root : at(flow.values[call->arguments[w].value], path)) if (mutable_origin(tir, root) && tir.types.get(root.kind).releaser != function.id) relevant = true;
+                            const auto target = carrier(alias, true, call->arguments[w].value, path);
+                            if (!relevant || !target) continue;
+                            for (std::size_t j = 0; j < call->arguments.size(); ++j) for (const auto& needed : summaries[call->function.value].accesses[j]) {
+                                const auto other = carrier(alias, true, call->arguments[j].value, needed);
+                                if ((j != w || needed != path) && other && relations[*target].contains(*other))
+                                    throw DiagnosticError(DiagnosticKind::Semantic, "overlapping aggregate resource arguments during mutation", value.span);
+                            }
+                        }
+                    if (const auto* construct = std::get_if<TirConstruct>(&value.kind); construct && tir.types.get(value.type).resource)
+                        for (const auto argument : construct->arguments) for (const auto& [path, roots] : flow.values[argument.value]) { (void)path;
+                            for (const auto& root : roots) if (mutable_origin(tir, root)) throw DiagnosticError(DiagnosticKind::Semantic, "managed resource pointer requires an ownership transfer contract", value.span);
+                        }
+                }
+                transition(tir, function, instruction, summaries, shapes, alias, relations);
+            }
+            if (const auto* result = std::get_if<TirReturn>(&function.blocks[block.value].terminator); result && result->value && tir.types.get(function.return_type).kind == TypeKind::Pointer)
+                for (const auto& [path, roots] : flow.values[result->value->value]) { (void)path;
+                    for (const auto& root : roots) if (mutable_origin(tir, root)) throw DiagnosticError(DiagnosticKind::Semantic, "managed aggregate pointer return awaits a lifetime dependency contract", function.values[result->value->value].span);
+                }
+        }
+    }
+}
+}

@@ -1,0 +1,137 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Hiss: build active file",
+      "type": "process",
+      "command": "${config:taipan.hiss.path}",
+      "args": [
+        "build",
+        "${file}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$taipan",
+        "$taipan-lint"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Hiss: run active file",
+      "type": "process",
+      "command": "${config:taipan.hiss.path}",
+      "args": [
+        "run",
+        "${file}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$taipan",
+        "$taipan-lint"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      }
+    },
+    {
+      "label": "Hiss: check active file",
+      "type": "process",
+      "command": "${config:taipan.hiss.path}",
+      "args": [
+        "check",
+        "${file}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$taipan",
+        "$taipan-lint"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      }
+    },
+    {
+      "label": "Hiss: test active file",
+      "type": "process",
+      "command": "${config:taipan.hiss.path}",
+      "args": [
+        "test",
+        "${file}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$taipan",
+        "$taipan-lint"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "group": "test"
+    },
+    {
+      "label": "Hiss: check formatting of active file",
+      "type": "process",
+      "command": "${config:taipan.hiss.path}",
+      "args": [
+        "fmt",
+        "--check",
+        "${file}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$taipan",
+        "$taipan-lint"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      }
+    },
+    {
+      "label": "Hiss: lint active file",
+      "type": "process",
+      "command": "${config:taipan.hiss.path}",
+      "args": [
+        "lint",
+        "${file}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$taipan",
+        "$taipan-lint"
+      ],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      }
+    }
+  ]
+}

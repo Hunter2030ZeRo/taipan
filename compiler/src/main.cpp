@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <filesystem>
 #include <iostream>
@@ -8,26 +9,81 @@
 #include "taipan/support/diagnostic.hpp"
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--build-inputs") {
+        try {
+            std::cout << taipan::native_build_inputs();
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     taipan::OutputKind output = taipan::OutputKind::Executable;
     std::string input_path;
     std::string output_path;
+    std::string test;
+    taipan::CompileOptions options;
+    bool build_inputs = false;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--help") {
-            std::cout << "usage: taipanc [--check | --emit-llvm | --emit-object | --emit-executable | --explain-memory] source.tp [-o output]\n";
+            std::cout << "usage: taipanc [--check | --emit-llvm | --emit-object | --emit-executable | --explain-memory] source.tp [-o output] [--test name]\n";
             std::cout << "default: executable output beside source, using its name without the extension\n";
+            std::cout << "--build-inputs: report native link and compiler library inputs as JSON\n";
+            std::cout << "foreign options: -I DIR -D NAME[=VALUE] -L DIR -l NAME --link-object FILE\n";
+            std::cout << "--module-path DIR: additional Taipan source module search root\n";
+            std::cout << "--threads N|auto: maximum compiler/linker threads; small inputs stay serial\n";
+            std::cout << "--lto thin|off: ThinLTO bitcode object and executable linking (default: off)\n";
+            std::cout << "--time-report: print stage times and selected parallelism as JSON on stderr\n";
             return 0;
         }
-        if (argument == "--check") output = taipan::OutputKind::Check;
+        if (argument == "--threads" || argument.starts_with("--threads=")) {
+            const auto value = argument.starts_with("--threads=") ? argument.substr(10) : i + 1 < argc ? std::string(argv[++i]) : std::string{};
+            if (value == "auto") options.threads = 0;
+            else {
+                unsigned count = 0;
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), count);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || count < 1 || count > 256) {
+                    std::cerr << "--threads requires auto or an integer from 1 to 256\n"; return 2;
+                }
+                options.threads = count;
+            }
+        }
+        else if (argument == "--lto" || argument.starts_with("--lto=")) {
+            const auto value = argument.starts_with("--lto=") ? argument.substr(6) : i + 1 < argc ? std::string(argv[++i]) : std::string{};
+            if (value != "thin" && value != "off") { std::cerr << "--lto requires thin or off\n"; return 2; }
+            options.thin_lto = value == "thin";
+        }
+        else if (argument == "--time-report") options.time_report = true;
+        else if (argument == "--check") output = taipan::OutputKind::Check;
+        else if (argument == "--build-inputs") { build_inputs = true; output = taipan::OutputKind::Check; }
         else if (argument == "--emit-llvm") output = taipan::OutputKind::Llvm;
         else if (argument == "--emit-object") output = taipan::OutputKind::Object;
         else if (argument == "--emit-executable") output = taipan::OutputKind::Executable;
         else if (argument == "--explain-memory") output = taipan::OutputKind::Memory;
         else if (argument == "-o" && i + 1 < argc) output_path = argv[++i];
+        else if (argument == "--module-path" && i + 1 < argc) options.module_paths.push_back(argv[++i]);
+        else if ((argument == "-I" || argument == "-D" || argument == "-L" || argument == "-l" || argument == "--link-object") && i + 1 < argc) {
+            auto& values = argument == "-I" ? options.includes : argument == "-D" ? options.defines
+                : argument == "-L" ? options.library_paths : argument == "-l" ? options.libraries : options.objects;
+            values.push_back(argv[++i]);
+        }
+        else if (argument.size() > 2 && argument[0] == '-' && (argument[1] == 'I' || argument[1] == 'D' || argument[1] == 'L' || argument[1] == 'l')) {
+            auto& values = argument[1] == 'I' ? options.includes : argument[1] == 'D' ? options.defines
+                : argument[1] == 'L' ? options.library_paths : options.libraries;
+            values.push_back(argument.substr(2));
+        }
+        else if (argument == "--test" && i + 1 < argc) {
+            test = argv[++i];
+            if (test.empty()) { std::cerr << "expected test name\n"; return 2; }
+        }
         else if (!argument.empty() && argument[0] != '-' && input_path.empty()) input_path = argument;
         else { std::cerr << "invalid argument: " << argument << '\n'; return 2; }
     }
     if (input_path.empty()) { std::cerr << "expected source file; use --help\n"; return 2; }
+    if (!test.empty() && output != taipan::OutputKind::Executable) {
+        std::cerr << "--test requires executable output\n"; return 2;
+    }
     if (output == taipan::OutputKind::Executable && output_path.empty()) {
         auto path = std::filesystem::path(input_path);
         path.replace_extension();
@@ -49,17 +105,20 @@ int main(int argc, char** argv) {
     std::ifstream input(input_path, std::ios::binary);
     if (!input) { std::cerr << "cannot open source: " << input_path << '\n'; return 2; }
     const std::string source((std::istreambuf_iterator<char>(input)), {});
+    options.source_path = input_path;
+    options.output_path = output_path;
     try {
+        if (build_inputs) { std::cout << taipan::native_build_inputs(source, options); return 0; }
         if (output == taipan::OutputKind::Executable) {
             const auto result = taipan::build_executable(
-                source, output_path, taipan::native_elf_link_config());
+                source, output_path, taipan::native_elf_link_config(), test, options);
             if (!result.canRunAgain) {
                 std::cerr << "linker cannot be called again; terminating\n";
                 return result.retCode ? result.retCode : 1;
             }
             return result.retCode;
         }
-        const auto result = taipan::compile(source, output);
+        const auto result = taipan::compile(source, output, {}, options);
         if (output_path.empty()) std::cout << result;
         else {
             std::ofstream file(output_path, std::ios::binary);
@@ -68,6 +127,10 @@ int main(int argc, char** argv) {
         }
         return 0;
     } catch (const taipan::DiagnosticError& error) {
+        if (error.location && !error.location->path.empty() && error.location->path != "<memory>") {
+            std::cerr << error.location->path << ':' << error.location->line << ':' << error.location->column << ": " << error.what() << '\n';
+            return 1;
+        }
         const auto offset = std::min(error.span.start, source.size());
         const auto line = 1 + std::count(source.begin(), source.begin() + offset, '\n');
         const auto newline = offset ? source.rfind('\n', offset - 1) : std::string::npos;

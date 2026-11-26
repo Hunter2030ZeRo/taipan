@@ -1,0 +1,125 @@
+@no_alloc
+def observe(b: Buffer) -> u32:
+    return b.read(0)
+
+@no_alloc
+def forward(b: Buffer, value: u32) -> None:
+    change(b, value)
+
+@no_alloc
+def change(b: Buffer, value: u32) -> None:
+    b.write(0, value)
+
+def factory(size: i64, early: bool) -> Buffer:
+    data: Buffer = Buffer(size)
+    data.write(0, 41)
+    saved: Buffer = data
+    if early:
+        return saved
+    data = Buffer(size)
+    data.write(0, 42)
+    return data
+
+def replace_parameter(b: Buffer) -> None:
+    b = Buffer(1)
+    b.write(0, 99)
+
+def repeat(n: i64) -> u32:
+    total: u32 = 0
+    for i in range(n):
+        b: Buffer = Buffer(2)
+        b.write(0, 1)
+        saved: Buffer = b
+        total = total + saved.read(0)
+        b.write(0, 2)
+    return total
+
+def branch(flag: bool) -> u32:
+    a: Buffer = Buffer(1)
+    a.write(0, 8)
+    b: Buffer = a
+    if flag:
+        a = Buffer(2)
+        a.write(0, 9)
+    else:
+        b = Buffer(3)
+        b.write(0, 10)
+    return a.read(0) + b.read(0)
+
+def control(n: i64) -> u32:
+    index: i64 = 0
+    while index < n:
+        b: Buffer = Buffer(1)
+        b.write(0, 7)
+        index = index + 1
+        if index == 1:
+            continue
+        if index == 3:
+            return b.read(0)
+    return 0
+
+def recursive(n: i64) -> Buffer:
+    unused: Buffer = Buffer(1)
+    if n == 0:
+        return Buffer(2)
+    return recursive(n - 1)
+
+struct Maker:
+    value: u32
+    def fill(self, b: Buffer) -> None:
+        b.write(0, self.value)
+    def make(self) -> Buffer:
+        self.value = self.value + 1
+        b: Buffer = Buffer(1)
+        b.write(0, self.value)
+        return b
+
+def main() -> None:
+    a: Buffer = Buffer(3)
+    print(a.length())
+    print(a.read(0))
+    maker: Maker = Maker(20)
+    maker.fill(a)
+    print(a.read(0))
+    made: Buffer = maker.make()
+    print(made.read(0))
+    print(maker.value)
+    forward(a, 255)
+    saved: Buffer = a
+    a = Buffer(1)
+    a.write(0, 7)
+    print(saved.read(0))
+    print(a.read(0))
+    j: i64 = 0
+    while j < 3:
+        older: Buffer = a
+        a = Buffer(1)
+        a.write(0, 6)
+        print(older.read(0))
+        j = j + 1
+    after: Buffer = a
+    print(after.read(0))
+    a.write(0, 9)
+    print(a.read(0))
+    forward(a, 12)
+    print(observe(a))
+    replace_parameter(a)
+    print(a.read(0))
+    print(factory(2, True).read(0))
+    print(factory(2, False).read(0))
+    print(repeat(0))
+    print(repeat(30))
+    print(branch(True))
+    print(branch(False))
+    print(control(0))
+    print(control(5))
+    print(Buffer(0).length())
+    print(recursive(4).length())
+    Buffer(1)
+    i: i64 = 0
+    while i < 5:
+        a = Buffer(1)
+        a.write(0, 5)
+        i = i + 1
+    print(saved.read(0))
+    print(a.read(0))

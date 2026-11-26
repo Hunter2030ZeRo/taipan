@@ -1,0 +1,25 @@
+proto Summable:
+    def sum(self) -> i32
+
+@follows(Summable)
+struct Point:
+    x: i32
+    y: i32
+
+    def sum(self) -> i32:
+        return self.x + self.y
+
+def main() -> None:
+    point: Point = Point(x=1, y=2)
+    data: Buffer = Buffer(3)
+    for index in range(data.length()):
+        data.write(index, 42)
+    else:
+        print("ready\n")
+    active: bool = True
+    if active and not False:
+        print(point.sum())
+    elif data.read(0) == 0:
+        print("empty")
+    else:
+        print(data.read(0))

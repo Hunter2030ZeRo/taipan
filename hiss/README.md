@@ -1,0 +1,153 @@
+# Hiss
+
+Hiss는 Go로 작성한 Taipan의 초기 통합 개발 도구다. 현재는 소스 파일을 직접
+지정하는 `build`, `run`, `check`, `explain`, `test`, `fmt`, `lint`를 제공한다.
+소스 모듈은 컴파일러를 통해 해결한다. 프로젝트 manifest와 패키지 설치 기능은 아직 없다.
+
+## 빌드와 사용
+
+저장소 루트에서 기존 CMake 빌드를 실행하면 Go가 있을 때 `build/hiss/hiss`도 생성된다.
+Go 1.23 이상이 필요하며, 외부 Go 패키지 의존성은 없다.
+
+```sh
+cmake -S . -B build -G Ninja
+cmake --build build
+build/hiss/hiss build examples/main.tp -o /tmp/taipan-demo
+build/hiss/hiss run examples/main.tp -o /tmp/taipan-demo
+build/hiss/hiss check examples/main.tp
+build/hiss/hiss explain examples/buffer.tp
+build/hiss/hiss test examples/tests.tp
+build/hiss/hiss fmt --check examples/tests.tp
+build/hiss/hiss lint examples/tests.tp
+```
+
+`-DTAIPAN_BUILD_HISS=OFF`로 기존 compiler/frontend 빌드만 사용할 수 있다.
+Go가 없으면 Hiss 타깃만 생략하고 나머지 CMake 빌드는 유지한다.
+Hiss만 빌드하려면 `hiss/`에서 `go build -buildvcs=false -o bin/hiss ./cmd/hiss`를 실행한다.
+
+Hiss는 LLVM을 링크하지 않는다. `taipanc`와 LLVM 없는 `taipan-tools`를 별도
+프로세스로 호출한다. 도구 탐색은 `--compiler`/`--tools`, 환경 변수
+`HISS_TAIPANC`/`HISS_FRONTEND_TOOLS`, Hiss 옆의 실행 파일, CMake 빌드 트리,
+`PATH` 순서다. 초기 ELF 빌드·실행 검증 대상은 native Linux x86_64다.
+
+`build`에는 여러 소스 파일이나 디렉터리를 지정할 수 있다. 각 파일은 독립된 실행
+파일로 빌드하며 고루틴 작업 풀이 `--jobs N`개까지 컴파일러 프로세스를 동시에 실행한다.
+디렉터리에서는 `main`이 있는 진입 파일을 선택하고, 라이브러리 `.tp`는 import로 포함한다.
+디렉터리 자체도 모듈 검색 루트에 추가한다. `--module-path DIR`로 검색 루트를 더 지정할 수 있다.
+`run`에는 소스 파일 하나를 지정한다. 기본 출력은 소스 이름에서 확장자를
+제거한 경로이며 단일 소스 빌드에서는 `-o`로 바꿀 수 있다. 실패한 빌드의 기존 바이너리는 실행하지 않는다.
+`run`은 표준 입출력과 정상적인 프로세스 종료 코드를 전달하고 `--` 뒤 인자를
+실행 프로그램에 넘긴다. 신호로 종료된 자식의 상세 신호 코드는 현재 일반 실패로 처리한다.
+
+`check/explain/test/fmt/lint`에도 여러 파일이나 디렉터리를 지정할 수 있다. 디렉터리는 `.tp` 파일을
+찾고 숨김 디렉터리, `build`, `node_modules`를 건너뛴다. 심볼릭 링크를 해석해
+중복 작업을 제거한다. 입력 없이 프로젝트를 자동 구성하는 기능은 아직 없다.
+
+`hiss explain`은 `taipanc --explain-memory`를 실행하여 현재 libmemprove
+검증 엔진, 추론된 access/placement와 RAII 정리 계획을 보여 준다.
+형식 증명의 실제 적용 범위는 [libmemprove 문서](../docs/libmemprove.md)에 명시한다.
+
+## 증분·병렬 빌드
+
+```sh
+build/hiss/hiss build app.tp another-app.tp --jobs 4
+build/hiss/hiss build apps/ --jobs 4
+build/hiss/hiss build app.tp --rebuild
+build/hiss/hiss run app.tp --cache-dir /tmp/hiss-cache
+```
+
+`build`와 `run`은 성공한 실행 파일의 캐시 기록을 사용한다. 기본 기록 위치는 출력
+디렉터리의 `.hiss/cache`이며 `--cache-dir`로 변경할 수 있다. SHA-256으로 소스 내용,
+컴파일러 실행 파일, `taipanc --build-inputs`가 보고하는 런타임·CRT·링크 라이브러리와
+컴파일러가 로드한 공유 라이브러리, 호스트 OS/아키텍처, 환경 변수, 입력·출력 경로를
+확인한다. 내용이 같으면 타임스탬프만 바뀐 소스도 재사용한다. 입력이 바뀌거나 출력이
+삭제·변조되거나 캐시 기록이 손상되면 해당 실행 파일을 다시 빌드한다.
+Taipan import의 전이 `.tp` 파일도 추적하므로 라이브러리 모듈 변경은 진입 프로그램을 재빌드한다.
+외부 헤더 import는 소스별 전이 include·bridge 지원 헤더·Clang/importer와
+명시한 목적 파일도 추적한다. `-I/-D/-L/-l/--link-object`를 전달할 수 있으며
+컴파일 옵션을 캐시 키에 포함한다. 아직 검색 결과를 완전히 추적하지 못하는
+`-L/-l` 빌드는 재사용을 끄고 빌드한다. 자세한 범위는 [interop](../docs/interop.md)를 참고한다.
+`--rebuild`는 캐시 일치 여부와 관계없이 재빌드한 뒤 성공 기록을 갱신한다.
+
+빌드 상태 `BUILD`/`FRESH`는 표준 오류로 출력한다. 병렬 작업의 진단은 파일 순서로
+모아서 출력한다. `run`의 표준 출력은 실행 프로그램의 출력에 사용한다.
+빌드 결과는 출력 디렉터리의 임시 파일에 생성해 성공 후 교체한다. 실패·취소 또는
+빌드 도중 입력 변경이 감지되면 기존 출력과 캐시를 갱신하지 않는다.
+Linux 파일 잠금으로 같은 출력에 대한 Hiss 실행을 직렬화하며, 종료 시 잠금은
+자동 해제된다. 출력 옆의 `.hiss-lock` 파일은 잠금 이름을 유지하기 위해 남긴다.
+
+현재 지원 단위는 모듈 그래프 전체와 진입 실행 파일이다. 모듈 그래프의 모든 소스는
+기존 TIR → LLVM 파이프라인에서 함께 컴파일한다. 함수·TIR·목적 파일 단위의
+증분 컴파일은 아직 없다. 실행 파일의 진입 소스에는 `main`이 필요하다. 컴파일러가 빌드 입력
+목록을 제공하지 못하면 결과 재사용을 끄고 빌드한다. C/C++ 목적 파일의 자체
+소스 빌드는 아직 해당 파일을 만든 외부 빌드 시스템이 담당한다.
+
+## 컴파일러 내부 병렬화와 ThinLTO
+
+```sh
+build/hiss/hiss build app.tp --threads 4 --lto thin
+build/hiss/hiss build apps/ --jobs 4 --threads 8
+build/hiss/hiss run app.tp --lto thin --time-report
+```
+
+`--jobs`는 동시에 실행할 프로세스 수의 상한이고, `--threads`는 활성 compiler 작업에
+나눠 줄 전체 CPU 예산이다. 기본 auto 예산은 최대 8이다. 작업이 작으면 `taipanc`가
+할당받은 상한보다 적은 스레드를 사용하며, 작은 단일 프로그램은 한 스레드로 처리한다.
+ThinLTO는 명시한 경우 활성화하며 기본값은 off다. Hiss 캐시 키에는 LTO 모드와
+실제로 전달한 스레드 상한을 포함한다. `fmt/lint`는 이 compiler 옵션을 받지 않는다.
+상세 동작·제약·측정 방법은 [parallel-build.md](../docs/parallel-build.md)를 참고한다.
+
+## 테스트
+
+```python
+@test
+def arithmetic() -> None:
+    assert(2 + 3 == 5)
+```
+
+`@test`는 인자 없는 최상위 `None` 반환 함수에만 붙일 수 있다.
+`assert`는 bool 인자 하나를 받으며 반환값은 `None`이다. False이면 소스의 바이트
+위치를 표준 오류에 출력하고 종료 코드 1로 프로세스를 종료한다. 성공 경로와 실패
+출력에는 힙 할당이 없어 `@no_alloc` 함수에서도 사용할 수 있다. 다른 내장함수와
+마찬가지로 사용자 정의 함수가 `assert` 이름을 가릴 수 있다.
+
+각 테스트는 컴파일러의 `--test name` 옵션으로 생성한 별도 ELF에서 실행한다.
+소스의 일반 `main`은 실행하지 않는다. 현재는 케이스별로 컴파일하므로 큰 테스트
+파일의 빌드 공유·캐시는 후속 작업이다. 일반 빌드에서도 테스트 함수를 컴파일하며,
+테스트가 하나도 없으면 실패로 보고한다.
+
+`--jobs N`으로 병렬 작업 수를 지정한다. 기본값은 최대 4이고 결과는 소스·발견
+순서로 모아서 출력한다. Ctrl+C는 진행 중인 명령을 취소한다. 테스트의 기본 제한
+시간은 컴파일을 포함해 케이스별 30초이며 `--timeout SECONDS`로 바꿀 수 있다.
+
+## 포맷과 lint
+
+`fmt`는 현재 parser가 지원하는 문법을 대상으로 한다. 블록 들여쓰기는 4칸,
+개행은 LF, 마지막 개행과 공백·쉼표·연산자 배치를 정리한다. 주석과 문자열의
+내용, 식의 순서와 token/block 구조를 보존한다. 주석 끝의 불필요한 공백은 제거한다.
+타입 검사에 실패하는 코드도 구문이 유효하면 포맷할 수 있다.
+
+`fmt --check`는 파일을 수정하지 않고 변경 내용을 diff로 표시하며 종료 코드 1을 반환한다.
+일반 `fmt`는 같은 디렉터리의 임시 파일을 사용해 교체하고 권한을 보존한다.
+포맷 중 원본 내용이 달라진 것을 발견하면 덮어쓰지 않는다.
+
+`lint`는 frontend의 실제 symbol 분석을 이용한다. `TP1001`은 읽히지 않는 지역
+변수·반복 변수, `TP1002`는 읽히지 않는 매개변수다. `_`로 시작하는 이름과
+receiver인 `self`는 제외한다. 초기 검사는 binding 단위이며 CFG에 따른 dead-store
+분석은 하지 않는다. 경고만 있으면 성공하고 `--deny-warnings`로 실패 처리할 수 있다.
+컴파일러의 메모리·유효성 검사를 실행하려면 별도로 `hiss check`를 사용한다.
+
+## 검증
+
+```sh
+cd hiss
+go test ./...
+go test -race ./...
+go vet ./...
+```
+
+전체 CMake 테스트에는 실제 compiler/frontend 도구를 사용하는 `hiss_native`가
+포함된다. build/run/check, 테스트 성공·실패·시간 제한, stale 실행 방지,
+공백·세미콜론 경로, 증분·병렬 빌드와 출력 재사용, fmt의 검사·멱등성·실패 시 원본 보존,
+lint 종료 상태를 검증한다. Go 테스트는 컴파일 프로세스의 실제 실행 구간 중첩,
+순차 실행, 입력·런타임·컴파일러·출력 변조에 따른 무효화, 동시 빌드의 잠금과 취소를 검증한다.

@@ -1,0 +1,12 @@
+from binding import NativeBuffer, create
+
+def work() -> None:
+    current: auto = create(10)
+    saved: auto = current
+    current = create(20)
+    current.add(2)
+    print(saved.read())
+    print(current.read())
+
+def main() -> None:
+    work()

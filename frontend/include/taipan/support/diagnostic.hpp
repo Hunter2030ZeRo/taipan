@@ -3,10 +3,12 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <optional>
 
 #include "taipan/support/span.hpp"
 
 namespace taipan {
+struct SourceLocation { std::string path; std::size_t line{}, column{}; };
 
 enum class DiagnosticKind {
     Lex,
@@ -19,6 +21,7 @@ class DiagnosticError : public std::runtime_error {
 public:
     DiagnosticKind kind;
     Span span;
+    std::optional<SourceLocation> location;
 
     DiagnosticError(
         DiagnosticKind kind,

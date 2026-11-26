@@ -1,0 +1,12 @@
+def main() -> None:
+    letter: char = '가'
+    newline: auto = '\n'
+    print(letter)
+    print(str(letter))
+    print(u32(letter))
+    print(char(65))
+    assert(newline == char(10))
+
+    letters: Array[char, 3] = ['A', '가', '😀']
+    for value in letters:
+        print(value)

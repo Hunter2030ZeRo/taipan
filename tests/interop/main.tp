@@ -1,0 +1,56 @@
+import c "values.h" as c
+import c "stdio.h" as io
+import cpp "values.hpp" as cpp
+
+@extern("C")
+def manual_add(a: i32, b: i32) -> i32
+
+@extern("C")
+def manual_bool(value: bool) -> bool
+
+struct Value:
+    x: i32
+
+    def update(self) -> None:
+        unsafe:
+            pointer: i32* = &self.x
+            c.update_indirect(&pointer)
+
+@test
+def foreign_test() -> None:
+    unsafe:
+        assert(c.add(20, 22) == 42)
+
+def main() -> None:
+    receiver: Value = Value(1)
+    previous_receiver: auto = receiver
+    receiver.update()
+    assert(receiver.x == 23)
+    assert(previous_receiver.x == 1)
+    unsafe:
+        assert(c.add(20, 22) == 42)
+        assert(c.wide(9223372036854775807) == 9223372036854775807)
+        assert(c.unsigned_value(4294967295) == 4294967295)
+        assert(c.unsigned_wide(18446744073709551615) == 18446744073709551615)
+        assert(c.float_value(1.5) == 1.5)
+        assert(c.real_value(2.5) == 2.5)
+        assert(c.bool_value(False))
+        assert(manual_bool(False))
+        value: c.Value = 10
+        previous: auto = value
+        c.update(&value)
+        assert(value == 17)
+        assert(previous == 10)
+        p: auto = c.identity(&value)
+        assert(*p == 17)
+        global_value: auto = c.external()
+        assert(*global_value == 29)
+        handle: c.Handle* = c.create()
+        assert(c.read_handle(handle) == 71)
+        c.destroy(handle)
+        assert(manual_add(2, 3) == 5)
+        assert(c.ANSWER == 42)
+        assert(c.MACRO_ANSWER == 42)
+        assert(cpp.native.calculate(21) == 42)
+        assert(cpp.native.real(1.5) == 2.0)
+        io.puts("foreign calls passed")
