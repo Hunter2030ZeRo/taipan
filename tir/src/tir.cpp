@@ -129,7 +129,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       places.emplace(parameter.symbol, PlaceId{static_cast<std::uint32_t>(
                                            function.places.size())});
       function.places.push_back(
-          {parameter.symbol, parameter.type, i, source.parameters.at(i).span});
+          {parameter.symbol, parameter.type, i, source.parameters.at(i).span, source.parameters.at(i).capture});
       function.parameters.push_back(parameter.type);
       function.parameter_access.push_back(parameter.access);
     }
@@ -299,6 +299,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         const auto object = expression(value->object), index = expression(value->index);
         if (tir.types.get(function.values.at(object.value).type).kind == TypeKind::Slice) kind = TirSliceIndex{object, index};
         else if (tir.types.get(function.values.at(object.value).type).kind == TypeKind::Array) kind = TirArrayIndex{object, index};
+        else if (tir.types.is_vec(function.values.at(object.value).type)) kind = TirBuiltinCall{BuiltinId::VecRead, {object, index}};
         else kind = TirBuiltinCall{BuiltinId::StringIndex, {object, index}};
       }
       else if (const auto* value = std::get_if<AstSliceExpr>(&expr.kind)) {
@@ -435,6 +436,13 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
               TirAssign{places.at(local.symbol), value, stmt.span});
         } else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&stmt.kind)) {
           auto value = expression(assign->value);
+          if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(assign->target).kind);
+              index && tir.types.is_vec(semantics.expressions.at(index->object).type)) {
+            const auto vec = expression(index->object), position = expression(index->index);
+            emit_value(TirBuiltinCall{BuiltinId::VecWrite, {vec, position, value}}, tir.types.void_type(), stmt.span);
+            end_scope();
+            continue;
+          }
           if (const auto indexed = semantics.array_assignments.find(id); indexed != semantics.array_assignments.end()) {
             const auto& path = indexed->second;
             const auto root = expression(path.root);
@@ -549,7 +557,8 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
             const auto span = ast.expr(loop->iterable).span;
             const auto zero = emit_value(TirInteger{0}, tir.types.i64(), span);
             const bool slice = tir.types.get(array->second).kind == TypeKind::Slice;
-            const auto length = slice ? emit_value(TirBuiltinCall{BuiltinId::Length, {saved}}, tir.types.i64(), span)
+            const bool vec = tir.types.is_vec(array->second);
+            const auto length = (slice || vec) ? emit_value(TirBuiltinCall{vec ? BuiltinId::VecLength : BuiltinId::Length, {saved}}, tir.types.i64(), span)
                 : emit_value(TirInteger{*tir.types.get(array->second).array_length}, tir.types.i64(), span);
             const PlaceId counter{static_cast<std::uint32_t>(function.places.size())};
             function.places.push_back({SymbolId{next_symbol++}, tir.types.i64(), {}, span});
@@ -569,7 +578,8 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
             auto advance_to = [&] { if (!advance) advance = new_block(); return *advance; };
             loops.push_back({advance_to, [&] { if (!broken) broken = new_block(); return *broken; }, scopes.size()});
             current = body_entry;
-            assign_place(target, slice ? emit_value(TirSliceIndex{saved, index}, element, span)
+            assign_place(target, vec ? emit_value(TirBuiltinCall{BuiltinId::VecRead, {saved, index}}, element, span)
+                : slice ? emit_value(TirSliceIndex{saved, index}, element, span)
                 : emit_value(TirArrayIndex{saved, index}, element, span), stmt.span);
             statements(loop->body);
             if (current) jump(advance_to());
@@ -682,6 +692,8 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       end_scope();
     };
     statements(source.body);
+    if (scopes.size() != 1)
+      throw DiagnosticError(DiagnosticKind::Internal, "unbalanced cleanup scopes after TIR lowering", source.span);
     if (current) {
       if (function.return_type != tir.types.void_type())
         throw DiagnosticError(DiagnosticKind::Internal,

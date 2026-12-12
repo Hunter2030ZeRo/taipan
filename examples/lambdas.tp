@@ -4,3 +4,7 @@ def main() -> None:
     print(square(6))
     print(add(2, 3))
     print((lambda text: text.upper())("taipan"))
+    offset: auto = 3
+    shifted: auto = lambda x: x + offset
+    offset = 10
+    print(shifted(4))  # 7, using the value at the lambda's definition

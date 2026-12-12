@@ -1,0 +1,16 @@
+def main() -> None:
+    numbers: auto = Vec[usize]()
+    for i in range(5):
+        numbers.append(usize(i))
+
+    numbers[-1] = 42
+    for n in numbers:
+        print(n)
+    print(numbers.pop())
+    print(len(numbers))
+
+    words: Vec[str] = Vec[str]()
+    words.append("Taipan")
+    greet: auto = lambda name: words[0] + " " + name
+    words = Vec[str]()
+    print(greet("user"))

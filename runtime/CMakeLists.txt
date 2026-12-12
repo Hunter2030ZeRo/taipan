@@ -7,6 +7,7 @@ add_library(taipan_runtime STATIC
     src/character.c
     src/io.c
     src/memory.c
+    src/vector.c
     src/test.c
     src/strings.c
     src/strings_unicode.c

@@ -138,6 +138,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
     module.setDataLayout(machine->createDataLayout());
     llvm::IRBuilder<> builder(context);
     auto* size_type = builder.getIntPtrTy(module.getDataLayout());
+    if (size_type->getBitWidth() != tir.types.integer_width(tir.types.usize()))
+        throw DiagnosticError(DiagnosticKind::Semantic, "this compiler requires a target with 64-bit pointers", {});
     auto* string_type = llvm::StructType::get(builder.getPtrTy(), size_type);
     auto* buffer_type = llvm::StructType::get(builder.getPtrTy(), builder.getInt64Ty());
     auto* slice_type = llvm::StructType::get(builder.getPtrTy(), builder.getInt64Ty(), builder.getInt64Ty());
@@ -160,12 +162,14 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         case TypeKind::I8: case TypeKind::U8: return builder.getInt8Ty();
         case TypeKind::I16: case TypeKind::U16: return builder.getInt16Ty();
         case TypeKind::I64: case TypeKind::U64: return builder.getInt64Ty();
+        case TypeKind::ISize: case TypeKind::USize: return size_type;
         case TypeKind::Bool: return builder.getInt1Ty();
         case TypeKind::F32: return builder.getFloatTy();
         case TypeKind::F64: return builder.getDoubleTy();
         case TypeKind::String: return managed_string_type;
         case TypeKind::Void: return builder.getVoidTy();
         case TypeKind::StringLiteral: return string_type;
+        case TypeKind::Vec: return builder.getPtrTy();
         case TypeKind::Buffer: return buffer_type;
         case TypeKind::Pointer:
         case TypeKind::Executor:
@@ -368,11 +372,15 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             TypeId source_type;
             std::size_t leaf_count;
         };
-        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; };
+        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; };
         // Guards describe the active variant; inactive fields are initialized to zero.
         std::function<void(TypeId, llvm::Value*, llvm::Value*, std::vector<ResourceLeaf>&)> leaves;
         leaves = [&](TypeId id, llvm::Value* value, llvm::Value* active, std::vector<ResourceLeaf>& output) {
             if (!tir.types.is_resource(id)) return;
+            if (tir.types.is_vec(id)) {
+                output.push_back({value, active, builder.getTrue(), false, {}, true});
+                return;
+            }
             if (id == tir.types.string() || id == tir.types.buffer()) {
                 output.push_back({builder.CreateExtractValue(value, {0}), active,
                     id == tir.types.string() ? builder.CreateExtractValue(value, {2}) : builder.getTrue(), id == tir.types.string()});
@@ -403,7 +411,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         const auto leaf_count = [&](auto&& self, TypeId id) -> std::size_t {
             if (!tir.types.is_resource(id)) return 0;
             const auto& source = tir.types.get(id);
-            if (id == tir.types.buffer() || id == tir.types.string() || source.resource) return 1;
+            if (tir.types.is_storage(id) || id == tir.types.string() || source.resource) return 1;
             std::size_t count = 0;
             for (const auto field : source.parameters) count += self(self, field);
             return count;
@@ -468,7 +476,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             if (leaf.native) {
                 builder.CreateCall(functions.at(tir.types.get(*leaf.native).releaser->value), {leaf.data});
             } else {
-                const auto runtime = module.getOrInsertFunction(leaf.string ? "__taipan_str_free" : "__taipan_buffer_free",
+                const auto runtime = module.getOrInsertFunction(leaf.vec ? "__taipan_vec_free" :
+                    leaf.string ? "__taipan_str_free" : "__taipan_buffer_free",
                     llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
                 builder.CreateCall(runtime, {leaf.data});
             }
@@ -518,7 +527,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 }
                 llvm::Value* release = taipan::release::candidate(leaf.active, leaf.heap, conjunction);
                 auto retain = [&](const ResourceLeaf& other) {
-                    if (leaf.native != other.native) return;
+                    if (leaf.native != other.native || leaf.vec != other.vec) return;
                     llvm::Value* same = builder.getTrue();
                     if (leaf.native) {
                         const auto& fields = tir.types.get(*leaf.native).parameters;
@@ -968,6 +977,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     default: throw DiagnosticError(DiagnosticKind::Internal, "unknown binary operation", value.span);
                     }
                 } else if (const auto* builtin = std::get_if<TirBuiltinCall>(&value.kind)) {
+                    if (cross && builtin->builtin == BuiltinId::VecCreate)
+                        require_cross_runtime("__taipan_vec_create", value.span);
                     if (auto* core = lower_core_builtin(builder, module, tir.types, function, *builtin, value,
                             type, definition, materialize_array, checked_integer)) {
                         emitted = core;
@@ -1143,6 +1154,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         scalar = builder.CreateSExt(printed, builder.getInt64Ty());
                         break;
                     case TypeKind::I64:
+                    case TypeKind::ISize:
                         kind = TAIPAN_PRINT_I64;
                         scalar = printed;
                         break;
@@ -1153,6 +1165,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         scalar = builder.CreateZExt(printed, builder.getInt64Ty());
                         break;
                     case TypeKind::U64:
+                    case TypeKind::USize:
                         kind = TAIPAN_PRINT_U64;
                         scalar = printed;
                         break;

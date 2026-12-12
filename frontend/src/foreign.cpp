@@ -9,7 +9,7 @@ AstNamedType imported_type(std::string name, const AstImport& source) {
     unsigned pointers = 0;
     while (!name.empty() && name.back() == '*') { name.pop_back(); ++pointers; }
     if (name != "i8" && name != "u8" && name != "i16" && name != "u16" && name != "u64" && name != "i32" && name != "i64" && name != "u32" && name != "bool"
-        && name != "f32" && name != "f64" && name != "None") name = source.alias + "." + name;
+        && name != "isize" && name != "usize" && name != "f32" && name != "f64" && name != "None") name = source.alias + "." + name;
     return {std::move(name), source.span, {}, pointers};
 }
 }

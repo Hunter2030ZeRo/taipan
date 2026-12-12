@@ -25,9 +25,11 @@ with tempfile.TemporaryDirectory(prefix="hosted executor ", dir=work) as tempora
             "-Wl,--wrap=calloc,--wrap=free,--wrap=pthread_create", "-o", binary)
         assert b"allocation cleanup passed" in run(binary).stdout
         for case in ("mode", "zero", "negative", "workers", "huge", "allocation", "threads",
-                     "task-allocation", "task-thread", "unjoined", "owner"):
+                     "task-allocation", "task-thread", "unjoined", "owner", "blocking", "closed", "invalid", "delay"):
             result = run(binary, case, expected=1)
             assert b"Taipan runtime error" in result.stderr, (case, result.stderr)
             assert b"AddressSanitizer" not in result.stderr and b"runtime error:" not in result.stderr.replace(b"Taipan runtime error", b"")
+            if case in ("blocking", "closed", "invalid", "delay"):
+                assert b"at byte 88:" in result.stderr, (case, result.stderr)
 
 print("Hosted executor O0/O2, ASan/UBSan, real threads, bounded workers and failure diagnostics passed")

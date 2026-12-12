@@ -100,11 +100,37 @@ struct LambdaCounter:
         self.count = self.count + 1
         return self.count
 
+struct Caption:
+    text: str
+
+def captured_text(label: str) -> str:
+    caption: auto = Caption(label)
+    saved: auto = lambda: caption.text
+    caption = Caption("replaced")
+    return saved()
+
 def audit() -> i64:
     square: auto = lambda x: x * x
     counter: auto = LambdaCounter(2)
     assert(square(counter.next()) == 9)
     assert(counter.count == 3)
+    offset: i64 = 7
+    adjusted: auto = lambda x: x + offset + counter.count + offset
+    offset = 10
+    assert(counter.next() == 4)
+    assert(adjusted(1) == 18)
+    assert(adjusted(2) == 19)
+    assert((lambda n: counter.count + n)(counter.next()) == 9)
+    assert((lambda offset: offset + 1)(2) == 3)
+    assert(captured_text("a".upper()) == "A")
+    for n in range(10):
+        label: auto = "abc".upper()
+        show: auto = lambda suffix: label + suffix
+        label = "other".upper()
+        assert(show("!") == "ABC!")
+        assert(show("?") == "ABC?")
+        saved_n: auto = lambda: n
+        assert(saved_n() == n)
     assert(square(1.5) == 2.25)
     assert((lambda x, y: x + y)(square(2), 3) == 7)
     twice: auto = lambda text: identity(text) + text

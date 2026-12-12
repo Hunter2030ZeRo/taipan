@@ -3,6 +3,8 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -260,6 +262,93 @@ static void fast_completion_test(void) {
 
 static void bad_local_access(void *context) { (void)__taipan_task_start(context, add, NULL, 99); }
 
+static void nonblocking(int fd) {
+    const int flags = fcntl(fd, F_GETFL);
+    assert(flags >= 0 && !fcntl(fd, F_SETFL, flags | O_NONBLOCK));
+}
+
+static void write_last(void *context) {
+    int *fds = context;
+    __taipan_task_write_byte(fds[1], 42, 80);
+    assert(!close(fds[1]));
+}
+
+static void drain_pipe(void *context) {
+    const int fd = *(int *)context;
+    unsigned char bytes[4096];
+    ssize_t count;
+    do { count = read(fd, bytes, sizeof(bytes)); } while (count > 0);
+    assert(count == -1 && errno == EAGAIN);
+    assert(__taipan_task_read_byte(fd, 81) == 42);
+    assert(__taipan_task_read_byte(fd, 81) == -1);
+}
+
+static void wait_eof(void *context) {
+    const int fd = *(int *)context;
+    __taipan_task_wait_readable(fd, 82);
+    assert(__taipan_task_read_byte(fd, 82) == -1);
+}
+
+static void close_end(void *context) {
+    __taipan_task_sleep_ms(1, 83);
+    assert(!close(*(int *)context));
+}
+
+static void nested_read(void *context) {
+    void *inner = __taipan_executor_create(TAIPAN_EXECUTOR_LOCAL, 0, 84);
+    __taipan_task_join(__taipan_task_start(inner, wait_eof, context, 84));
+    __taipan_executor_destroy(inner);
+}
+
+static void local_io_test(void) {
+    const int threads = atomic_load(&created_threads);
+    void *local = __taipan_executor_create(TAIPAN_EXECUTOR_LOCAL, 0, 80);
+    int fds[2];
+    assert(!pipe(fds));
+    nonblocking(fds[0]);
+    nonblocking(fds[1]);
+    unsigned char data[4096] = {0};
+    while (write(fds[1], data, sizeof(data)) > 0) {}
+    assert(errno == EAGAIN);
+    void *writer = __taipan_task_start(local, write_last, fds, 80);
+    void *reader = __taipan_task_start(local, drain_pipe, fds, 81);
+    __taipan_task_join(writer);
+    __taipan_task_join(reader);
+    assert(!close(fds[0]));
+
+    /* Wake all subscribers on HUP, including the nested executor. Exceed the
+     * inline poll table and verify that teardown leaves no registration. */
+    assert(!pipe(fds));
+    nonblocking(fds[0]);
+    void *tasks[20];
+    for (int i = 0; i < 20; ++i)
+        tasks[i] = __taipan_task_start(local, i ? wait_eof : nested_read, fds, 82);
+    void *closer = __taipan_task_start(local, close_end, fds + 1, 83);
+    for (int i = 0; i < 20; ++i) __taipan_task_join(tasks[i]);
+    __taipan_task_join(closer);
+    assert(!close(fds[0]));
+    __taipan_executor_destroy(local);
+    assert(atomic_load(&created_threads) == threads && !atomic_load(&allocations));
+}
+
+static void bad_io(void *context) {
+    const char *name = context;
+    int fds[2];
+    assert(!pipe(fds));
+    if (!strcmp(name, "blocking")) (void)__taipan_task_read_byte(fds[0], 88);
+    if (!strcmp(name, "closed")) {
+        nonblocking(fds[1]);
+        assert(!close(fds[0]));
+        __taipan_task_write_byte(fds[1], 1, 88);
+    }
+    if (!strcmp(name, "invalid")) {
+        assert(!close(fds[0]));
+        __taipan_task_wait_readable(fds[0], 88);
+    }
+    if (!strcmp(name, "delay")) __taipan_task_sleep_ms(-1, 88);
+    abort();
+}
+
 static void run_failure(const char *name) {
     if (!strcmp(name, "mode")) (void)__taipan_executor_create(99, 0, 88);
     else if (!strcmp(name, "zero")) (void)__taipan_executor_create(TAIPAN_EXECUTOR_POOL, 0, 88);
@@ -285,6 +374,9 @@ static void run_failure(const char *name) {
         int count = 0;
         (void)__taipan_task_start(executor, add, &count, 88);
         __taipan_executor_destroy(executor);
+    } else if (!strcmp(name, "blocking") || !strcmp(name, "closed") || !strcmp(name, "invalid") || !strcmp(name, "delay")) {
+        void *local = __taipan_executor_create(TAIPAN_EXECUTOR_LOCAL, 0, 88);
+        __taipan_task_join(__taipan_task_start(local, bad_io, (void *)name, 88));
     } else if (!strcmp(name, "owner")) {
         void *local = __taipan_executor_create(TAIPAN_EXECUTOR_LOCAL, 0, 88);
         void *thread = __taipan_executor_create(TAIPAN_EXECUTOR_THREAD, 0, 88);
@@ -297,6 +389,7 @@ static void run_failure(const char *name) {
 int main(int argc, char **argv) {
     if (argc > 1) run_failure(argv[1]);
     local_test();
+    local_io_test();
     parallel_test(TAIPAN_EXECUTOR_POOL, 4, 32);
     parallel_test(TAIPAN_EXECUTOR_THREAD, 8, 8);
     nested_test();

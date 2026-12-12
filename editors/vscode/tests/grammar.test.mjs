@@ -54,7 +54,7 @@ test("declarations, receiver and built-in types", () => {
   expectScope("struct Point:", "Point", "entity.name.type.taipan");
   expectScope("proto Summable:", "proto", "storage.type.taipan");
   expectScope("proto Summable:", "Summable", "entity.name.type.taipan");
-  for (const type of ["i8", "u8", "i16", "u16", "i32", "i64", "u32", "u64", "f32", "f64", "str", "char", "bool", "Buffer", "None", "Self", "Array", "Slice"])
+  for (const type of ["i8", "u8", "i16", "u16", "i32", "i64", "u32", "u64", "isize", "usize", "f32", "f64", "str", "char", "bool", "Buffer", "None", "Self", "Array", "Slice", "Vec"])
     expectScope(`def f(self, value: ${type}) -> ${type}:`, type, "support.type.builtin.taipan");
   expectScope("return self.x", "self", "variable.language.self.taipan");
   expectScope("count: auto = 1", "auto", "storage.type.auto.taipan");

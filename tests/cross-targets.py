@@ -53,6 +53,11 @@ def main() -> None:
     print(-7 // 3)
     print(int(7 / 2))
     assert(len("Taipan") == 6)
+    last: usize = usize(len(values)) - 1
+    assert(values[last] == 3)
+    assert(values[isize(-1)] == 3)
+    assert(usize(18446744073709551615) >> 63 == 1)
+    assert(isize(-9223372036854775808) >> 63 == -1)
 ''')
     run(compiler, source, '--target=x86_64-linux-gnu', '-o', binary)
     expected = run(binary).stdout

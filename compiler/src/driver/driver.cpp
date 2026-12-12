@@ -309,6 +309,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
       const bool addressed = facts.places[j].address_taken;
       report << "  place " << j << " symbol " << function.places[j].symbol.value
              << (addressed ? ": addressable stack storage; last read: "
+                 : tir.types.is_vec(function.places[j].type) ? ": Vec handle; growable heap storage; last read: "
                  : function.places[j].type == tir.types.buffer() ? ": Buffer handle; payload: owned heap; last read: "
                  : function.places[j].type == tir.types.string() ? ": str handle; payload: static or owned heap; last read: "
                  : tir.types.get(function.places[j].type).resource ? ": external resource; automatic release; last read: "
@@ -323,7 +324,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
       report << "; binding: "
              << (facts.places[j].mutability == BindingMutability::Mutable ? "mutable" : "immutable")
              << "; initial-value group: " << facts.places[j].initial_value_group.value << '\n';
-      if (function.places[j].type == tir.types.buffer()) {
+      if (tir.types.is_storage(function.places[j].type)) {
         report << "    non-Copy; read-reference sources:";
         for (const auto alias : facts.places[j].aliases) report << ' ' << alias.value;
         report << "; cleanup: replacement/block exit/function exit; no RC\n";

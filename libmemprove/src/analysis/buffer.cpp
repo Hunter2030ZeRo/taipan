@@ -64,15 +64,15 @@ void reference(State& state, std::size_t destination, std::size_t source) {
         state.aliases[other].insert(destination);
     }
 }
-void carrier(State& state, const TirFunction& function, const TirInstruction& instruction, TypeId buffer) {
+void carrier(State& state, const TirFunction& function, const TirInstruction& instruction, const TypeStore& types) {
     if (std::holds_alternative<TirStore>(instruction)) return;
     if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
-        if (function.places[assign->place.value].type == buffer)
+        if (types.is_storage(function.places[assign->place.value].type))
             reference(state, assign->place.value, function.places.size() + assign->value.value);
     } else {
         const auto id = std::get<ValueId>(instruction);
         const auto& value = function.values[id.value];
-        if (value.type != buffer) return;
+        if (!types.is_storage(value.type)) return;
         const auto destination = function.places.size() + id.value;
         if (const auto* read = std::get_if<TirRead>(&value.kind)) reference(state, destination, read->place.value);
         else fresh(state, destination);
@@ -83,19 +83,19 @@ void carrier(State& state, const TirFunction& function, const TirInstruction& in
 void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis) {
     const auto buffer = tir.types.buffer();
     const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
-    if (function.return_type != buffer
+    if (!tir.types.is_storage(function.return_type)
         && std::none_of(function.values.begin(), function.values.end(), [&](const auto& v) {
             const auto* call = std::get_if<TirBuiltinCall>(&v.kind);
-            return v.type == buffer || (call && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BufferRead
+            return tir.types.is_storage(v.type) || (call && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BufferRead
                 || call->builtin == BuiltinId::BufferWrite || call->builtin == BuiltinId::BufferLength));
         })
-        && std::none_of(function.places.begin(), function.places.end(), [&](const auto& p) { return p.type == buffer; })) return;
+        && std::none_of(function.places.begin(), function.places.end(), [&](const auto& p) { return tir.types.is_storage(p.type); })) return;
     const auto flow = analyze_control_flow(function);
     const State empty{std::vector<Origins>(pc), std::vector<bool>(pc), std::vector<Origins>(pc + vc)};
     auto entry = empty;
     for (std::size_t i = 0; i < pc; ++i) {
         const auto& place = function.places[i];
-        if (place.type != buffer || !place.parameter) continue;
+        if (!tir.types.is_storage(place.type) || !place.parameter) continue;
         if (function.parameter_access.size() != function.parameters.size())
             throw DiagnosticError(DiagnosticKind::Internal, "missing Buffer parameter access contract", place.span);
         entry.places[i].insert(vc + *place.parameter);
@@ -103,8 +103,8 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
         entry.aliases[i].insert(i);
     }
     for (std::size_t i = 0; i < pc; ++i) for (std::size_t j = 0; j < pc; ++j)
-        if (function.places[i].type == buffer && function.places[i].parameter && entry.readonly[i]
-            && function.places[j].type == buffer && function.places[j].parameter && entry.readonly[j])
+        if (tir.types.is_storage(function.places[i].type) && function.places[i].parameter && entry.readonly[i]
+            && tir.types.is_storage(function.places[j].type) && function.places[j].parameter && entry.readonly[j])
             entry.aliases[i].insert(j);
     std::vector<State> incoming(bc, empty), outgoing(bc, empty);
     std::vector<Origins> values(vc);
@@ -113,9 +113,9 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
     auto transfer = [&](BlockId block, State state, bool record) {
         for (const auto& instruction : function.blocks[block.value].instructions) {
             if (std::holds_alternative<TirStore>(instruction)) continue;
-            carrier(state, function, instruction, buffer);
+            carrier(state, function, instruction, tir.types);
             if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
-                if (function.places.at(assign->place.value).type != buffer) continue;
+                if (!tir.types.is_storage(function.places.at(assign->place.value).type)) continue;
                 const auto* read = std::get_if<TirRead>(&function.values.at(assign->value.value).kind);
                 const bool same = read && read->place == assign->place;
                 state.places[assign->place.value] = values.at(assign->value.value);
@@ -127,13 +127,13 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
             } else {
                 const auto id = std::get<ValueId>(instruction);
                 const auto& value = function.values.at(id.value);
-                if (value.type != buffer) continue;
+                if (!tir.types.is_storage(value.type)) continue;
                 Origins origin;
                 bool borrowed = false;
                 if (const auto* read = std::get_if<TirRead>(&value.kind)) {
                     origin = state.places.at(read->place.value);
                     borrowed = state.readonly.at(read->place.value);
-                } else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && call->builtin == BuiltinId::BufferCreate) origin.insert(id.value);
+                } else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::VecCreate)) origin.insert(id.value);
                 else if (std::holds_alternative<TirCall>(value.kind)) origin.insert(id.value);
                 else if (std::holds_alternative<TirField>(value.kind)) origin.insert(id.value);
                 else throw DiagnosticError(DiagnosticKind::Internal, "invalid Buffer value producer", value.span);
@@ -212,9 +212,9 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
         for (std::size_t index = 0; index < source.instructions.size(); ++index) {
             const auto& instruction = source.instructions[index];
             if (std::holds_alternative<TirStore>(instruction)) continue;
-            carrier(state, function, instruction, buffer);
+            carrier(state, function, instruction, tir.types);
             if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
-                if (function.places.at(assign->place.value).type == buffer) {
+                if (tir.types.is_storage(function.places.at(assign->place.value).type)) {
                     const auto* read = std::get_if<TirRead>(&function.values.at(assign->value.value).kind);
                     state.places[assign->place.value] = values.at(assign->value.value);
                     if (!read || read->place != assign->place) state.readonly[assign->place.value] = read != nullptr;
@@ -229,6 +229,29 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 arguments = call->arguments;
                 writes.resize(arguments.size());
                 switch (call->builtin) {
+                case BuiltinId::VecCreate:
+                    if (!arguments.empty() || !tir.types.is_vec(value.type))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec construction", value.span);
+                    break;
+                case BuiltinId::VecAppend:
+                case BuiltinId::VecPop:
+                case BuiltinId::VecRead:
+                case BuiltinId::VecWrite:
+                case BuiltinId::VecLength: {
+                    const auto op = call->builtin;
+                    const bool indexed = op == BuiltinId::VecRead || op == BuiltinId::VecWrite;
+                    const bool input = op == BuiltinId::VecAppend || op == BuiltinId::VecWrite;
+                    const auto arg = [&](std::size_t i) { return function.values.at(arguments.at(i).value).type; };
+                    if (arguments.size() != 1u + indexed + input || !tir.types.is_vec(arg(0)))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec operation", value.span);
+                    const auto element = tir.types.get(arg(0)).parameters.front();
+                    const auto result = input ? tir.types.void_type() : op == BuiltinId::VecLength ? tir.types.i64() : element;
+                    if (value.type != result || (indexed && !tir.types.is_integer(arg(1)))
+                        || (input && arg(1u + indexed) != element))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec element or index", value.span);
+                    writes[0] = writes_storage(op);
+                    break;
+                }
                 case BuiltinId::BufferCreate:
                     if (arguments.size() != 1 || function.values.at(arguments[0].value).type != tir.types.i64() || value.type != buffer)
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Buffer construction", value.span);
@@ -253,7 +276,7 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 const auto& callee = tir.functions.at(call->function.value);
                 writes.resize(arguments.size());
                 for (std::size_t i = 0; i < arguments.size(); ++i)
-                    if (callee.parameters.at(i) == buffer) {
+                    if (tir.types.is_storage(callee.parameters.at(i))) {
                         if (callee.parameter_access.size() != callee.parameters.size())
                             throw DiagnosticError(DiagnosticKind::Internal, "missing Buffer call access contract", value.span);
                         writes[i] = callee.parameter_access[i] == AccessMode::InOut;
@@ -269,16 +292,18 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 // the target is writable and no other live carrier overlaps.
                 bool overlap = false;
                 for (std::size_t j = 0; j < arguments.size(); ++j)
-                    if (i != j && function.values[arguments[j].value].type == buffer && state.aliases[pc + target.value].contains(pc + arguments[j].value)) overlap = true;
+                    if (i != j && tir.types.is_storage(function.values[arguments[j].value].type) && state.aliases[pc + target.value].contains(pc + arguments[j].value)) overlap = true;
                 const auto& live = after[block.value][index];
                 for (std::size_t j = 0; j < pc && !overlap; ++j)
                     if (live.places[j] && (!root || root->place.value != j) && state.aliases[pc + target.value].contains(j)) overlap = true;
                 for (std::size_t j = 0; j < vc && !overlap; ++j)
-                    if (live.values[j] && j != target.value && function.values[j].type == buffer && state.aliases[pc + target.value].contains(pc + j)) overlap = true;
-                if (!permission_rules::writes[read_only][overlap])
+                    if (live.values[j] && j != target.value && tir.types.is_storage(function.values[j].type) && state.aliases[pc + target.value].contains(pc + j)) overlap = true;
+                if (!permission_rules::writes[read_only][overlap]) {
+                    const auto name = std::string(tir.types.name(function.values[target.value].type));
                     throw DiagnosticError(DiagnosticKind::Semantic, read_only
-                        ? "cannot mutate a read-only Buffer binding"
-                        : "Buffer mutation conflicts with a live read reference", value.span);
+                        ? "cannot mutate a read-only " + name + " binding"
+                        : name + " mutation conflicts with a live read reference", value.span);
+                }
                 if (root) analysis.places.at(root->place.value).mutability = BindingMutability::Mutable;
                 ++analysis.buffer_writes_checked;
             }

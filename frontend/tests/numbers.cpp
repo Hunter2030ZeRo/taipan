@@ -18,7 +18,7 @@ void reject(const std::string& source, std::string_view message) {
 }
 int main() {
     try {
-        for (const auto* name : {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"}) {
+        for (const auto* name : {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "isize", "usize"}) {
             const auto prefix = std::string("def f(a: ") + name + ", b: " + name + ") -> ";
             for (const auto* op : {"+", "-", "*", "//", "%", "&", "|", "^", "<<", ">>"})
                 (void)analyze_source(prefix + name + ":\n    return a " + op + " b\n");
@@ -43,6 +43,14 @@ int main() {
         for (const auto* expression : {"256", "-1", "255 + 1", "0 - 1", "16 * 16", "u8(i64(256))", "u8(i64(-1))", "u8(0.0 / 0.0)", "u8(1e999)", "u8(1.0 / 0.0)"})
             reject(std::string("def f() -> u8:\n    return ") + expression + "\n", "out of range");
         reject("def f() -> u64:\n    return 18446744073709551616\n", "out of range");
+        reject("def f() -> usize:\n    return -1\n", "out of range");
+        reject("def f() -> isize:\n    return 9223372036854775808\n", "out of range");
+        reject("def f() -> usize:\n    return 18446744073709551615 + 1\n", "overflow");
+        reject("def f(x: u64) -> usize:\n    return x\n", "expected usize");
+        reject("def f(x: isize) -> i64:\n    return x\n", "expected i64");
+        reject("def f(x: isize, y: usize) -> isize:\n    return x + y\n", "expected isize");
+        reject("def f(x: usize) -> usize:\n    return x << 64\n", "shift count");
+        reject("struct usize:\n    x: i64\n", "reserved type name");
         reject("def f() -> u64:\n    return u64(~0)\n", "out of range");
         reject("def f() -> None:\n    value: auto = 18446744073709551615\n", "out of range for i64");
         reject("def f() -> u64:\n    return 18446744073709551615 + 1\n", "overflow");

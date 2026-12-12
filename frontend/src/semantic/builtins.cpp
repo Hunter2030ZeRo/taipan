@@ -8,6 +8,9 @@ namespace taipan {
 
 std::optional<TypeId> Semantic::builtin_type(BuiltinId builtin, std::string_view name, const AstCallExpr& call) {
     switch (builtin) {
+    case BuiltinId::TaskReadByte: return model_.types.i32();
+    case BuiltinId::TaskYield: case BuiltinId::TaskSleep:
+    case BuiltinId::TaskWaitReadable: case BuiltinId::TaskWaitWritable: case BuiltinId::TaskWriteByte:
     case BuiltinId::Print: case BuiltinId::Assert: return model_.types.void_type();
     case BuiltinId::BufferCreate: return model_.types.buffer();
     case BuiltinId::Float32: return model_.types.f32();
@@ -121,8 +124,8 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         const auto type = sequence_type(argument, model_.types.i64());
         const auto kind = model_.types.get(type).kind;
         if (!scalar_truth(type) && type != model_.types.none() && type != model_.types.string() && type != model_.types.string_literal()
-            && kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer)
-            fail("bool requires a number, bool, char, None, str, Array, Slice or Buffer");
+            && kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer && kind != TypeKind::Vec)
+            fail("bool requires a number, bool, char, None, str, Array, Slice, Buffer or Vec");
         const auto normalized = type == model_.types.string_literal() ? model_.types.string() : type;
         expression(argument, normalized);
         return finish(model_.types.boolean(), {normalized}, builtin);
@@ -186,11 +189,12 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         const auto argument = call.arguments.front();
         const auto type = sequence_type(argument, model_.types.i64());
         const auto kind = model_.types.get(type).kind;
-        if (kind != TypeKind::Array && kind != TypeKind::Slice && type != model_.types.buffer()
-            && type != model_.types.string() && type != model_.types.string_literal()) fail("len requires str, Array, Slice or Buffer");
+        if (kind != TypeKind::Array && kind != TypeKind::Slice && !model_.types.is_storage(type)
+            && type != model_.types.string() && type != model_.types.string_literal()) fail("len requires str, Array, Slice, Buffer or Vec");
         const auto source = type == model_.types.string_literal() ? model_.types.string() : type;
         expression(argument, source);
         check_runtime_symbols(expr.span);
+        if (kind == TypeKind::Vec) return finish(model_.types.i64(), {source}, BuiltinId::VecLength);
         return finish(model_.types.i64(), {source}, source == model_.types.buffer() ? BuiltinId::BufferLength : builtin);
     }
     case BuiltinId::Float32: case BuiltinId::Float64: case BuiltinId::IntegerConvert: {
@@ -203,6 +207,26 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         const auto type = integer_target ? *integer_target : builtin == BuiltinId::Float32 ? model_.types.f32() : model_.types.f64();
         if (integer_target) check_runtime_symbols(expr.span);
         return finish(type, {source}, builtin);
+    }
+    case BuiltinId::TaskYield:
+    case BuiltinId::TaskSleep:
+    case BuiltinId::TaskWaitReadable:
+    case BuiltinId::TaskWaitWritable:
+    case BuiltinId::TaskReadByte:
+    case BuiltinId::TaskWriteByte: {
+        check_runtime_symbols(expr.span);
+        std::vector<TypeId> parameters;
+        if (builtin != BuiltinId::TaskYield)
+            parameters.push_back(builtin == BuiltinId::TaskSleep ? model_.types.i64() : model_.types.i32());
+        if (builtin == BuiltinId::TaskWriteByte) parameters.push_back(model_.types.u8());
+        if (call.arguments.size() != parameters.size()) fail("incorrect argument count for " + std::string(name));
+        for (std::size_t i = 0; i < parameters.size(); ++i) expression(call.arguments[i], parameters[i]);
+        if (!parameters.empty()) {
+            if (const auto amount = constant_integer(call.arguments.front()))
+                if (taipan_integer_negative(amount->bits, model_.types.integer_width(parameters.front()), 1))
+                    fail(builtin == BuiltinId::TaskSleep ? "sleep_ms duration must not be negative" : "file descriptor must not be negative");
+        }
+        return finish(builtin == BuiltinId::TaskReadByte ? model_.types.i32() : model_.types.void_type(), parameters, builtin);
     }
     case BuiltinId::Assert: {
         count(1, 1, "assert requires exactly one bool argument");

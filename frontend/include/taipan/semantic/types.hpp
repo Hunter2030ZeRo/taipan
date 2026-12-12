@@ -21,12 +21,14 @@ enum class TypeKind {
   I64,
   U32,
   I8, U8, I16, U16, U64,
+  ISize, USize,
   Bool,
   Char,
   F32,
   F64,
   String,
   Buffer,
+  Vec,
   Function,
   Range,
   Struct,
@@ -79,6 +81,8 @@ public:
     i8_ = add(Type{TypeKind::I8}); u8_ = add(Type{TypeKind::U8});
     i16_ = add(Type{TypeKind::I16}); u16_ = add(Type{TypeKind::U16}); u64_ = add(Type{TypeKind::U64});
     executor_ = add(Type{TypeKind::Executor});
+    isize_ = add(Type{TypeKind::ISize});
+    usize_ = add(Type{TypeKind::USize});
   }
 
   [[nodiscard]]
@@ -121,6 +125,8 @@ public:
   TypeId i16() const noexcept { return i16_; }
   TypeId u16() const noexcept { return u16_; }
   TypeId u64() const noexcept { return u64_; }
+  TypeId isize() const noexcept { return isize_; }
+  TypeId usize() const noexcept { return usize_; }
   TypeId executor() const noexcept { return executor_; }
   TypeId task_type(TypeId result) {
     const Type value{TypeKind::Task, {}, result, "Task[" + std::string(name(result)) + "]"};
@@ -140,7 +146,7 @@ public:
     std::vector<std::uint8_t> state;
     const auto visit = [&](auto&& self, TypeId current) -> bool {
       if (current.value >= size()) return false;
-      if (is_task_scalar(current) || current == buffer_ || current == string_) return true;
+      if (is_task_scalar(current) || is_storage(current) || current == string_) return true;
       const auto& type = get(current);
       if (type.kind != TypeKind::Struct || type.resource) return false;
       if (state.empty()) state.resize(size());
@@ -155,7 +161,8 @@ public:
     return visit(visit, id);
   }
   std::optional<TypeId> named_integer(std::string_view name) const {
-    for (const auto id : {i8_, u8_, i16_, u16_, i32_, u32_, i64_, u64_}) if (this->name(id) == name) return id;
+    for (const auto id : {i8_, u8_, i16_, u16_, i32_, u32_, i64_, u64_, isize_, usize_})
+      if (this->name(id) == name) return id;
     return {};
   }
   unsigned integer_width(TypeId id) const {
@@ -164,11 +171,14 @@ public:
     case TypeKind::I16: case TypeKind::U16: return 16;
     case TypeKind::I32: case TypeKind::U32: return 32;
     case TypeKind::I64: case TypeKind::U64: return 64;
+    // All current targets are 64-bit. The backend checks the target data
+    // layout before emitting code, independently of the compiler host.
+    case TypeKind::ISize: case TypeKind::USize: return 64;
     default: return 0;
     }
   }
   bool integer_signed(TypeId id) const {
-    return id == i8_ || id == i16_ || id == i32_ || id == i64_;
+    return id == i8_ || id == i16_ || id == i32_ || id == i64_ || id == isize_;
   }
   TypeId pointer_type(TypeId element) {
     const Type value{TypeKind::Pointer, {element}, {}, std::string(name(element)) + "*"};
@@ -176,6 +186,13 @@ public:
     return add(value);
   }
   bool is_float(TypeId id) const { return id == f32_ || id == f64_; }
+  bool is_vec(TypeId id) const { return get(id).kind == TypeKind::Vec; }
+  bool is_storage(TypeId id) const { return id == buffer_ || is_vec(id); }
+  TypeId vec_type(TypeId element) {
+    const Type value{TypeKind::Vec, {element}, {}, "Vec[" + std::string(name(element)) + "]"};
+    for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(value);
+  }
   TypeId slice_type(TypeId element) {
     const Type value{TypeKind::Slice, {element}, {}, "Slice[" + std::string(name(element)) + "]"};
     for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
@@ -242,6 +259,8 @@ public:
     case TypeKind::I16: return "i16";
     case TypeKind::U16: return "u16";
     case TypeKind::U64: return "u64";
+    case TypeKind::ISize: return "isize";
+    case TypeKind::USize: return "usize";
 
     case TypeKind::Bool:
       return "bool";
@@ -268,6 +287,7 @@ public:
     case TypeKind::Opaque:
     case TypeKind::Array:
     case TypeKind::Slice:
+    case TypeKind::Vec:
       return get(id).nominal_name;
     case TypeKind::Void:
       return "None";
@@ -278,16 +298,7 @@ public:
 
   [[nodiscard]]
   bool is_integer(TypeId id) const {
-    switch (get(id).kind) {
-    case TypeKind::I32:
-    case TypeKind::I64:
-    case TypeKind::U32:
-    case TypeKind::I8: case TypeKind::U8: case TypeKind::I16: case TypeKind::U16: case TypeKind::U64:
-      return true;
-
-    default:
-      return false;
-    }
+    return integer_width(id) != 0;
   }
 
   [[nodiscard]]
@@ -339,7 +350,7 @@ private:
     std::vector<bool> visited(types_.size());
     std::function<bool(TypeId)> visit = [&](TypeId current) {
       const auto& value = get(current);
-      if (current == buffer_ || value.resource || (!mutable_only && current == string_)) return true;
+      if (is_storage(current) || value.resource || (!mutable_only && current == string_)) return true;
       if (visited[current.value]) return false;
       visited[current.value] = true;
       if (value.kind == TypeKind::Struct || value.kind == TypeKind::Enum || value.kind == TypeKind::Optional)
@@ -370,6 +381,7 @@ private:
   TypeId f32_{}, f64_{}, string_{};
   TypeId none_{};
   TypeId i8_{}, u8_{}, i16_{}, u16_{}, u64_{};
+  TypeId isize_{}, usize_{};
   TypeId executor_{};
 };
 

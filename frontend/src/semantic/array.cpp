@@ -33,7 +33,7 @@ TypeId Semantic::array_literal_type(const AstArrayExpr& array, Span span) {
 
 void Semantic::array_index(AstExprId object, AstExprId index) {
     const auto array = expression(object, known_type(object));
-    if (model_.types.get(array).kind != TypeKind::Array && model_.types.get(array).kind != TypeKind::Slice)
+    if (model_.types.get(array).kind != TypeKind::Array && model_.types.get(array).kind != TypeKind::Slice && !model_.types.is_vec(array))
         throw DiagnosticError(DiagnosticKind::Semantic, "array indexing requires an Array value", ast_.expr(object).span);
     const auto index_type = known_type(index).value_or(model_.types.i64());
     if (!model_.types.is_integer(index_type) || literal_context(index) == model_.types.f64())

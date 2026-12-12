@@ -34,6 +34,17 @@ void *__taipan_task_start(void *executor, void (*callback)(void *), void *contex
 void __taipan_task_join(void *task);
 void __taipan_executor_destroy(void *executor);
 
+/* Cooperative suspension points in a hosted local Task. Outside a local
+ * callback they use the calling thread. The caller retains the descriptor
+ * until the operation completes. Byte I/O requires a nonblocking stream in
+ * local mode and retries stale readiness. Read returns -1 at EOF. */
+void __taipan_task_yield(uint64_t offset);
+void __taipan_task_sleep_ms(int64_t delay, uint64_t offset);
+void __taipan_task_wait_readable(int32_t fd, uint64_t offset);
+void __taipan_task_wait_writable(int32_t fd, uint64_t offset);
+int32_t __taipan_task_read_byte(int32_t fd, uint64_t offset);
+void __taipan_task_write_byte(int32_t fd, uint32_t byte, uint64_t offset);
+
 #ifdef __cplusplus
 }
 #endif

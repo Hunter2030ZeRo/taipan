@@ -261,7 +261,7 @@ struct Composer {
             space->members.try_emplace(names.back(), Binding{qualified(unit, name), {}, std::move(constant)});
         };
         auto nominal = [&](const auto& value) {
-            if (find_builtin(value.name) == BuiltinId::IntegerConvert || value.name == "Array" || value.name == "Slice"
+            if (find_builtin(value.name) == BuiltinId::IntegerConvert || value.name == "Array" || value.name == "Slice" || value.name == "Vec"
                 || value.name == "bool" || value.name == "char" || value.name == "str" || value.name == "Buffer" || value.name == "Optional" || value.name == "None" || value.name == "Self" || value.name == "f32" || value.name == "f64")
                 throw DiagnosticError(DiagnosticKind::Semantic, "reserved type name: " + value.name, value.span);
             declaration(value.name, value.span);
@@ -270,7 +270,7 @@ struct Composer {
         for (const auto& value : unit.ast.enums()) nominal(value);
         for (const auto& value : unit.ast.protocols()) nominal(value);
         for (const auto& value : unit.ast.functions()) if (!value.owner) {
-            if (find_builtin(value.name) == BuiltinId::IntegerConvert || value.name == "Array" || value.name == "Slice")
+            if (find_builtin(value.name) == BuiltinId::IntegerConvert || value.name == "Array" || value.name == "Slice" || value.name == "Vec")
                 throw DiagnosticError(DiagnosticKind::Semantic, "function conflicts with type declaration: " + value.name, value.span);
             declaration(value.name, value.span);
         }
@@ -282,11 +282,21 @@ struct Composer {
                 throw DiagnosticError(DiagnosticKind::Semantic, "import alias cannot be shadowed: " + name, {});
     }
 
+    struct LambdaBinding {
+        AstExprId initializer;
+        std::set<std::string> captures;
+    };
     struct Scope {
         std::set<std::string> locals, parameters;
-        std::map<std::string, AstExprId> lambdas;
-        const std::set<std::string>* outer_locals{};
+        std::map<std::string, LambdaBinding> lambdas;
+        const Scope* outer{};
+        std::map<std::string, Span>* captures{};
     };
+    static std::string snapshot(Span origin, const std::string& name) {
+        // '$' is unavailable in source identifiers. A leading underscore
+        // keeps compiler-generated bindings out of unused-local diagnostics.
+        return "_$capture" + std::to_string(origin.start) + "_" + name;
+    }
     void local(const Unit& unit, Scope& scope, const std::string& name, Span span) {
         if (unit.foreign_aliases.contains(name)) throw DiagnosticError(DiagnosticKind::Semantic, "import alias cannot be shadowed: " + name, span);
         if (scope.lambdas.contains(name)) throw DiagnosticError(DiagnosticKind::Semantic, "cannot rebind a lambda: " + name, span);
@@ -331,33 +341,47 @@ struct Composer {
         if (auto* lambda = std::get_if<AstLambdaExpr>(&result.kind)) {
             if (!direct)
                 throw DiagnosticError(DiagnosticKind::Semantic, "lambda requires a direct call or an auto local binding", result.span);
-            if (!scope.parameters.empty() || scope.outer_locals)
+            if (!scope.parameters.empty() || scope.outer)
                 throw DiagnosticError(DiagnosticKind::Semantic, "nested lambdas and lambdas in generic declarations are not supported", result.span);
             Scope inner;
-            inner.outer_locals = &scope.locals;
+            std::map<std::string, Span> captures;
+            inner.outer = &scope;
+            inner.captures = &captures;
             for (const auto& parameter : lambda->parameters) {
                 if (inner.locals.contains(parameter.name))
                     throw DiagnosticError(DiagnosticKind::Semantic, "duplicate lambda parameter: " + parameter.name, parameter.span);
                 local(unit, inner, parameter.name, parameter.span);
             }
             lambda->body = expression(unit, lambda->body, inner);
+            std::vector<AstLambdaParameter> parameters;
+            for (const auto& [name, span] : captures) parameters.push_back({name, span, true});
+            parameters.insert(parameters.end(), lambda->parameters.begin(), lambda->parameters.end());
+            lambda->parameters = std::move(parameters);
             return output.add_expr(std::move(result));
         }
         if (const auto* name = std::get_if<AstNameExpr>(&result.kind)) {
             if (const auto it = scope.lambdas.find(name->name); it != scope.lambdas.end()) {
                 if (!direct) throw DiagnosticError(DiagnosticKind::Semantic, "lambda binding can only be called directly", result.span);
-                // The definition was checked to have no captures. Resolve a fresh
-                // body for each use, independent of names shadowed at the call.
-                return expression(unit, it->second, {}, true);
+                // Resolve each specialization using the definition's lexical
+                // bindings. Later locals at the call site cannot become captures.
+                Scope definition;
+                definition.locals = it->second.captures;
+                return expression(unit, it->second.initializer, definition, true);
             }
         }
         const auto path = expression_path(unit.ast, id);
-        if (path && scope.outer_locals) {
+        if (path && scope.outer) {
             // A local can shadow an imported namespace. Check the root before
             // module resolution folds qualified paths into a single symbol.
             const auto root = path->substr(0, path->find('.'));
-            if (scope.outer_locals->contains(root) && !scope.locals.contains(root))
-                throw DiagnosticError(DiagnosticKind::Semantic, "lambda cannot capture local '" + root + "'; pass it as a parameter", result.span);
+            if (scope.outer->locals.contains(root) && !scope.locals.contains(root)) {
+                if (scope.outer->lambdas.contains(root))
+                    throw DiagnosticError(DiagnosticKind::Semantic, "lambda cannot capture another lambda", result.span);
+                scope.captures->try_emplace(root, result.span);
+                if (auto* member = std::get_if<AstMemberExpr>(&result.kind))
+                    member->object = expression(unit, member->object, scope);
+                return output.add_expr(std::move(result));
+            }
         }
         if (path) if (const auto found = resolve(unit, *path, scope.locals, result.span)) {
             if (found->binding.space) throw DiagnosticError(DiagnosticKind::Semantic, "module namespace cannot be used as a value", result.span);
@@ -370,7 +394,27 @@ struct Composer {
             using T = std::decay_t<decltype(value)>;
             if constexpr (requires { value.operand; }) child(value.operand);
             else if constexpr (std::is_same_v<T, AstBinaryExpr>) { child(value.lhs); child(value.rhs); }
-            else if constexpr (std::is_same_v<T, AstCallExpr>) { value.callee = expression(unit, value.callee, scope, true); for (auto& argument : value.arguments) child(argument); }
+            else if constexpr (std::is_same_v<T, AstCallExpr>) {
+                const bool immediate = std::holds_alternative<AstLambdaExpr>(unit.ast.expr(value.callee).kind);
+                value.callee = expression(unit, value.callee, scope, true);
+                for (auto& argument : value.arguments) child(argument);
+                const auto& callee = output.expr(value.callee);
+                if (const auto* lambda = std::get_if<AstLambdaExpr>(&callee.kind)) {
+                    // Capture before evaluating explicit arguments. An immediate
+                    // call takes its snapshot here, a named one reads the saved value.
+                    // Adding a read can reallocate the expression arena.
+                    const auto origin = callee.span;
+                    const auto parameters = lambda->parameters;
+                    std::vector<AstExprId> arguments;
+                    for (const auto& parameter : parameters) {
+                        if (!parameter.capture) break;
+                        const auto name = immediate ? parameter.name : snapshot(origin, parameter.name);
+                        arguments.push_back(output.add_expr({AstNameExpr{name}, parameter.span}));
+                    }
+                    value.arguments.insert(value.arguments.begin(), arguments.begin(), arguments.end());
+                    value.argument_names.insert(value.argument_names.begin(), arguments.size(), std::string{});
+                }
+            }
             else if constexpr (std::is_same_v<T, AstTypeApplyExpr>) { child(value.object); for (auto& argument : value.arguments) argument = type(unit, argument, scope); }
             else if constexpr (std::is_same_v<T, AstMemberExpr>) child(value.object);
             else if constexpr (std::is_same_v<T, AstIndexExpr>) { child(value.object); child(value.index); }
@@ -393,11 +437,21 @@ struct Composer {
                     throw DiagnosticError(DiagnosticKind::Semantic, "a lambda binding requires auto", var->type.span);
                 if (scope.locals.contains(var->name))
                     throw DiagnosticError(DiagnosticKind::Semantic, "duplicate local: " + var->name, statement.span);
-                // Check lexical captures even if there are no calls. A static
-                // lambda name does not need a runtime value or a cleanup slot.
-                (void)expression(unit, var->initializer, scope, true);
+                // Ordinary auto bindings preserve creation-time values and let
+                // existing alias analysis and RAII cover each capture.
+                const auto definition = expression(unit, var->initializer, scope, true);
+                const auto origin = output.expr(definition).span;
+                const auto parameters = std::get<AstLambdaExpr>(output.expr(definition).kind).parameters;
+                LambdaBinding binding{var->initializer, {}};
+                for (const auto& parameter : parameters) {
+                    if (!parameter.capture) break;
+                    binding.captures.insert(parameter.name);
+                    const auto read = output.add_expr({AstNameExpr{parameter.name}, parameter.span});
+                    AstVariableStmt saved{snapshot(origin, parameter.name), {"auto", parameter.span}, read, true};
+                    result.push_back(output.add_stmt({std::move(saved), parameter.span}));
+                }
                 local(unit, scope, var->name, statement.span);
-                scope.lambdas.emplace(var->name, var->initializer);
+                scope.lambdas.emplace(var->name, std::move(binding));
                 continue;
             }
             if (const auto* assign = std::get_if<AstAssignStmt>(&statement.kind); assign && scope.lambdas.contains(assign->name))

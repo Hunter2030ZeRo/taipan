@@ -48,7 +48,7 @@ FunctionSymbol Semantic::signature(const AstFunction& function, AstFunctionId id
 void Semantic::declarations() {
     auto reserve_name = [&](const std::string& name, Span span) {
         check_import_alias(name, span);
-        if (name == "Array" || name == "Slice") throw DiagnosticError(DiagnosticKind::Semantic, "reserved type name: " + name, span);
+        if (name == "Array" || name == "Slice" || name == "Vec") throw DiagnosticError(DiagnosticKind::Semantic, "reserved type name: " + name, span);
         if (model_.types.named_integer(name))
             throw DiagnosticError(DiagnosticKind::Semantic, "reserved type name: " + name, span);
         if (name == "i32" || name == "i64" || name == "u32" || name == "bool" || name == "None" || name == "Self" || name == "Buffer" || name == "char" || name == "str" || name == "f32" || name == "f64" || name == "Optional")
@@ -129,7 +129,7 @@ void Semantic::declarations() {
         const auto& source = ast_.functions()[index];
         self_type_ = source.owner ? std::optional{model_.structures[source.owner->value].type} : std::nullopt;
         const auto name = function_name(source);
-        if (!source.owner && (model_.types.named_integer(name) || name == "Array" || name == "Slice"))
+        if (!source.owner && (model_.types.named_integer(name) || name == "Array" || name == "Slice" || name == "Vec"))
             throw DiagnosticError(DiagnosticKind::Semantic, "function conflicts with type declaration: " + name, source.span);
         if ((name.starts_with("__taipan_ffi_") || (source.foreign && source.foreign->symbol.starts_with("__taipan_ffi_"))) && (!source.foreign || !source.foreign->bridge))
             throw DiagnosticError(DiagnosticKind::Semantic, "reserved foreign bridge symbol", source.span);
@@ -260,8 +260,11 @@ std::optional<FieldPlaceInfo> Semantic::field_place(AstExprId id) const {
 
 void Semantic::receiver_effects() {
     std::vector<std::vector<AstExprId>> calls(model_.functions.size());
+    std::set<SymbolId> captures;
     for (auto& function : model_.functions) {
         const auto& source = ast_.function(function.id);
+        for (std::size_t i = 0; i < source.parameters.size(); ++i)
+            if (source.parameters[i].capture) captures.insert(function.parameters[i].symbol);
         const auto& signature = functions_.at(function_name(source));
         const auto receiver = signature.receiver
             ? std::optional{function.parameters.front().symbol} : std::nullopt;
@@ -299,7 +302,8 @@ void Semantic::receiver_effects() {
                     function.mutates_receiver |= receiver == model_.assignments.at(id).symbol;
                     visit_expression(assign->value);
                 } else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&kind)) {
-                    function.mutates_receiver |= receiver == model_.field_assignments.at(id).root;
+                    if (const auto field = model_.field_assignments.find(id); field != model_.field_assignments.end())
+                        function.mutates_receiver |= receiver == field->second.root;
                     visit_expression(assign->target);
                     visit_expression(assign->value);
                 } else if (const auto* expr = std::get_if<AstExprStmt>(&kind)) visit_expression(expr->value);
@@ -349,6 +353,8 @@ void Semantic::receiver_effects() {
         const auto place = field_place(object);
         if (!place)
             throw DiagnosticError(DiagnosticKind::Semantic, "mutating method requires a local or parameter receiver", ast_.expr(object).span);
+        if (captures.contains(place->root))
+            throw DiagnosticError(DiagnosticKind::Semantic, "lambda captures are read-only", ast_.expr(object).span);
         model_.receiver_writes.emplace(id, *place);
     }
     auto check_overlapping = [&](const FieldPlaceInfo& target, AstExprId expression) {

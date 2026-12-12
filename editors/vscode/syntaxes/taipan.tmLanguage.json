@@ -118,7 +118,7 @@
     },
     "builtinTypes": {
       "name": "support.type.builtin.taipan",
-      "match": "\\b(?:i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|str|char|bool|Buffer|None|Self|Optional|Result|Array|Slice)\\b"
+      "match": "\\b(?:i8|u8|i16|u16|i32|u32|i64|u64|isize|usize|f32|f64|str|char|bool|Buffer|None|Self|Optional|Result|Array|Slice|Vec)\\b"
     },
     "constants": {
       "name": "constant.language.boolean.taipan",

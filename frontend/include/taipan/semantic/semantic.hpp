@@ -20,6 +20,7 @@ private:
     GenericContext* generics_{};
     void specialize(AstExprId id, std::optional<TypeId> expected = {});
     [[noreturn]] void specialize_lambda(const AstCallExpr& call, const AstLambdaExpr& lambda, Span span);
+    void check_lambda_capture(TypeId type, Span span) const;
     AstNamedType type_argument(TypeId type, Span span) const;
     void generic_bounds();
     SemanticModel model_;
@@ -80,6 +81,7 @@ private:
     TypeId array_literal_type(const AstArrayExpr& array, Span span);
     void array_element_type(TypeId element, Span span) const;
     void array_index(AstExprId object, AstExprId index);
+    std::optional<TypeId> vec_constructor(AstExprId callee);
     std::optional<std::uint64_t> sequence_length(AstExprId id) const;
     void indexed_assignment(AstStmtId id, AstExprId target);
     std::optional<FieldPlaceInfo> field_place(AstExprId id) const;

@@ -42,6 +42,15 @@ void __taipan_assert(uint32_t condition, uint64_t source_offset);
 double __taipan_int_true_divide(int64_t lhs, int64_t rhs, uint64_t source_offset);
 int64_t __taipan_int_floor(int64_t lhs, int64_t rhs, uint32_t width, uint32_t remainder, uint64_t source_offset);
 void __taipan_check_shift(int64_t count, uint32_t width, uint64_t source_offset);
+void *__taipan_vec_create(uint64_t stride, int32_t text);
+void __taipan_vec_free(void *handle);
+int64_t __taipan_vec_length(const void *handle);
+void *__taipan_vec_append(void *handle);
+void *__taipan_vec_pop(void *handle);
+void *__taipan_vec_at(void *handle, uint64_t bits, uint32_t width, uint32_t is_signed);
+void __taipan_vec_store_text(void *slot, const char *data, int64_t bytes);
+char *__taipan_vec_load_text(void *slot, int32_t take);
+
 void *__taipan_buffer_alloc(int64_t size);
 void __taipan_buffer_free(void *data);
 uint32_t __taipan_buffer_read(const void *data, int64_t size, int64_t index);

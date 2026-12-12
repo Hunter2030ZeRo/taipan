@@ -8,6 +8,7 @@ import tempfile
 compiler, clang, runtime, work = [Path(p).resolve() for p in sys.argv[1:]]
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 types = [(f"{prefix}{width}", width, prefix == "i") for width in (8, 16, 32, 64) for prefix in ("i", "u")]
+types += [("isize", 64, True), ("usize", 64, False)]
 
 
 def run(*args, success=True, contains=None):
@@ -73,12 +74,17 @@ with tempfile.TemporaryDirectory(prefix="numeric space ", dir=work) as temporary
             low = -(1 << (width - 1))
             body += [f'for down_{name} in range({name}({low + 1}), {name}({low}), {name}(-2)):',
                      f'    assert(down_{name} == {low + 1})']
-    body += ['print(u64(18446744073709551615))', 'print(i8(-128))', 'print("integer types passed")']
+    body += ['data: Array[isize, 3] = [-4, -3, 7]', 'n: usize = usize(len(data))',
+             'data[n - 1] = 9', 'assert(data[isize(-1)] == 9)',
+             'view: Slice[isize] = data[:]', 'assert(view[usize(1)] == -3)',
+             'assert(sum(view) == 2)', 'assert(min(view) == -4)', 'assert(abs(data[0]) == 4)',
+             'print(usize(18446744073709551615))', 'print(isize(-9223372036854775808))',
+             'print(u64(18446744073709551615))', 'print(i8(-128))', 'print("integer types passed")']
     source = directory / "main.tp"
     source.write_text('\n\n'.join(declarations) + '\n\ndef main() -> None:\n' + ''.join('    ' + line + '\n' for line in body))
     binary = directory / "program"
     run(compiler, source, "--link-object", native_object, "-o", binary)
-    expected = '18446744073709551615\n-128\ninteger types passed\n'
+    expected = '18446744073709551615\n-9223372036854775808\n18446744073709551615\n-128\ninteger types passed\n'
     assert run(binary).stdout == expected
     for mode, suffix in (("--emit-llvm", ".ll"), ("--emit-object", ".o")):
         artifact = directory / ("module" + suffix)

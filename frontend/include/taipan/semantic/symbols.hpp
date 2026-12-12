@@ -20,20 +20,34 @@ enum class SymbolKind {
 };
 
 enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, BufferRead, BufferWrite, BufferLength,
+  VecCreate, VecAppend, VecPop, VecRead, VecWrite, VecLength,
   Float32, Float64, IntegerConvert, CharConvert, StringFromChar, Length, StringConcat, StringRepeat, StringIndex, StringSlice,
   StringFind, StringCount, StringStartsWith, StringEndsWith, StringRemovePrefix, StringRemoveSuffix,
   StringReplace, StringStrip, StringLStrip, StringRStrip, StringUpper, StringLower,
+  TaskYield, TaskSleep, TaskWaitReadable, TaskWaitWritable, TaskReadByte, TaskWriteByte,
   Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr };
+
+inline bool writes_storage(BuiltinId op) {
+  return op == BuiltinId::BufferWrite || op == BuiltinId::VecAppend
+      || op == BuiltinId::VecWrite || op == BuiltinId::VecPop;
+}
 
 inline std::optional<BuiltinId> find_builtin(std::string_view name) {
   if (name == "print" || name == "Print")
     return BuiltinId::Print;
   if (name == "assert") return BuiltinId::Assert;
+  if (name == "std.concurrent::yield_now") return BuiltinId::TaskYield;
+  if (name == "std.concurrent::sleep_ms") return BuiltinId::TaskSleep;
+  if (name == "std.concurrent::wait_readable") return BuiltinId::TaskWaitReadable;
+  if (name == "std.concurrent::wait_writable") return BuiltinId::TaskWaitWritable;
+  if (name == "std.concurrent::read_byte") return BuiltinId::TaskReadByte;
+  if (name == "std.concurrent::write_byte") return BuiltinId::TaskWriteByte;
   if (name == "range") return BuiltinId::Range;
   if (name == "Buffer") return BuiltinId::BufferCreate;
   if (name == "f32") return BuiltinId::Float32;
   if (name == "f64") return BuiltinId::Float64;
-  if (name == "i8" || name == "u8" || name == "i16" || name == "u16" || name == "i32" || name == "u32" || name == "i64" || name == "u64") return BuiltinId::IntegerConvert;
+  if (name == "i8" || name == "u8" || name == "i16" || name == "u16" || name == "i32" || name == "u32"
+      || name == "i64" || name == "u64" || name == "isize" || name == "usize") return BuiltinId::IntegerConvert;
   if (name == "char") return BuiltinId::CharConvert;
   if (name == "str") return BuiltinId::StringFromChar;
   if (name == "len") return BuiltinId::Length;

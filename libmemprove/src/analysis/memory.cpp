@@ -357,7 +357,15 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                     if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
                         for (const auto argument : call->arguments) (void)use(argument, value.span);
                         switch (call->builtin) {
+                        case BuiltinId::TaskYield:
+                        case BuiltinId::TaskSleep:
+                        case BuiltinId::TaskWaitReadable:
+                        case BuiltinId::TaskWaitWritable:
+                        case BuiltinId::TaskReadByte:
+                        case BuiltinId::TaskWriteByte:
                         case BuiltinId::Print:
+                        case BuiltinId::VecCreate:
+                        case BuiltinId::VecAppend:
                         case BuiltinId::BufferCreate:
                         case BuiltinId::StringFromChar:
                         case BuiltinId::Chr:
@@ -381,6 +389,14 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                                 analysis.effects.may_allocate |= source == tir.types.string() || source == tir.types.string_literal();
                             }
                             break;
+                        case BuiltinId::VecRead:
+                        case BuiltinId::VecWrite:
+                            // Reading and replacing text preserves independent string values.
+                            analysis.effects.may_allocate |= value.type == tir.types.string()
+                                || use(call->arguments.back(), value.span).type == tir.types.string();
+                            break;
+                        case BuiltinId::VecLength:
+                        case BuiltinId::VecPop:
                         case BuiltinId::BufferRead:
                         case BuiltinId::BufferWrite:
                         case BuiltinId::BufferLength:

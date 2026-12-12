@@ -13,6 +13,13 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
                            const std::function<void(AstStructId)>& layout_struct) {
     const auto kind = model_.types.get(type).kind;
     if (kind == TypeKind::Struct) { layout_struct(struct_types_.at(type)); return; }
+    if (kind == TypeKind::Vec) {
+        const auto element = model_.types.get(type).parameters.front();
+        enum_layout(element, state, layout_struct);
+        if (element != model_.types.string() && !model_.types.is_copy_value(element))
+            throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", {});
+        return;
+    }
     if (kind == TypeKind::Optional || kind == TypeKind::Array) {
         const auto element = model_.types.get(type).parameters.front();
         enum_layout(element, state, layout_struct);
@@ -52,7 +59,7 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
                 throw DiagnosticError(DiagnosticKind::Semantic, "resource enum payload awaits aggregate ownership contracts", field.span);
             if (model_.types.get(field_type).kind == TypeKind::Slice)
                 throw DiagnosticError(DiagnosticKind::Semantic, "Slice enum payload awaits aggregate lifetime contracts", field.span);
-            if (field_type == model_.types.buffer() || field_type == model_.types.void_type() || model_.types.get(field_type).kind == TypeKind::Pointer)
+            if (model_.types.is_storage(field_type) || field_type == model_.types.void_type() || model_.types.get(field_type).kind == TypeKind::Pointer)
                 throw DiagnosticError(DiagnosticKind::Semantic, "enum payload requires a value type or immutable str; Buffer aggregates await memory contracts", field.span);
             fields.push_back(field_type);
             info.fields.push_back({field.name, field_type, field.span});

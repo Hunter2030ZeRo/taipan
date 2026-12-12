@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "taipan/executor.h"
 #include "taipan/task.h"
@@ -19,6 +20,7 @@ struct hosted_executor {
     uint64_t source_offset;
     uint32_t mode;
     int stopping;
+    struct local_frame *waiting;
 };
 
 struct hosted_task {
@@ -28,6 +30,7 @@ struct hosted_task {
     void *context;
     pthread_t thread;
     int thread_done;
+    struct local_frame *local;
 };
 
 /* Only executing callbacks set these. An outside caller must not become an
@@ -80,9 +83,14 @@ static void invoke(struct hosted_task *task) {
     current_executor = previous_executor;
 }
 
+static int poll_one(struct hosted_executor *executor);
+#include "executor_local.h"
+
 static enum taipan_task_poll_result poll_task(struct taipan_task *ready, void *context) {
     (void)ready;
-    invoke(context);
+    struct hosted_task *task = context;
+    if (task->executor->mode == TAIPAN_EXECUTOR_LOCAL) return resume_local(task);
+    invoke(task);
     return TAIPAN_TASK_COMPLETE;
 }
 
@@ -233,7 +241,12 @@ void __taipan_task_join(void *opaque) {
     /* A local callback may run nested on a pool worker. Preserve that physical
      * worker's ownership even while current_executor refers to the local queue. */
     struct hosted_executor *helper = worker_executor ? worker_executor : current_executor;
-    if (executor->mode == TAIPAN_EXECUTOR_LOCAL) helper = executor;
+    if (executor->mode == TAIPAN_EXECUTOR_LOCAL) {
+        join_local(task);
+        --executor->live_tasks;
+        free(task);
+        return;
+    }
     if (helper && helper->mode == TAIPAN_EXECUTOR_THREAD) helper = NULL;
     lock_ready(executor);
     while (!done_locked(task)) {
@@ -243,7 +256,7 @@ void __taipan_task_join(void *opaque) {
             lock_ready(executor);
         } else if (helper && helper != executor) {
             unlock_ready(executor, 0);
-            const int helped = poll_one(helper);
+            const int helped = helper->mode == TAIPAN_EXECUTOR_LOCAL ? drive_local(0) : poll_one(helper);
             lock_ready(executor);
             if (!done_locked(task) && !helped) wait_cross_executor(executor);
         } else check_thread(pthread_cond_wait(&executor->changed, &executor->mutex), executor);
@@ -275,4 +288,90 @@ void __taipan_executor_destroy(void *opaque) {
     check_thread(pthread_cond_destroy(&executor->changed), executor);
     check_thread(pthread_mutex_destroy(&executor->mutex), executor);
     free(executor);
+}
+
+void __taipan_task_yield(uint64_t offset) {
+    struct local_frame *frame = active_frame();
+    if (!frame) { (void)sched_yield(); return; }
+    frame->offset = offset;
+    /* A wake while RUNNING is enqueued once on return to the ready core. */
+    (void)__taipan_task_wake(&current_task->ready);
+    leave_local(frame);
+}
+
+void __taipan_task_sleep_ms(int64_t delay, uint64_t offset) {
+    if (delay < 0) executor_error("negative sleep_ms duration", offset);
+    if (!delay) { __taipan_task_yield(offset); return; }
+    const uint64_t now = monotonic_ns(offset);
+    if ((uint64_t)delay > (UINT64_MAX - now - 1) / 1000000)
+        executor_error("sleep_ms duration is too large", offset);
+    const uint64_t deadline = now + (uint64_t)delay * 1000000;
+    if (active_frame()) { park_local(-1, 0, deadline, offset); return; }
+    const struct timespec until = {(time_t)(deadline / 1000000000), (long)(deadline % 1000000000)};
+    int status;
+    do { status = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL); } while (status == EINTR);
+    if (status) executor_error("sleep_ms failed", offset);
+}
+
+static void wait_descriptor(int fd, short events, uint64_t offset) {
+    if (fd < 0) executor_error("invalid file descriptor", offset);
+    if (active_frame()) { park_local(fd, events, 0, offset); return; }
+    struct pollfd descriptor = {fd, events, 0};
+    int result;
+    do { result = poll(&descriptor, 1, -1); } while (result < 0 && errno == EINTR);
+    if (result < 0 || descriptor.revents & POLLNVAL) executor_error("descriptor wait failed", offset);
+}
+
+void __taipan_task_wait_readable(int32_t fd, uint64_t offset) {
+    wait_descriptor(fd, POLLIN, offset);
+}
+
+void __taipan_task_wait_writable(int32_t fd, uint64_t offset) {
+    wait_descriptor(fd, POLLOUT, offset);
+}
+
+static void check_stream(int fd, uint64_t offset) {
+    if (!active_frame()) return;
+    int flags;
+    do { flags = fcntl(fd, F_GETFL); } while (flags < 0 && errno == EINTR);
+    if (flags < 0) executor_error("invalid file descriptor", offset);
+    if (!(flags & O_NONBLOCK)) executor_error("local byte I/O requires O_NONBLOCK", offset);
+}
+
+int32_t __taipan_task_read_byte(int32_t fd, uint64_t offset) {
+    unsigned char byte;
+    for (;;) {
+        check_stream(fd, offset);
+        const ssize_t n = read(fd, &byte, 1);
+        if (n == 1) return byte;
+        if (!n) return -1;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) executor_error("read_byte failed", offset);
+        __taipan_task_wait_readable(fd, offset);
+    }
+}
+
+void __taipan_task_write_byte(int32_t fd, uint32_t byte, uint64_t offset) {
+    if (byte > 255) executor_error("invalid byte value", offset);
+    const unsigned char data = (unsigned char)byte;
+    sigset_t blocked, previous;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    for (;;) {
+        check_stream(fd, offset);
+        /* Report a closed peer through the ordinary runtime error path.
+         * Never leave SIGPIPE masked across a suspension or alter its handler. */
+        if (pthread_sigmask(SIG_BLOCK, &blocked, &previous))
+            executor_error("cannot block SIGPIPE", offset);
+        const ssize_t n = write(fd, &data, 1);
+        const int error = errno;
+        if (n < 0 && error == EPIPE) executor_error("write_byte failed: closed stream", offset);
+        if (pthread_sigmask(SIG_SETMASK, &previous, NULL))
+            executor_error("cannot restore signal mask", offset);
+        if (n == 1) return;
+        if (!n) executor_error("write_byte failed", offset);
+        if (error == EINTR) continue;
+        if (error != EAGAIN && error != EWOULDBLOCK) executor_error("write_byte failed", offset);
+        __taipan_task_wait_writable(fd, offset);
+    }
 }

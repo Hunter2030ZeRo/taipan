@@ -1,4 +1,5 @@
 #include "taipan/semantic/semantic.hpp"
+#include "taipan/support/diagnostic.hpp"
 
 #include <functional>
 
@@ -8,7 +9,7 @@ void Semantic::buffer_access() {
     std::vector<std::vector<AstExprId>> calls(model_.functions.size());
     for (auto& function : model_.functions) {
         for (auto& parameter : function.parameters)
-            if (parameter.type == model_.types.buffer()) parameter.access = AccessMode::Let;
+            if (model_.types.is_storage(parameter.type)) parameter.access = AccessMode::Let;
         std::function<void(AstExprId)> expression = [&](AstExprId id) {
             const auto& kind = ast_.expr(id).kind;
             if (const auto* call = std::get_if<AstCallExpr>(&kind)) {
@@ -39,7 +40,16 @@ void Semantic::buffer_access() {
                 else if (const auto* store = std::get_if<AstPointerAssignStmt>(&kind)) { expression(store->pointer); expression(store->value); }
                 else if (const auto* local = std::get_if<AstVariableStmt>(&kind)) expression(local->initializer);
                 else if (const auto* assign = std::get_if<AstAssignStmt>(&kind)) expression(assign->value);
-                else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&kind)) { expression(assign->target); expression(assign->value); }
+                else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&kind)) {
+                    expression(assign->target);
+                    expression(assign->value);
+                    const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(assign->target).kind);
+                    if (index && model_.types.is_vec(model_.expressions.at(index->object).type)) {
+                        if (const auto place = field_place(index->object))
+                            for (auto& parameter : function.parameters)
+                                if (parameter.symbol == place->root) parameter.access = AccessMode::InOut;
+                    }
+                }
                 else if (const auto* stmt = std::get_if<AstExprStmt>(&kind)) expression(stmt->value);
                 else if (const auto* returned = std::get_if<AstReturnStmt>(&kind)) { if (returned->value) expression(*returned->value); }
                 else if (const auto* branch = std::get_if<AstIfStmt>(&kind)) { expression(branch->condition); body(branch->yes); body(branch->no); }
@@ -67,7 +77,7 @@ void Semantic::buffer_access() {
             if (callee.receiver_call) arguments.push_back(std::get<AstMemberExpr>(ast_.expr(call.callee).kind).object);
             arguments.insert(arguments.end(), call.arguments.begin(), call.arguments.end());
             for (std::size_t i = 0; i < arguments.size(); ++i) {
-                const bool writes = callee.builtin == BuiltinId::BufferWrite ? i == 0
+                const bool writes = callee.builtin && writes_storage(*callee.builtin) ? i == 0
                     : callee.function && model_.functions.at(callee.function->value).parameters.at(i).access == AccessMode::InOut;
                 if (!writes) continue;
                 const auto place = field_place(arguments[i]);
@@ -79,6 +89,12 @@ void Semantic::buffer_access() {
             }
         }
     } while (changed);
+    for (const auto& function : model_.functions) {
+        const auto& parameters = ast_.function(function.id).parameters;
+        for (std::size_t i = 0; i < parameters.size(); ++i)
+            if (parameters[i].capture && function.parameters[i].access == AccessMode::InOut)
+                throw DiagnosticError(DiagnosticKind::Semantic, "lambda captures are read-only", parameters[i].span);
+    }
 }
 
 }

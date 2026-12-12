@@ -68,7 +68,7 @@ struct Shapes {
         if (const auto found = cache.find(id); found != cache.end()) return found->second;
         auto& result = cache[id];
         const auto& type = types.get(id);
-        if (id == types.buffer() || type.resource || type.kind == TypeKind::Pointer) result.emplace(Path{}, id);
+        if (types.is_storage(id) || type.resource || type.kind == TypeKind::Pointer) result.emplace(Path{}, id);
         else if (type.kind == TypeKind::Struct)
             for (std::uint32_t i = 0; i < type.parameters.size(); ++i)
                 for (const auto& [path, kind] : get(type.parameters[i])) result.emplace(prepend(i, path), kind);
@@ -371,7 +371,7 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
 using Targets = std::vector<std::pair<ValueId, Path>>;
 Targets writes(const TirFunction& function, const TirValue& value, const std::vector<Summary>& summaries) {
     Targets result;
-    if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && call->builtin == BuiltinId::BufferWrite) result.push_back({call->arguments.at(0), {}});
+    if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && writes_storage(call->builtin)) result.push_back({call->arguments.at(0), {}});
     if (const auto* call = std::get_if<TirCall>(&value.kind))
         for (std::size_t i = 0; i < call->arguments.size(); ++i)
             for (const auto& path : summaries.at(call->function.value).writes[i]) result.push_back({call->arguments[i], path});
@@ -649,6 +649,18 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
 
     for (const auto& function : tir.functions) if (active[function.id.value]) {
         const auto& summary = summaries[function.id.value];
+        // A captured handle is a read loan even when a function returns an
+        // alias that is subsequently passed to another (mutating) function.
+        for (const auto& place : function.places) {
+            if (!place.capture || !place.parameter) continue;
+            const auto index = *place.parameter;
+            if (!summary.writes.at(index).empty())
+                throw DiagnosticError(DiagnosticKind::Semantic, "lambda captures are read-only", place.span);
+            for (const auto& [output, dependencies] : summary.outputs) {
+                for (const auto& dep : dependencies) if (dep.input && dep.parameter == index)
+                    throw DiagnosticError(DiagnosticKind::Semantic, "lambda cannot return a borrowed mutable capture", place.span);
+            }
+        }
         auto& facts = analysis.functions[function.id.value];
         const auto* claimed = certificate ? certificate->functions[function.id.value].managed_identity.get() : nullptr;
         auto flow = origins(tir, function, summaries, shapes, claimed ? &claimed->flow : nullptr);

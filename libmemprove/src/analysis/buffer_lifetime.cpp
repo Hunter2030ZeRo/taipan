@@ -29,7 +29,7 @@ using Slot = std::vector<Leaf>;
 bool flatten(const TypeStore& types, TypeId id, Path& path, Slot& leaves) {
     if (!types.is_resource(id)) return true;
     const auto& type = types.get(id);
-    if (id == types.buffer() || type.resource || id == types.string()) {
+    if (types.is_storage(id) || type.resource || id == types.string()) {
         if (type.resource && !type.releaser) return false;
         leaves.push_back({path, id});
         return leaves.size() <= max_leaves;
@@ -212,6 +212,7 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
             const auto* construct = std::get_if<TirConstruct>(&kind);
             const auto* builtin = std::get_if<TirBuiltinCall>(&kind);
             if ((builtin && builtin->builtin == BuiltinId::BufferCreate && value.type == types.buffer())
+                || (builtin && builtin->builtin == BuiltinId::VecCreate && types.is_vec(value.type))
                 || (construct && types.get(value.type).resource)) {
                 events.push_back({Kind::Acquire, {target}});
                 continue;

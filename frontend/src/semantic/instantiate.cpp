@@ -12,6 +12,7 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
         return result;
     }
     if (value.kind == TypeKind::Optional) return {"Optional", span, {type_argument(value.parameters.front(), span)}};
+    if (value.kind == TypeKind::Vec) return {"Vec", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Slice) return {"Slice", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Array) return {"Array", span, {type_argument(value.parameters.front(), span)}, 0, value.array_length};
     if (value.kind == TypeKind::NoneValue) return {"Optional", span, {{"None", span}}};
@@ -20,6 +21,22 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
         if (instance.name == value.nominal_name)
             return {instance.name.substr(0, instance.name.find('[')), span, instance.arguments};
     return {std::string(model_.types.name(type)), span};
+}
+
+void Semantic::check_lambda_capture(TypeId type, Span span) const {
+    // Buffer and Vec are borrowed as managed handles. Their read-only
+    // access is checked again using libmemprove's interprocedural effects.
+    const auto& types = model_.types;
+    std::set<TypeId> visited;
+    const auto check = [&](auto&& self, TypeId id) -> void {
+        if (!visited.insert(id).second || types.is_numeric(id) || id == types.boolean()
+            || id == types.character() || id == types.string() || id == types.none() || types.is_storage(id)) return;
+        const auto& value = types.get(id);
+        if (value.resource || (value.kind != TypeKind::Struct && value.kind != TypeKind::Array && !types.is_sum(id)))
+            throw DiagnosticError(DiagnosticKind::Semantic, "lambda cannot capture " + std::string(types.name(id)), span);
+        for (const auto field : value.parameters) self(self, field);
+    };
+    check(check, type);
 }
 
 void Semantic::specialize_lambda(const AstCallExpr& call, const AstLambdaExpr& lambda, Span span) {
@@ -41,9 +58,10 @@ void Semantic::specialize_lambda(const AstCallExpr& call, const AstLambdaExpr& l
     for (std::size_t i = 0; i < call.arguments.size(); ++i) {
         const auto type = infer(call.arguments[i]);
         const auto& parameter = lambda.parameters[i];
+        if (parameter.capture) check_lambda_capture(type, parameter.span);
         parameters.emplace(parameter.name, LocalSymbol{SymbolId{next_symbol_++}, type});
         key.arguments.push_back(type_argument(type, parameter.span));
-        function.parameters.push_back({parameter.name, key.arguments.back(), parameter.span});
+        function.parameters.push_back({parameter.name, key.arguments.back(), parameter.span, parameter.capture});
     }
     function.name = GenericContext::spelling(key);
     if (functions_.contains(function.name)) {
@@ -102,6 +120,7 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     const auto* name = std::get_if<AstNameExpr>(applied ? &ast_.expr(applied->object).kind : &callee.kind);
     const AstFunction* function = name && !locals_.contains(name->name) ? generics_->function(name->name) : nullptr;
     const AstStruct* structure = name && !locals_.contains(name->name) ? generics_->structure(name->name) : nullptr;
+    if (applied && name && name->name == "Vec" && !locals_.contains(name->name)) return;
     if (!function && applied) { specialize(callee_id); return; }
     const AstEnum* enumeration = nullptr;
     std::vector<AstField> fields;

@@ -92,6 +92,23 @@ def combine() -> i64:
     return x.join() + y.join() + z.join()
 )");
         require(names.semantics.task_joins.size() == 3, "qualified or aliased Task join missing");
+        (void)analyze_source(R"(import std.concurrent as io
+from std.concurrent import yield_now as pause
+def echo(fd: i32) -> i32:
+    pause()
+    io.wait_readable(fd)
+    value: auto = io.read_byte(fd)
+    io.sleep_ms(1)
+    io.wait_writable(fd)
+    io.write_byte(fd, u8(value))
+    return value
+)");
+        reject_program("def f() -> None:\n    yield_now()\n", "unknown function");
+        reject_program("from std.concurrent import sleep_ms\ndef f() -> None:\n    sleep_ms(-1)\n", "must not be negative");
+        reject_program("from std.concurrent import wait_readable\ndef f() -> None:\n    wait_readable(-1)\n", "file descriptor");
+        reject_program("from std.concurrent import read_byte\ndef f() -> None:\n    read_byte()\n", "incorrect argument count");
+        reject_program("from std.concurrent import yield_now\ndef f() -> None:\n    yield_now(1)\n", "incorrect argument count");
+        reject_program("from std.concurrent import write_byte\ndef f() -> None:\n    write_byte(1, 256)\n", "u8");
         reject_program(header, "std.concurrent");
         reject_program("from std.concurrent import Executor\n" + header + "    Task(calculate, 1, executor=pool)\n", "std.concurrent");
         reject_program("import std.concurrent as jobs\n" + header, "std.concurrent");

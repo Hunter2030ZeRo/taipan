@@ -55,7 +55,7 @@ GenericContext::GenericContext(Ast& ast) : ast_(ast), source_storage_(std::make_
     std::map<AstStructId, AstStructId> owners;
     std::map<AstFunctionId, AstFunctionId> methods;
     auto reserve = [&](const auto& declaration, unsigned kind) {
-        if (kind != 4 && (declaration.name == "Array" || declaration.name == "Slice")) fail("reserved type name: " + declaration.name, declaration.span);
+        if (kind != 4 && (declaration.name == "Array" || declaration.name == "Slice" || declaration.name == "Vec")) fail("reserved type name: " + declaration.name, declaration.span);
         if (kind != 4 && find_builtin(declaration.name) == BuiltinId::IntegerConvert) fail("reserved type name: " + declaration.name, declaration.span);
         if (kind != 4 && (declaration.name == "i32" || declaration.name == "i64" || declaration.name == "u32" || declaration.name == "bool"
             || declaration.name == "f32" || declaration.name == "f64" || declaration.name == "char" || declaration.name == "str" || declaration.name == "Buffer"
@@ -63,7 +63,7 @@ GenericContext::GenericContext(Ast& ast) : ast_(ast), source_storage_(std::make_
         if (!kinds_.emplace(declaration.name, kind).second) fail("duplicate type declaration: " + declaration.name, declaration.span);
         std::set<std::string> names;
         for (const auto& parameter : declaration.generics) {
-            if (parameter.name == "Array" || parameter.name == "Slice") fail("reserved type parameter name: " + parameter.name, parameter.span);
+            if (parameter.name == "Array" || parameter.name == "Slice" || parameter.name == "Vec") fail("reserved type parameter name: " + parameter.name, parameter.span);
             if (find_builtin(parameter.name) == BuiltinId::IntegerConvert) fail("reserved type parameter name: " + parameter.name, parameter.span);
             if (parameter.name == "i32" || parameter.name == "i64" || parameter.name == "u32" || parameter.name == "bool"
                 || parameter.name == "f32" || parameter.name == "f64" || parameter.name == "char" || parameter.name == "str" || parameter.name == "Buffer"
@@ -440,7 +440,7 @@ void GenericContext::validate_contracts() const {
                 const auto owner = expression(index->object);
                 (void)expression(index->index);
                 if (parameters.contains(owner)) fail("generic indexing requires a declared proto operation", value.span);
-                if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice")) return token(symbolic_types.at(owner).arguments.front());
+                if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice" || symbolic_types.at(owner).name == "Vec")) return token(symbolic_types.at(owner).arguments.front());
             } else if (const auto* array = std::get_if<AstArrayExpr>(&value.kind)) {
                 for (const auto element : array->elements) (void)expression(element);
             } else if (const auto* slice = std::get_if<AstSliceExpr>(&value.kind)) {
@@ -496,7 +496,7 @@ void GenericContext::validate_contracts() const {
                     if (parameters.contains(node.name)) fail("loop binding shadows a type parameter", source_.stmt(id).span);
                     const auto iterable = expression(node.iterable);
                     const auto before = locals;
-                    if (!locals.contains(node.name)) locals[node.name] = symbolic_types.contains(iterable) && (symbolic_types.at(iterable).name == "Array" || symbolic_types.at(iterable).name == "Slice")
+                    if (!locals.contains(node.name)) locals[node.name] = symbolic_types.contains(iterable) && (symbolic_types.at(iterable).name == "Array" || symbolic_types.at(iterable).name == "Slice" || symbolic_types.at(iterable).name == "Vec")
                         ? token(symbolic_types.at(iterable).arguments.front()) : token({"i64", source_.stmt(id).span});
                     body(node.body);
                     locals = before;

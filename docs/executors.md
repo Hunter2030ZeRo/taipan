@@ -63,6 +63,37 @@ runtime error. There is no implicit global pool, automatic worker growth or
 fallback to another mode. `Task(..., mode=...)` is not supported in this stage;
 pass `executor=` explicitly.
 
+## Cooperative local I/O
+
+The owner thread drives the ready queue while joining work. A local callback
+can suspend inside an ordinary function. Its stack stays live until it returns.
+Timers use a monotonic clock. The executor polls for readiness between runnable
+tasks and sleeps in `poll` when all remaining work is waiting. See the
+[example](../examples/local-io.tp) and [two-pipe test](../tests/native-executor.py).
+
+Import these functions from `std.concurrent`.
+
+| Call | Behavior |
+| --- | --- |
+| `yield_now()` | Requeue the current job so another ready job can run. |
+| `sleep_ms(delay)` | Wait for a nonnegative `i64` millisecond duration. Zero yields. |
+| `wait_readable(fd)`, `wait_writable(fd)` | Wait for readiness, hangup or an error on an `i32` descriptor. |
+| `read_byte(fd)` | Return an `i32` in 0–255 or −1 at end of stream. |
+| `write_byte(fd, byte)` | Write a single `u8`. |
+
+Keep each descriptor open and its flags unchanged through the last join.
+Use nonblocking pipes or stream sockets with the byte helpers in local tasks.
+The helpers require `O_NONBLOCK`, retry interrupted operations and suspend on
+`EAGAIN`. Readiness alone cannot reserve bytes for the caller. Invalid descriptors
+and unrecoverable stream errors terminate the process. Outside local tasks a
+wait occupies the calling OS thread. Arbitrary blocking FFI, regular file I/O
+and CPU loops without a yield can stall the entire local queue.
+
+The hosted Linux adapter uses `ucontext` and a demand-paged 1 MiB virtual stack
+with guard pages for each started local task. The mapping is released when the
+callback finishes. Large stack frames and deep recursion must fit that limit.
+The core ready queue and freestanding provider interface are unchanged.
+
 ## Lifetime and access
 
 The compiler checks for outstanding tasks on block exit, return, break and continue.
@@ -77,9 +108,9 @@ them run concurrently; putting a single task inside each iteration does not
 create a group that outlives those iterations.
 
 Task accepts direct, non-generic Taipan functions with a scalar or None return.
-Arguments may be integers, floats, bool, char, Buffer, str or plain structs
+Arguments may be integers, floats, bool, char, Buffer, Vec, str or plain structs
 composed recursively of these types. The frame stores scalar values and
-descriptors for shared data. Capturing a Buffer never clones its payload.
+descriptors for shared data. Buffer and Vec captures share the original allocation.
 
 ```python
 from std.concurrent import Task, Executor
@@ -133,4 +164,4 @@ the hosted adapter from the archive. External linking of emitted LLVM/object
 files should include `-pthread`; taipanc's ELF path supplies its thread library.
 
 Async def/await lowering, managed results, mutable captures, cancellation,
-stackful fibers and target-specific freestanding providers remain pending.
+preemption and target-specific freestanding providers remain pending.

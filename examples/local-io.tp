@@ -1,0 +1,18 @@
+from std.concurrent import Task, Executor, sleep_ms, yield_now
+
+def first() -> None:
+    print(1)
+    sleep_ms(5)
+    print(4)
+
+def second() -> None:
+    print(2)
+    yield_now()
+    print(3)
+
+def main() -> None:
+    local: auto = Executor(mode="local")
+    a: auto = Task(first, executor=local)
+    b: auto = Task(second, executor=local)
+    a.join()
+    b.join()

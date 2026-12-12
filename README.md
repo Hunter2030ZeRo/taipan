@@ -30,7 +30,8 @@ None checks, see [the runnable example](examples/enum.tp) and
 [the current implementation scope](docs/stage0-implementation.md).
 The [Result example](examples/result.tp) uses `try port(n)` to propagate typed
 errors and `match` to handle them. [Python-style lambdas](examples/lambdas.tp)
-support direct calls and local `auto` bindings without captures.
+support direct calls and read-only lexical captures. Saved values survive
+rebinding. Conflicting writes through borrowed storage are diagnosed.
 
 User-defined `[T]` generics and unsafe `T*` pointers have runnable examples in
 [generics.tp](examples/generics.tp) and [pointers.tp](examples/pointers.tp).
@@ -71,12 +72,18 @@ is available. Import [`Task` and `Executor`](docs/executors.md) with
 `from std.concurrent import Task, Executor`. Use `job.join()` for a scalar
 result or let scope exit wait for outstanding work. The local, pool and
 dedicated-thread executors can share
-Buffer and str payloads in read-only arguments, including nested plain structs.
-Async lowering is pending.
+Buffer, Vec and str payloads in read-only arguments, including nested plain structs.
+The [local executor](docs/executors.md#cooperative-local-io) switches tasks on
+explicit yields, timers and supported descriptor waits on one OS thread.
+See [local-io.tp](examples/local-io.tp).
 
 `int(text, base=...)` and `float(text)` parse numeric strings with Python-style
 signs, whitespace, separators and Unicode decimal digits. Integer parsing stays
 within checked `i64`; float text parsing uses the hosted C numeric locale.
+
+[`Vec[T]`](examples/vectors.tp) supports checked indexing, element replacement,
+iteration, `append` and `pop`. `usize` and `isize` are distinct pointer-width
+integers on the supported 64-bit targets. `len` still returns `i64`.
 
 Fixed-length `Array[T, N]` values support literals, checked negative indices,
 element replacement, `len` and `for`. Saved bindings retain their previous values.

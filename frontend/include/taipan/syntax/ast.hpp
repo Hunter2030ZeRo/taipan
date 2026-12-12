@@ -86,7 +86,7 @@ struct AstNameExpr {
   std::string name;
 };
 
-struct AstLambdaParameter { std::string name; Span span; };
+struct AstLambdaParameter { std::string name; Span span; bool capture{}; };
 struct AstLambdaExpr { std::vector<AstLambdaParameter> parameters; AstExprId body; };
 
 struct AstBinaryExpr {
@@ -124,6 +124,7 @@ struct AstVariableStmt {
   std::string name;
   AstNamedType type;
   AstExprId initializer;
+  bool capture{};
 };
 
 struct AstReturnStmt {
@@ -190,6 +191,7 @@ struct AstParameter {
   std::string name;
   AstNamedType type;
   Span span;
+  bool capture{};
 };
 
 struct AstAttribute {

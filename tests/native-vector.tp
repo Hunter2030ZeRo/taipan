@@ -1,0 +1,79 @@
+from std.concurrent import Executor, Task
+
+struct Point:
+    x: i32
+    y: i32
+
+def make() -> Vec[i32]:
+    v: auto = Vec[i32]()
+    assert(not bool(v))
+    for i in range(300):
+        v.append(i32(i))
+    return v
+
+def first[T](xs: Vec[T]) -> T:
+    return xs[0]
+
+def set_first(xs: Vec[i32], n: i32) -> None:
+    xs[0] = n
+
+def last(xs: Vec[i32]) -> i32:
+    return xs[-1]
+
+def capture() -> None:
+    xs: auto = make()
+    get: auto = lambda i: xs[i]
+    xs = Vec[i32]()
+    xs.append(5)
+    assert(get(0) == 0)
+    assert(get(299) == 299)
+    assert(xs[0] == 5)
+    pool: auto = Executor(mode="pool", workers=2)
+    job: auto = Task(last, xs, executor=pool)
+    assert(job.join() == 5)
+    xs[0] = 17
+    xs.append(9)
+    assert(xs[0] == 17 and xs[1] == 9)
+
+def audit() -> None:
+    values: Vec[i32] = make()
+    assert(bool(values))
+    assert(len(values) == 300)
+    assert(values[usize(257)] == 257)
+    assert(values[isize(-2)] == 298)
+    assert(values.pop() == 299)
+    set_first(values, 5)
+    assert(first(values) == 5)
+    values[-1] = 9
+    total: i32 = 0
+    for n in values:
+        if n == 0:
+            continue
+        total = total + n
+    assert(total == 44267)
+    saved: auto = values
+    values = Vec[i32]()
+    values.append(42)
+    assert(len(saved) == 299)
+    assert(saved[0] == 5)
+    points: auto = Vec[Point]()
+    points.append(Point(3, 5))
+    points[0] = Point(1, 2)
+    assert(points.pop().y == 2)
+    text: auto = Vec[str]()
+    for i in range(65):
+        text.append("가\0" + "b")
+    old: auto = text[0]
+    text[0] = "new"
+    assert(old == "가\0b")
+    assert(text.pop() == old)
+    for s in text:
+        assert(len(s) == 3)
+    text = Vec[str]()
+    assert(old == "가\0b")
+
+def main() -> None:
+    for n in range(10):
+        audit()
+    capture()
+    print("ok")

@@ -97,6 +97,7 @@ struct TirPlace {
   TypeId type;
   std::optional<std::size_t> parameter;
   Span span;
+  bool capture{};
 };
 struct TirAssign {
   PlaceId place;

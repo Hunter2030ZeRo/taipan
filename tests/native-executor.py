@@ -25,6 +25,8 @@ AUDIT = r'''
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +43,21 @@ static void fail(const char *message) {
 }
 
 void audit_begin(void) { caller = pthread_self(); }
+
+/* Both endpoints wait for replies. A recursive "run another task" fallback
+   without resumable continuations deadlocks on the first acknowledgment. */
+static int ends[4];
+void open_streams(void) {
+    if (pipe(ends) || pipe(ends + 2)) fail("pipe failed\n");
+    for (int i = 0; i < 4; ++i) {
+        int flags = fcntl(ends[i], F_GETFL);
+        if (flags < 0 || fcntl(ends[i], F_SETFL, flags | O_NONBLOCK)) fail("fcntl failed\n");
+    }
+}
+int32_t stream_fd(int32_t slot) { return ends[slot]; }
+void close_streams(void) {
+    for (int i = 0; i < 4; ++i) if (close(ends[i])) fail("close failed\n");
+}
 
 void audit_record(int32_t slot) {
     if (slot < 0 || slot >= 64) fail("invalid task record slot\n");
@@ -216,6 +233,8 @@ void audit_finish(void) {
     audit_expect(48, 1);
     audit_expect(51, 1);
     audit_expect(52, 0);
+    audit_expect(60, 32);
+    audit_expect(61, 32);
     if (evaluations != 1 || scalars != 1 || released != 1)
         fail("capture evaluation or resource cleanup count mismatch\n");
 #ifdef TAIPAN_AUDIT_ALLOCATIONS
@@ -228,7 +247,15 @@ void audit_finish(void) {
 
 CONCURRENT = 'from std.concurrent import Task, Executor\n\n'
 
-PROGRAM = CONCURRENT + '''@extern("C")
+PROGRAM = CONCURRENT + '''import std.concurrent as io
+from std.concurrent import read_byte, write_byte
+@extern("C")
+def open_streams() -> None
+@extern("C")
+def stream_fd(slot: i32) -> i32
+@extern("C")
+def close_streams() -> None
+@extern("C")
 def audit_begin() -> None
 @extern("C")
 def audit_record(slot: i32) -> None
@@ -254,6 +281,37 @@ def audit_memory_mark() -> None
 def audit_memory_same() -> None
 @extern("C")
 def audit_finish() -> None
+
+def reader(incoming: i32, outgoing: i32, data: Buffer) -> None:
+    for n in range(32):
+        io.wait_readable(incoming)
+        assert(read_byte(incoming) == i32(n))
+        unsafe:
+            audit_local(60)
+        write_byte(outgoing, u8(data.read(0)))
+
+def writer(incoming: i32, outgoing: i32) -> None:
+    io.sleep_ms(1)
+    for n in range(32):
+        io.yield_now()
+        io.wait_writable(outgoing)
+        write_byte(outgoing, u8(n))
+        assert(read_byte(incoming) == 255)
+        unsafe:
+            audit_local(61)
+
+def local_io() -> None:
+    local: auto = Executor(mode="local")
+    data: auto = Buffer(1)
+    data.write(0, 255)
+    unsafe:
+        open_streams()
+        a: auto = Task(reader, stream_fd(0), stream_fd(3), data, executor=local)
+        b: auto = Task(writer, stream_fd(2), stream_fd(1), executor=local)
+        a.join()
+        b.join()
+        close_streams()
+    data.write(0, 0)
 
 def record(slot: i32) -> i32:
     unsafe:
@@ -485,6 +543,7 @@ def unused_executor() -> None:
 def main() -> None:
     unsafe:
         audit_begin()
+    local_io()
     local_scopes(True)
     local_scopes(False)
     conditional_join(True, 46)
@@ -516,9 +575,12 @@ with tempfile.TemporaryDirectory(prefix="executor space ", dir=work) as temporar
     assert b"explicit join of Task" in report and b"-> u32; releases this Task's captures" in report
     run(clang, "-std=c11", "-pthread", "-c", audit, "-o", native)
 
-    def check():
+    def check(asan=False):
         result = run(binary, timeout=30)
-        assert result.stdout == b"executor passed\n" and not result.stderr, result
+        # LLVM's ASan prints this advisory even with the fiber switch hooks.
+        warning = rb"==\d+==WARNING: ASan doesn't fully support makecontext/swapcontext functions and may produce false positives in some cases!\n"
+        assert result.stdout == b"executor passed\n", result
+        assert not result.stderr or (asan and re.fullmatch(warning, result.stderr)), result
 
     for lto in ("off", "thin"):
         run(compiler, source, "--lto", lto, "--link-object", native, "-l", "pthread", "-o", binary)
@@ -536,7 +598,7 @@ with tempfile.TemporaryDirectory(prefix="executor space ", dir=work) as temporar
             check()
     run(clang, "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
         ir, *audited, "-o", binary)
-    check()
+    check(asan=True)
 
     if os.environ.get("TAIPAN_TEST_TSAN") == "1":
         # Clang needs the function attribute to instrument pre-existing IR.

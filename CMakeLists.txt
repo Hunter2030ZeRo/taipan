@@ -149,6 +149,10 @@ if(BUILD_TESTING AND TAIPAN_BUILD_COMPILER)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-slice.py
         $<TARGET_FILE:taipanc> ${TAIPAN_CLANG} $<TARGET_FILE:taipan_runtime>
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${TAIPAN_NATIVE_ELF_LINK})
+    add_test(NAME native_vector_pipeline COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-vector.py
+        $<TARGET_FILE:taipanc> ${TAIPAN_CLANG} $<TARGET_FILE:taipan_runtime>
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${TAIPAN_NATIVE_ELF_LINK})
     add_test(NAME native_array_pipeline COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-array.py
         $<TARGET_FILE:taipanc> ${TAIPAN_CLANG} $<TARGET_FILE:taipan_runtime>

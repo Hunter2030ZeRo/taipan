@@ -91,8 +91,21 @@ int main() {
             if (function.name.starts_with("$lambda")) ++generated;
         require(generated == 4, "lambda specialization was lost or duplicated");
         reject("def f() -> None:\n    a: auto = lambda x, x: x\n", "duplicate lambda parameter");
-        reject("def f(v: i64) -> None:\n    a: auto = lambda x: x + v\n", "cannot capture");
-        reject("def f(v: i64) -> None:\n    a: auto = lambda: v.field\n", "cannot capture");
+        const std::string captured = "def f(v: i64, label: str) -> None:\n"
+            "    show: auto = lambda n: label * (v + n)\n"
+            "    print(show(1))\n    print(show(2))\n";
+        require(format_source(captured) == captured && lint_source(captured).empty(), "capture format or lint changed");
+        (void)analyze_source("def f(ns: Array[i64, 3]) -> i64:\n    at: auto = lambda i: ns[i]\n    return at(1)\n");
+        (void)analyze_source("def f(v: Buffer) -> u32:\n    a: auto = lambda: v.read(0)\n    return a()\n");
+        reject("def f(v: Buffer) -> None:\n    a: auto = lambda: v.write(0, 1)\n    a()\n", "captures are read-only");
+        reject("def f(p: i64*) -> None:\n    print((lambda: p)())\n", "cannot capture");
+        reject("from std.concurrent import Executor\ndef f() -> None:\n    local: auto = Executor(mode=\"local\")\n"
+               "    a: auto = lambda: local\n", "handles cannot be aliased");
+        reject("def f() -> None:\n    a: auto = lambda: 1\n    b: auto = lambda: a()\n", "cannot capture another lambda");
+        reject("struct Counter:\n    n: i64\n    def next(self) -> i64:\n        self.n = self.n + 1\n        return self.n\n"
+               "def f(v: Counter) -> None:\n    a: auto = lambda: v.next()\n    print(a())\n", "captures are read-only");
+        reject("def f(v: i64) -> None:\n    a: auto = lambda: v\n    print(a(9))\n", "lambda argument count");
+        reject("def f(v: i64) -> None:\n    a: auto = lambda: v\n    b: auto = a\n", "only be called directly");
         reject("def f() -> None:\n    a: auto* = lambda: 1\n", "requires auto");
         reject("def f() -> None:\n    a: auto = lambda x: x\n    b: auto = a\n", "only be called directly");
         reject("def f() -> None:\n    a: auto = lambda x: x\n    a = 1\n", "cannot rebind");

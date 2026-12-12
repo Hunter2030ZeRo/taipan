@@ -96,7 +96,7 @@ TypeId Semantic::task_expression(AstExprId id, std::string_view name, std::optio
     for (const auto type : function.parameters)
         if (!model_.types.is_task_capture(type))
             fail("unsupported Task capture type " + std::string(model_.types.name(type))
-                + "; expected a scalar, Buffer, str or a plain struct of these types", ast_.expr(target_id).span);
+                + "; expected a scalar, Buffer, Vec, str or a plain struct of these types", ast_.expr(target_id).span);
     if (!model_.types.is_task_result(function.return_type))
         fail("Task target must return a scalar or None", ast_.expr(target_id).span);
     for (std::size_t i = 0; i < model_.types.size(); ++i)
