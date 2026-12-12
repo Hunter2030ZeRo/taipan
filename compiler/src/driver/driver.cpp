@@ -93,6 +93,12 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
   stats.analysis = elapsed(clock);
   const auto plan = plan_memory(tir, analysis);
   stats.plan = elapsed(clock);
+  for (const auto span : plan.automatic_task_joins) {
+    const auto location = frontend.sources.locate(span);
+    std::cerr << location.path << ':' << location.line << ':' << location.column
+              << ": warning: Task may be automatically joined at scope exit, which can block. "
+                 "Call .join() on the task handle to choose when to wait.\n";
+  }
   const auto bridges = output == OutputKind::Object || output == OutputKind::Llvm ? imports.compile_bridges() : std::vector<std::string>{};
   const auto llvm = emit_llvm(tir, plan, output == OutputKind::Object, test.empty() ? "main" : test, bridges,
       {options.thin_lto, stats.limit, &stats.codegen_units}, partitions);

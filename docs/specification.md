@@ -1,11 +1,35 @@
 # Taipan Core Language Specification
-## Draft 0.1
+## Draft 0.1 · 2026-12-12
 
-Taipan은 Python과 유사한 표면 문법을 사용하는 정적 타입 네이티브 시스템 프로그래밍 언어다.
+Taipan은 Python의 익숙한 문법으로 네이티브 시스템 프로그램을 작성하는 정적 타입 언어다.
+처음 쓰는 사람도 소유권 표기부터 배우지 않고 안전하게 시작할 수 있어야 한다.
+컴파일러가 수명과 정리를 추론하고, 안전하지 않은 접근은 이유를 설명하며 거부한다.
+성능과 관련된 대기·할당·복사 결정은 개발자가 확인할 수 있어야 한다.
 
-Python과의 소스 호환성, 런타임 호환성, Python 객체 모델 호환성은 목표가 아니다. Python 문법의 익숙함을 빌리되, 의미론은 정적 컴파일·명시적 타입·결정적 메모리 수명·저수준 제어를 중심으로 독자적으로 정의한다.
+이 파일을 언어 규칙과 설계 결정의 기준으로 삼는다. **구현**은 Stage 0에서 사용할 수 있는 범위,
+**방향**은 채택한 원칙 중 구현이 남은 부분, **검토**는 선택이 열려 있는 제안이다.
+검토 항목의 표기나 예시는 문법으로 확정하지 않는다. 각 절의 제한도 규칙의 일부다.
+기능별 문서는 테스트와 구현 세부 사항을 설명한다.
+
+### 빠른 참조
+
+| 질문 | 지금 쓸 수 있는 기능 | 경계와 다음 결정 |
+| --- | --- | --- |
+| [어떻게 시작하는가](#entry) | `def main() -> None:`, `x: auto = …`, 들여쓰기, `import` | 실행문은 함수 안에 둔다. Python 소스나 객체 모델과의 호환은 목표에 포함하지 않는다. |
+| [어떤 값이 있는가](#values) | 고정폭 수, `bool`, `char`, `str`, `Buffer`, `Array`, `Slice` | 임의 정밀도 정수·가변 길이 리스트·딕셔너리는 미지원이다. |
+| [여러 경우를 어떻게 표현하는가](#variants) | `enum`, `match/case`, `Optional[T]`, `is None` | 누락된 경우를 검사한다. 중첩 패턴과 guard는 미지원이다. |
+| [실패에서 어떻게 복구하는가](#errors) | 사용자 정의 결과 열거형과 `match` | 예외 문법, 자동 전파와 스택 풀기는 미확정이다. |
+| [객체와 공통 동작을 어떻게 정의하는가](#objects) | `struct`, `proto`, `@follows(P)`, 타입 제네릭 | `class`와 구현 상속은 두지 않는다. |
+| [함수를 값처럼 전달할 수 있는가](#closures) | 이름 있는 함수·메서드 호출, `Task`의 직접 함수 지정 | 일반 함수 값, 람다와 캡처가 있는 클로저는 미구현이다. |
+| [무엇을 import 없이 쓰는가](#builtins) | `print`, `len`, `sum`, `int` 등 내장 호출 | 범용 `comptime`은 방향이다. 사용자 매크로 문법은 없다. |
+| [대입하면 복사되는가](#bindings) | 이전 논리적 값 보존, 변경 추론, 충돌 검사, RAII | 표현에 필요한 저장 공간은 컴파일러가 선택한다. GC와 숨은 RC는 금지한다. |
+| [작업은 언제 끝나는가](#tasks) | `std.concurrent`, `job.join()`, 자동 합류 경고 | 스코프를 나가기 전에 합류한다. `async def`와 `await`는 구현 전이다. |
+| [어디에서 실행할 수 있는가](#targets) | 네이티브 LLVM 코드 생성, Linux x86-64 ELF 링크 | 크로스 컴파일과 타깃별 런타임 제공 방식은 검토 중이다. |
+
+언어와 툴체인은 1–20절, 컴파일러 구조와 검증 범위는 21–34절, [미결정 사항](#open-decisions)은 35절에 모았다.
 
 ---
+
 
 # 1. 설계 목표
 
@@ -28,6 +52,12 @@ Taipan의 핵심 목표는 다음과 같다.
 Taipan은 C++처럼 많은 독립 기능을 추가하여 고수준/저수준 프로그래밍을 모두 지원하지 않는다.
 
 가능하면 소수의 일반적인 기능을 조합한다.
+
+새 기능은 세 가지 질문으로 검토한다.
+
+1. 처음 쓰는 사람이 안전한 기본 동작을 예측할 수 있는가?
+2. 기존 타입·프로토콜·함수의 조합으로 표현할 수 있는가?
+3. 할당, 대기, 외부 호출처럼 비용이나 책임이 생기는 지점을 확인할 수 있는가?
 
 ---
 
@@ -111,26 +141,50 @@ Taipan은 RAII를 기본 메모리·자원 관리 원칙으로 채택한다. 소
 
 ---
 
-# 3. 기본 문법
+<a id="entry"></a>
 
-Taipan은 indentation-sensitive syntax를 사용한다.
+# 3. 기본 문법과 진입점
 
-탭과 공백 모두 지원한다.
+**구현** · `.tp` 파일에 선언을 두고 들여쓰기로 블록을 구분한다. 주석은 `#`로 시작한다.
+실행 파일의 진입 모듈에는 매개변수가 없는 `def main() -> None:`을 둔다.
+일반 함수도 반환형을 명시한다. `-> None` 함수는 값 없는 `return`이나 블록 끝으로 종료한다.
+정상 종료 시 네이티브 진입 코드가 프로세스 종료 코드 0을 반환한다.
 
-Lexer는 들여쓰기를 논리적 indentation level로 정규화하여 Parser에 다음 토큰을 제공한다.
+```taipan
+def square(x: i64) -> i64:
+    return x * x
 
-- `INDENT`
-- `DEDENT`
-- `NEWLINE`
-
-Python과 비슷한 블록 문법을 사용한다.
-
-```python
-def add(a: i32, b: i32) -> i32:
-    return a + b
+def main() -> None:
+    total: auto = 0
+    for i in range(1, 4):
+        total = total + square(i)
+    print(total)  # 14
 ```
 
+`x: T = expr`는 지역 선언, `x = expr`는 기존 바인딩의 재대입이다.
+값이 없는 호출도 한 문장이 된다. 지역 변수의 타입 추론과 변경 가능성 추론은 독립적이다.
+
+## 3.1 제어 흐름
+
+- `if / elif / else`와 `while`의 조건은 `bool`이다. `and`와 `or`는 단락 평가하고 `not`은 부정을 나타낸다. 숫자나 문자열을 조건으로 바꾸려면 `bool(x)`를 쓴다.
+- `for x in range(stop)`, `range(start, stop)`, `range(start, stop, step)`은 끝값을 제외한다. 인자를 왼쪽부터 한 번 평가한다. 기본 시작값은 0, 간격은 1이다. 음수 간격은 부호 있는 정수를 쓴다. 간격 0은 정적으로 확인되면 컴파일 오류, 그 외에는 실행 중 오류다.
+- `for`는 `Array`와 `Slice`도 순회한다. 순회 시작 시의 논리적 값을 사용한다. 반복 변수에 새 값을 대입해도 원래 원소는 바뀌지 않는다.
+- `break`는 가장 안쪽 반복문을 끝내고 `continue`는 다음 회차로 넘어간다. `while`과 `for`의 `else`는 0회 실행을 포함해 정상적으로 반복을 마쳤을 때 실행한다. `break`나 `return`으로 나가면 실행하지 않는다.
+- 값을 반환하는 함수는 모든 경로에서 값을 반환해야 한다. 반복문의 실행만으로 반환을 보장했다고 판정하지 않는다.
+
+## 3.2 소스 모듈
+
+`import geometry`, `import pkg.geometry as geo`, `from geometry import Point`를 지원한다.
+`pkg.geometry`는 `pkg/geometry.tp`에 대응한다. 진입 파일 디렉터리부터 찾고
+`--module-path DIR`로 추가한 경로를 순서대로 검색한다. 한 파일은 여러 경로로
+불러와도 한 번만 분석한다. 가져온 모듈의 `main`은 일반 함수다.
+순환 import는 진단한다. 상대·와일드카드 import와 패키지 초기화 코드는 미지원이다.
+`std.concurrent`는 컴파일러가 제공하는 표준 모듈이다. 외부 헤더는 17절을 따른다.
+
 ---
+
+<a id="values"></a>
+
 
 # 4. 타입 시스템
 
@@ -164,8 +218,20 @@ data: auto = Buffer(4)
 반환값 없는 호출은 변수 초기화에 사용할 수 없다.
 타입 추론과 binding의 mutability·수명·접근 권한 추론은 별도로 수행한다.
 
-초기 구현의 `auto`는 정수·bool·구조체·Buffer·str·f32·f64를 대상으로 한다.
-문맥 없는 실수 리터럴은 `f64`, 문자열 리터럴은 `str`로 추론한다.
+문맥 없는 실수는 `f64`, 문자와 문자열은 각각 `char`와 `str`이다.
+`auto`는 구체 타입이 정해지는 배열·슬라이스·사용자 정의 타입과 실행기·작업 핸들에도 쓴다.
+
+| 분류 | 표기 | 의미 |
+| --- | --- | --- |
+| 수 | `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64` | 폭이 고정된다. `int`와 `float`는 변환 함수 이름이다. |
+| 논리·부재 | `bool`, `None`, `Optional[T]` | `True`와 `False`를 쓴다. 부재와 함수의 반환값 없음은 문맥으로 구분한다. |
+| 텍스트 | `char`, `str` | 유니코드 스칼라 하나와 불변 UTF-8 문자열이다. |
+| 연속 데이터 | `Array[T, N]`, `Slice[T]`, `Buffer` | 고정 길이 값, 읽기 전용 뷰, 변경 가능한 바이트 저장소다. |
+| 사용자 정의 | `struct`, `enum` | 필드를 함께 갖는 값과 여러 경우 중 하나를 갖는 값이다. `proto`는 타입이 충족할 계약이다. |
+| 저수준 | `T*` | 주소 취득과 역참조는 `unsafe:` 안에서 수행한다. |
+
+`i128/u128`, `f16/bf16`, 더 작은 부동소수점 형식은 현재 타입 목록에 없다.
+
 
 정수 타입은 `i8/u8/i16/u16/i32/u32/i64/u64`이다. 모두 고정폭이고 signed는
 2의 보수 표현을 사용한다. 리터럴은 부호까지 포함해 문맥 타입의 범위를 검사한다.
@@ -185,9 +251,14 @@ Debug/Release 또는 unsafe 여부에 따라 wrap으로 바꾸지 않는다.
 정수 간 변환은 항상 대상 범위를 검사한다. 실수에서 정수로 변환할 때에는
 소수 부분을 0 방향으로 버린 뒤 범위를 검사하며, NaN과 무한대는 오류다.
 정수에서 실수로 변환할 때에는 대상 IEEE 정밀도로 반올림하며 정밀도 손실이 가능하다.
-변환 입력은 정수 또는 실수이고 bool/포인터의 비트 재해석은 이 변환에 포함하지 않는다.
+정수 변환에는 `char`의 스칼라 값도 사용할 수 있다. 포인터의 비트 재해석은 수치 변환에 포함하지 않는다.
 
-## 4.0.1 문자열과 실수의 초기 구현
+## 4.0.1 문자·문자열과 실수
+
+`'가'`는 32비트 유니코드 스칼라 `char`, `"가"`는 `str`이다. 서로 암시적으로 변환하지 않는다.
+`char(44032)`와 `char("가")`는 같은 문자다. 서로게이트와 U+10FFFF를 넘는 값은 허용하지 않는다.
+문자 리터럴은 정확히 한 스칼라를 담는다. `\0`, `\n`, `\r`, `\t`, `\\`, `\"`를 지원하며
+문자에서는 `\'`도 쓸 수 있다. `"가"[0]`과 `chr(44032)`의 결과는 길이 1인 `str`이다.
 
 `str`은 유효한 UTF-8로 표현하는 immutable Unicode 문자열이다. `len(s)`,
 `s[index]`, `s[start:stop:step]`의 단위는 Unicode code point이며 음수 인덱스와
@@ -206,7 +277,7 @@ Debug/Release 또는 unsafe 여부에 따라 wrap으로 바꾸지 않는다.
 값은 보존한다. 문자열 결과를 만드는 연산은 새 값을 생성하며 컴파일러가 해제를
 삽입한다. GC·hidden RC는 사용하지 않는다. 현재 해제는 carrier 교체 또는 함수
 종료에서 수행하며, 일반적인 최종 사용 직후 해제까지 구현한 것은 아니다.
-문자열 보간·split/join·일반 iterable·문자열 필드를 가진 구조체는 아직 지원하지 않는다.
+문자열 필드는 일반 구조체와 제네릭 구조체에서 지원한다. 문자열 보간, `split`·`join`, 일반 iterable은 아직 지원하지 않는다.
 
 `f32`·`f64`는 IEEE 754 연산을 사용한다. 문맥이 있는 리터럴은 그 실수 타입으로
 직접 반올림하고 문맥 없는 실수는 `f64`를 사용한다. NaN·무한대·signed zero와
@@ -217,7 +288,7 @@ NaN이 피연산자에 있으면 `!=`는 True이고 나머지 비교는 False다
 비교는 bool을 반환한다. 연쇄 비교는 아직 지원하지 않는다.
 서로 다른 concrete 수 타입은 `i8(value)`·`u64(value)`·`f32(value)` 등으로 명시 변환한다.
 정수 리터럴은 실수 문맥에서 사용할 수 있으나 typed 변수의 암시적 widening은 없다.
-`print()`는 모든 정수 타입과 두 실수 타입, `str`을 출력한다.
+`print(value)`가 받는 타입과 명시적 변환은 9.1절에 정리한다.
 
 ## 4.0.2 정수 나눗셈과 비트 연산
 
@@ -240,6 +311,8 @@ signed `>>`는 부호를 유지하고 unsigned `>>`는 0으로 채운다.
 `+ -`, `* / // %`, 단항 `- ~`, 호출·인덱싱 순서다. 이항 연산은 왼쪽 결합이다.
 
 ---
+
+<a id="variants"></a>
 
 ## 4.0.3 enum, match와 Optional
 
@@ -297,12 +370,71 @@ match increment(None):
 Optional 전체를 받는다. `None` 값은 `x: auto = None`으로 저장하거나 `print(None)`으로
 출력할 수 있다. 기존 `-> None`은 반환값 없는 함수 표기를 유지하며 bare `return`을 쓴다.
 
-초기 enum payload/Optional은 원시 값·값 구조체·다른 enum·immutable `str`을 지원한다.
-직접/간접 recursive 값 layout과 Buffer payload는 진단한다. Buffer를 포함하는 일반
-합성 타입의 소유·변경 계약은 추후 메모리 설계 범위다. 기존 binding의 값을 보존하고,
-문자열 공유는 GC·hidden RC 없이 기존 carrier 해제 경로를 확장해 처리한다.
+enum payload와 Optional 내부 값은 원시 값·값 구조체·다른 enum·불변 `str`을 지원한다.
+`str` 필드가 있는 구조체도 사용할 수 있다. `Buffer`·`@resource`를 직접 담거나
+이들을 포함하는 구조체를 넣을 수 없다. 포인터, `Slice`, 크기가 무한한 재귀 값도 거부한다.
+일반 구조체의 필드로 허용되는 타입이 모든 컨테이너에서 허용되는 것은 아니다.
+
+## 4.0.4 배열, 슬라이스, 바이트 저장소
+
+- `Array[T, N]`의 길이는 음이 아닌 정수 리터럴이다. 원소로 수·`bool`·`char`·지원되는 값 구조체·중첩 배열을 쓴다. 빈 배열은 원소 문맥이 필요하다. 관리 자원과 포인터, enum, Optional 원소는 미지원이다.
+- `a[i]`는 음수 인덱스를 허용한다. `a[i] = x`는 배열의 논리적 값을 갱신한다. 범위를 확인할 수 없는 인덱스는 접근 전에 실행 중 검사한다.
+- `Slice[T]`는 `a[start:stop:step]`로 얻는 읽기 전용 뷰다. 경계 생략, 음수 항목, 역방향 순회를 지원한다. 간격 0은 오류다. 뷰를 만든 뒤 원본 바인딩을 갱신해도 이전 내용이 유지된다. 컴파일러는 그 값을 보존하기 위해 저장 공간을 만들 수 있다.
+- `Slice` 입력에서 빌린 뷰의 반환은 지원한다. 지역 배열이나 값으로 전달받은 배열을 가리키는 뷰는 함수 밖으로 반환할 수 없다.
+- `Buffer(n)`은 바이트 저장소를 만든다. 같은 저장소를 직접 바꿀 때의 제약과 `read`·`write`는 12절을 따른다.
+
+```taipan
+def main() -> None:
+    values: Array[i32, 3] = [10, 20, 30]
+    view: Slice[i32] = values[::-1]
+    values[2] = 99
+    print(view[0])    # 30
+    print(values[-1]) # 99
+```
+
+<a id="errors"></a>
+
+## 4.0.5 오류와 예외 처리
+
+**구현** · 호출자가 상황에 맞게 복구해야 한다면 실패를 값으로 반환할 수 있다.
+찾는 값이 없다는 사실만 필요하면 `Optional[T]`, 실패 이유가 필요하면
+데이터를 담는 열거형을 쓴다. 아래 `Outcome`은 프로그램이 정의한 타입이다.
+
+```taipan
+enum Outcome[T, E]:
+    Success(value: T)
+    Failure(reason: E)
+
+def checked_port(n: i64) -> Outcome[i64, str]:
+    if n < 1 or n > 65535:
+        return Outcome.Failure("invalid port")
+    return Outcome.Success(n)
+
+def main() -> None:
+    match checked_port(0):
+        case Outcome.Success(port):
+            print(port)
+        case Outcome.Failure(reason):
+            print(reason)  # invalid port
+```
+
+| 상황 | 현재 동작 |
+| --- | --- |
+| 컴파일 시 확인한 타입 오류, 정수 범위 초과, 무효한 상수 인덱스 등 | 소스 위치와 함께 컴파일을 거부한다. |
+| 확인하지 못한 정수 오버플로, 범위 밖 접근, 잘못된 동적 숫자 변환, 실패한 `assert` 등 | hosted 실행 중 오류로 종료한다. 이 경로에서 일반 반환처럼 RAII 정리가 실행된다고 가정할 수 없다. |
+| 사용자 정의 결과 열거형의 실패 variant | 일반 반환값이다. 호출자는 `match`로 분기하거나 값을 전달할 수 있다. |
+| 가져온 C++ 함수의 예외가 생성된 브리지까지 도달 | 브리지가 진단 후 프로세스를 중단한다. 예외가 Taipan 프레임을 통과하지 않는다. |
+
+`try/except/finally`, `raise`, 자동 오류 전파 연산자, 표준 `Result`는 구현하지 않았다.
+`match`의 빠진 분기에 대한 검사는 결과를 반드시 사용하라는 검사와 별개다.
+
+**검토** · 먼저 공통 결과 타입으로 반복되는 열거형 선언을 줄일 수 있는지 평가한다.
+전파를 간결하게 만드는 문법을 추가한다면 조기 반환과 동일하게 자식 합류와 정리가
+실행되어야 한다. 스택 풀기를 도입하려면 부분 초기화, 해제 중 재실패, FFI를
+넘는 전파, 프리스탠딩 환경의 비용을 먼저 정해야 한다.
 
 ---
+
 
 ## 4.1 정수 리터럴의 contextual typing
 
@@ -343,132 +475,98 @@ a + b
 
 ---
 
-# 5. Concrete data type: `struct`
+<a id="objects"></a>
 
-Taipan에는 class inheritance를 갖는 `class` 개념을 두지 않는다.
+# 5. 데이터와 객체 · `struct`
 
-구체적인 nominal data type은 `struct`로 표현한다.
+**구현** · 객체는 이름을 가진 구체 타입의 값이다. `struct`는 필드와 메서드를 함께
+정의한다. 런타임에 임의의 필드를 추가할 수 없다. `class`나 구현 상속을 두지 않는다.
+필드 순서에 맞춘 `Point(1, 2)`와 이름을 지정한 `Point(y=2, x=1)`을 지원한다.
 
-```python
-struct Vec2:
-    x: f32
-    y: f32
+```taipan
+proto Measured:
+    def value(self) -> i64
 
-    def length(self) -> f32:
-        ...
+@follows(Measured)
+struct Counter:
+    count: i64
+
+    def value(self) -> i64:
+        return self.count
+
+    def advance(self) -> None:
+        self.count = self.count + 1
+
+def main() -> None:
+    current: auto = Counter(count=3)
+    saved: auto = current
+    current.advance()
+    print(saved.value())    # 3
+    print(current.value())  # 4
 ```
 
-`struct`는 다음 특성을 갖는다.
+`self`가 있는 메서드는 인스턴스를 받는다. `self`가 없는 연관 함수는 타입으로 호출한다.
+컴파일러는 `self`나 필드를 변경하는 메서드를 추론하고 변경된 값을 호출한 곳에 반영한다.
+`saved`는 변경 전 값을 보존한다. 수신자의 변경과 인자의 변경이 겹쳐 갱신을 잃을 수 있으면 진단한다.
 
-- concrete nominal type
-- field를 가질 수 있음
-- method를 가질 수 있음
-- 실제 값을 생성할 수 있음
-- 정적 layout을 가짐
-- inheritance 없음
+일반 구조체와 제네릭 구조체 모두 `str`·`Buffer`·`@resource` 필드와 이를 담은 중첩 구조체를
+가질 수 있다. 필드의 핸들을 새 값으로 교체하는 것과 그 핸들이 가리키는 저장소에 쓰는 것은
+다르다. 후자에는 12절의 공유 접근 검사를 적용한다. 일반 `struct`의 표현이 외부 C 구조체와
+동일하다고 가정할 수 없다.
 
-물리적인 storage location은 `struct` 자체의 의미론이 아니다.
+<a id="closures"></a>
+
+## 5.1 함수 값, 람다와 클로저
+
+**구현** · 이름 있는 함수와 메서드를 직접 호출한다. `Task(calculate, 10, executor=pool)`에서
+`calculate`는 컴파일러가 직접 확인한 작업 대상이다. 일반 변수가 함수를 저장하거나,
+함수를 반환하거나, 함수 안에 다른 함수를 선언하는 기능은 없다.
+
+**검토** · 람다는 익명 함수를 쓰는 표현식이고, 클로저는 호출에 필요한 외부 바인딩을
+함께 보존하는 값이다. 짧은 함수 표기와 캡처 수명은 별도 문제다.
+
+| 사용 사례 | 구현 전에 정할 계약 |
+| --- | --- |
+| 외부 변수를 쓰지 않는 간단한 변환 | 기대 타입에서 매개변수와 결과를 추론하는 범위, 호출 가능한 타입 표기 |
+| 함수 안에서만 쓰는 읽기 캡처 | 생성 시점의 논리적 값 보존, 마지막 사용까지의 읽기 제약, 동적 할당 회피 |
+| 외부 값을 변경하는 캡처 | 별칭과의 충돌 검사, 반복·동시 호출 가능 여부 |
+| 클로저를 반환하거나 다른 작업에 전달 | 환경의 소유권과 해제, 작업 합류 전 접근 제한, 스레드 간 공유 가능성 |
+
+캡처가 없는 호출부터 검증하고, 호출 범위를 벗어나지 않는 읽기 캡처로 넓히는 순서를
+검토한다. Python식 표기, 변경 캡처, 외부로 나가는 환경의 표현은 미확정이다.
+수명을 증명하지 못한 환경에 GC나 숨은 참조 카운팅을 추가하는 방식은 허용하지 않는다.
 
 ---
 
-# 6. Protocol system: `proto`
+# 6. 동작 계약 · `proto`
 
-`proto`는 타입이 제공해야 하는 능력 또는 계약을 표현한다.
+**구현** · `proto`에는 5절의 `Measured`처럼 본문과 콜론 없이 메서드 또는
+연관 함수의 시그니처를 쓴다. 필드의 존재나 물리적인 배치를 요구하지 않는다.
+`Self`는 구현하는 구체 타입을 가리킨다. `proto`는 제네릭 제약으로 쓸 수 있지만
+직접 인스턴스화할 수 없다. 기본 호출 대상은 컴파일 시 결정한다.
 
-Rust의 `trait`, Swift의 `protocol`과 유사한 역할을 한다.
-
-```python
-proto Addable[Rhs]:
-    type Output
-
-    def add(self, rhs: Rhs) -> Output
-```
-
-`proto` 자체는 concrete data type이 아니다.
-
-따라서:
-
-- storage layout을 갖지 않는다.
-- 직접 instantiate할 수 없다.
-- generic constraint로 사용된다.
-- required method를 선언할 수 있다.
-- associated type을 가질 수 있다.
-- 향후 associated constant를 가질 수 있다.
-- default method를 지원할 수 있다.
-
-기본적인 proto dispatch는 compile-time static dispatch다.
-
-런타임 dynamic dispatch가 필요하면 향후 별도의 `dyn` 또는 existential mechanism으로 정의한다.
-
-`proto` 자체가 자동으로 vtable 기반 타입을 의미하지 않는다.
+**검토** · 속성 요구사항, 연관 타입·상수, 기본 메서드 구현과 런타임 동적 디스패치는
+현재 지원 범위 밖이다. 이들의 표기나 ABI는 정하지 않았다.
 
 ---
 
-# 7. Proto conformance: `@follows`
+# 7. 프로토콜 준수 · `@follows`
 
-타입이 proto를 만족한다는 사실은 declaration attribute로 선언한다.
+**구현** · 구조체 선언에 `@follows(Measured)`를 붙인다. 여러 계약은 `@follows(P, Q)`,
+제네릭 계약은 `@follows(Addable[Point])`처럼 쓴다. 준수 선언의 인자는 소괄호,
+타입 인자는 대괄호로 감싼다.
 
-인자는 소괄호로 감싼다. 여러 proto는 `@follows(P, Q)`로 나열한다.
-Generic 인자를 나타내는 대괄호는 그대로 유지한다.
+컴파일러는 이름, 수신자 유무, 매개변수와 반환 타입을 검사한다. 매개변수 이름은 달라도 된다.
+추가 메서드는 허용하고 누락·불일치·중복 준수는 진단한다. 구현이나 데이터를 복사하지 않는다.
+준수 관계는 구체 타입과 프로토콜 사이의 별도 의미 정보로 기록한다.
 
-```python
-@follows(Addable[Vec2])
-struct Vec2:
-    x: f32
-    y: f32
+## 7.1 프로토콜 간 요구사항
 
-    type Output = Vec2
-
-    def add(self, rhs: Vec2) -> Vec2:
-        ...
-```
-
-`@follows`는 inheritance가 아니다.
-
-데이터나 구현을 상속하지 않는다.
-
-의미는 다음과 같다.
-
-> 이 타입은 지정된 proto의 계약을 만족한다고 선언한다.
-
-Semantic analyzer는 conformance를 검증한다.
-
-내부적으로 conformance 관계는 concrete type 자체의 부모 관계가 아니라 별도의 semantic relation으로 다룬다.
-
-개념적으로:
-
-```cpp
-struct ProtoConformance {
-    TypeId type;
-    ProtoId proto;
-};
-```
-
-와 같은 관계다.
+**검토** · 예를 들어 순서 비교 계약에서 동등성 비교 계약까지 요구하는 기능이다.
+현재 `proto` 선언에 `@follows`를 붙이면 진단한다. 구체 구조체가 두 계약을 직접 선언할 수 있다.
 
 ---
 
-## 7.1 Proto refinement
-
-Proto 역시 다른 proto를 요구할 수 있다.
-
-```python
-proto Eq:
-    def eq(self, other: Self) -> bool
-
-
-@follows(Eq)
-proto Ord:
-    def compare(self, other: Self) -> Ordering
-```
-
-이는:
-
-> `Ord`를 만족하는 타입은 `Eq` 역시 만족해야 한다.
-
-는 의미다.
-
----
 
 # 8. Generics
 
@@ -521,8 +619,8 @@ T에 연산자 구현을 자동 연결하는 규칙은 아직 없으므로 `a.ad
 
 제네릭은 타입 인자를 받는 기능이며 별도의 소유·복사 규칙을 만들지 않는다. 기본 읽기
 binding, 실제 변경의 추론, 이전 논리적 값 보존과 충돌 검사를 동일하게 적용한다.
-예를 들어 `identity[str]`은 기존 문자열 공유·해제를 사용한다. 기존 메모리 계획이
-지원하지 않는 자원 필드를 `Pair[str]`처럼 인스턴스화하는 경우에는 진단한다.
+예를 들어 `identity[str]`과 `Pair[str]`은 일반 문자열과 같은 공유·해제 규칙을 따른다.
+구체 타입이 해당 컨테이너의 원소·필드 제약을 어기면 인스턴스화 시 진단한다.
 새로운 Copy/NonCopy proto나 GC·RC fallback을 요구하지 않는다.
 
 실제 사용한 구체 인스턴스만 재사용 가능한 코드로 생성한다. 런타임 boxing이나
@@ -534,6 +632,10 @@ dynamic dispatch를 도입하지 않는다. 메서드는 소유 구조체의 타
 ---
 
 # 9. `comptime`
+
+**방향** · 일반 Taipan 코드를 컴파일 시점에 평가하는 기능을 목표로 한다.
+현재 Stage 0는 상수 검사와 제네릭 구체화를 지원한다. 사용자가 `comptime` 블록이나
+함수를 선언해 실행할 수는 없다.
 
 Taipan의 compile-time metaprogramming은 `comptime`을 중심으로 통합한다.
 
@@ -577,148 +679,99 @@ enum class EvaluationStage {
 
 ---
 
-# 10. Attributes
+<a id="builtins"></a>
 
-Taipan에는 Python의 decorator 개념이 존재하지 않는다.
+## 9.1 내장 함수와 매크로
 
-`@` 문법은 Taipan 고유의 declaration attribute syntax다.
+**구현** · 아래 호출에는 import가 필요 없다. 이름과 인자의 정적 타입을 검사한다.
+같은 이름을 가진 사용자 함수나 구조체가 있으면 기존 이름 해석 규칙이 우선한다.
 
-```python
-@attribute
-def foo():
-    ...
-```
+| 호출 | 인자와 결과 |
+| --- | --- |
+| `print(x)`, `Print(x)` | 정수·실수·`bool`·`char`·`str`·`None` 중 하나를 출력한다. 반환값은 없다. |
+| `assert(condition)` | `bool`을 받아 거짓이면 실행을 실패로 끝낸다. |
+| `range(...)` | `for` 전용이다. 3.1절의 한두 개 또는 세 개의 정수 인자를 받는다. |
+| `len(x)` | `str`의 스칼라 수, `Array`·`Slice`의 원소 수, `Buffer`의 바이트 수를 `i64`로 반환한다. |
+| `abs(x)` | 같은 수 타입의 절댓값이다. 부호 있는 정수 최솟값에는 오버플로가 발생한다. |
+| `min`, `max` | 동일 타입의 수 또는 문자 두 개 이상, 혹은 해당 원소의 배열·슬라이스 하나를 받는다. 빈 입력 시퀀스는 오류다. |
+| `sum(xs, start=…)` | 수 배열·슬라이스를 순서대로 더한다. 원소 타입을 유지한다. 시작값을 생략하면 0이다. |
+| `all(xs)`, `any(xs)` | 수·문자·논리값 배열·슬라이스를 검사한다. 빈 입력에서는 각각 `True`, `False`다. |
+| `bool(x)` | 수, 논리값, 문자, `None`, 문자열, 배열, 슬라이스, 버퍼를 명시적으로 판정한다. `bool()`은 `False`다. |
+| `int(x)`, `int(text, base=…)` | `i64`로 변환한다. 문자열의 기본 진법은 10, 지정 가능한 값은 2–36과 접두사 판별용 0이다. |
+| `float(x)` | 수·논리값·십진 문자열 등을 `f64`로 변환한다. `int()`와 `float()`은 각 타입의 0이다. |
+| `i8(x)` … `u64(x)`, `f32(x)`, `f64(x)` | 4절의 명시적 수치 변환이다. |
+| `char(x)`, `str(ch)` | 스칼라 값이나 한 글자 문자열에서 문자를 만들고, 문자에서 문자열을 만든다. |
+| `ord(x)`, `chr(n)` | 문자 또는 한 스칼라 문자열에서 `i64`를 얻고, 정수에서 한 스칼라 문자열을 만든다. |
+| `Buffer(n)` | 0으로 채운 바이트 저장소를 만든다. |
 
-또는:
+`int("ff", base=16)`은 255, `float("1_000.5")`는 1000.5다. 잘못된 입력을 정적으로 확인하면
+컴파일 시 진단하고 동적 입력이면 실행 중 오류가 된다. `int`는 임의 정밀도 정수가 아니다.
+일반 iterable, 가변 인자 출력, `key=` 콜백, 사용자 정의 변환 훅은 아직 제공하지 않는다.
 
-```python
-@attribute(arguments)
-struct Foo:
-    ...
-```
-
-Attribute는 선언에 정적인 의미, 제약 또는 compiler metadata를 부여한다.
-
-예:
-
-```python
-@follows(Serializable)
-struct Packet:
-    ...
-```
-
-```python
-@no_alloc
-def realtime_callback():
-    ...
-```
-
-```python
-@inline
-def hot_path():
-    ...
-```
-
-잠재적으로:
-
-```python
-@extern("C")
-def malloc(size: usize) -> ptr[void]:
-    ...
-```
-
-가능한 의미:
-
-- `follows` → type/proto system
-- `no_alloc` → memory/effect system
-- `inline` → optimizer/backend hint
-- `extern` → FFI/ABI system
-
-Syntax layer는 attribute를 일반적인 형태로 파싱한다.
-
-특정 attribute의 의미는 Semantic 단계 이후에서 해석한다.
-
-즉 Parser에 `follows`, `no_alloc`, `inline` 각각의 전용 문법을 만들지 않는다.
-
-개념적 AST:
-
-```cpp
-struct AstAttribute {
-    std::string name;
-    std::vector<AstExprId> arguments;
-    Span span;
-};
-```
+**방향** · 타입 검사나 컴파일러의 직접 지원이 필요한 연산을 내장 기능으로 두고
+일반 함수로 표현할 수 있는 기능은 표준 라이브러리에 두는 기준을 검토한다.
+Taipan 소스에서 사용자 매크로를 정의하거나 토큰을 치환하는 기능은 없다.
+C 헤더의 일부 정수 리터럴 매크로를 상수로 가져오는 기능은 17절의 FFI에 속한다.
 
 ---
 
-# 11. Access contracts
+# 10. 선언 속성 · attributes
 
-Taipan은 값 또는 객체에 대한 접근 계약을 소수의 primitive로 표현한다.
+**구현** · `@`는 선언의 의미와 제약을 지정한다. 함수 객체를 받아 대체하는
+Python 데코레이터처럼 실행되지 않는다.
 
-현재 설계 후보는 다음 세 가지이며 이 세 역할 자체는 유지한다.
+| 표기 | 대상과 효과 |
+| --- | --- |
+| `@follows(P)` | 구조체의 프로토콜 준수 검사 |
+| `@test` | 인자가 없고 `None`을 반환하는 최상위 테스트 함수 |
+| `@no_alloc` | 함수의 할당 가능성 검사 또는 외부 선언의 신뢰 계약 |
+| `@extern("C")` | 본문이 없는 외부 C ABI 함수 선언 |
+| `@resource(release)` | 외부 자원을 감싼 구조체의 해제 함수 지정 |
+| `@reads(p)`, `@writes(p)`, `@read_write(p)`, `@noescape(p)` | 외부 함수의 인자별 접근·보존 계약 |
 
-```text
-let
-inout
-sink
-```
-
-## `let`
-
-읽기 전용 접근.
-
-일반적인 함수 입력의 기본 접근 방식이 될 가능성이 높다.
-
-## `inout`
-
-일시적이고 exclusive한 mutable access.
-
-```python
-def advance(inout iter: Iterator):
-    ...
-```
-
-## `sink`
-
-ownership transfer.
-
-호출 대상이 해당 값의 소유권을 넘겨받음을 의미한다.
-
-```python
-def consume(sink value: Buffer):
-    ...
-```
-
-### 아직 확정하지 않은 부분
-
-다음은 아직 최종 명세가 아니다.
-
-- call site에 `sink x`를 명시해야 하는가
-- call site에 `inout x`를 명시해야 하는가
-- 기본 매개변수에서 `let`을 생략할 것인가
-
-이 항목은 별도 결정 전까지 compiler가 임의로 의미론을 고정해서는 안 된다.
+파서는 속성 문법을 읽고 의미 분석에서 지원 대상과 인자를 검사한다.
+사용자 정의 속성의 구현 API와 최적화 힌트의 표기는 미확정이다.
 
 ---
 
-# 12. Assignment semantics
 
-Non-Copy 값의 직접 이름 대입은 읽기 참조와 이전 값 보존을 따른다.
+# 11. 접근 계약
 
-```python
-b: Buffer = a
+**구현** · 일반 함수에서는 본문과 호출 관계를 보고 읽기와 변경을 추론한다.
+외부 함수처럼 본문을 볼 수 없는 경우에는 17절의 계약이 필요할 수 있다.
+
+**검토** · 읽기, 일시적인 배타적 변경, 소유권 이전의 세 역할을 구분한다.
+`let`·`inout`·`sink`는 논의에 쓰는 후보 이름이다. 이 표기를 선언부나 호출부에
+요구할지, 추론만으로 충분할지는 정하지 않았다.
+
+---
+
+<a id="bindings"></a>
+
+# 12. 대입과 변경
+
+**구현** · 초기화하면 바인딩은 논리적 값을 가리킨다. 재대입 또는 변경이 있는
+바인딩만 변경 가능하다고 추론한다. 초기 값이 같았다는 사실만으로 이후의 독립적인
+재대입을 금지하지 않는다. 충돌은 **같은 저장소에서 살아 있는 접근**을 기준으로 검사한다.
+
+```taipan
+def main() -> None:
+    a: auto = Buffer(1)
+    a.write(0, 7)
+    b: auto = a
+    a = Buffer(1)
+    a.write(0, 9)
+    print(b.read(0))  # 7
+    print(a.read(0))  # 9
 ```
 
-이는 payload를 복사하거나 `a`를 무효화하지 않는다. `b`는 대입 시점의
-객체를 읽는 참조다. `a`를 새 객체로 재대입해도 `b`는 이전 객체를 유지한다.
-컴파일러는 이전 객체가 살아 있는 참조보다 먼저 해제되지 않도록 한다.
+`b: auto = a`는 바이트를 복제하지 않는다. `b`는 그때의 저장소를 읽는 참조다.
+`a = Buffer(1)`을 지우면 `a.write(0, 9)`가 아직 `b`로 읽을 저장소를 바꾸므로
+컴파일 오류가 된다. 마지막 읽기가 끝나고 다른 충돌이 없다면 원본을 변경할 수 있다.
+읽기 참조를 통해 같은 저장소를 직접 변경할 수는 없다.
+컴파일러는 참조가 살아 있는 동안 원래 값을 유지하며 GC·숨은 RC·암묵적 payload 복제로
+제자리 변경의 충돌을 피하지 않는다.
 
-`b`를 통해 해당 객체를 변경할 수 없다. 원본을 통한 제자리 변경도 이후에
-읽을 참조와 충돌하면 컴파일 오류다. 참조의 마지막 읽기 이후에는 다른
-충돌이 없는 원본 변경을 허용한다. 별개의 객체에 대한 변경은 제한하지 않는다.
-참조 바인딩 자체를 새 객체로 재대입하는 것은 해당 객체의 변경과 구분한다.
-암묵적 payload 복제, copy-on-write, GC, hidden RC로 충돌을 회피하지 않는다.
 
 첫 구현 타입은 바이트 저장소 `Buffer`다. `Buffer(size: i64)`는 음이 아닌
 크기의 0으로 초기화된 저장소를 생성한다. `read(index: i64) -> u32`,
@@ -736,58 +789,26 @@ view와 ownership consumption 계약은 별도의 후속 구현이 필요하다.
 
 ---
 
-# 13. Lifetime model
+# 13. 수명과 반환값
 
-Taipan은 Rust의 `'a`와 같은 lifetime parameter syntax를 그대로 복제하지 않는 방향을 선호한다.
+**구현** · 함수가 새로 만든 자원을 반환하면 호출자가 이후의 정리를 맡는다.
+입력에서 빌려 반환하면 어떤 인자와 필드가 결과를 지탱하는지 추론한다.
+여러 경로에서 기원이 달라지면 가능한 기원을 함께 고려한다. 예를 들어
+`Slice[T]`를 반환할 때는 뷰를 통해 읽을 수 있는 저장소가 호출 후에도 살아 있어야 한다.
 
-대신 반환값 등의 lifetime dependency가 어떤 입력에서 유래하는지를 명시하는 named lifetime anchor 모델을 검토한다.
-
-예:
-
-```python
-def first(self: list[T]) -> let T:
-    ...
-```
-
-입력이 하나라면 dependency source 생략 가능.
-
-입력이 여러 개라면 향후 다음과 같은 문법을 고려한다.
-
-```python
--> let T from a
-```
-
-또는:
-
-```python
--> let T from a, b
-```
-
-정확한 문법은 아직 확정하지 않는다.
-
-하지만 compiler architecture에는 lifetime dependency를 표현할 semantic slot이 처음부터 존재해야 한다.
+**검토** · 추론으로 표현할 수 없는 사용자 정의 뷰에 대해 입력과 결과의 수명 관계를
+명시할 방법을 검토한다. `let`이나 `from`을 조합한 수명 표기는 확정하지 않았다.
 
 ---
 
-# 14. Recursive types와 indirection
+# 14. 재귀 타입과 간접 참조
 
-재귀적 타입은 compiler가 필요한 indirection을 자동으로 계획할 수 있다.
+**구현** · 자기 자신을 직접 또는 간접적으로 무한히 포함하는 값 레이아웃을 거부한다.
+재귀 필드를 `Optional[Node]`로 감싸는 것만으로 저장 크기 문제가 해결되지 않는다.
 
-예:
-
-```python
-struct Node:
-    value: i32
-    next: Node?
-```
-
-무한 크기의 inline layout이 불가능하다면 compiler가 의미론적으로 안전한 indirection을 선택할 수 있다.
-
-중요:
-
-- indirection은 반드시 heap allocation을 의미하지 않는다.
-- physical placement는 compiler memory planner가 결정한다.
-- 사용자는 Hiss 또는 compiler diagnostics를 통해 memory plan을 관찰할 수 있어야 한다.
+**검토** · 유한한 표현을 위해 컴파일러가 간접 참조를 선택하는 방안이 있다.
+저장소의 위치, 순환 구조의 소유권, 할당 금지 함수에서의 처리와 해제 순서를 정해야 한다.
+간접 참조가 곧 힙 할당을 의미하지는 않는다.
 
 ---
 
@@ -847,29 +868,22 @@ str/Buffer 같은 관리 자원의 직접 주소, pointer를 포함하는 구조
 
 # 16. `@no_alloc`
 
-`@no_alloc`은 `unsafe`와 완전히 다른 개념이다.
+**구현** · 이 속성이 있는 함수가 직접 또는 호출을 통해 할당할 수 있다고 판단되면
+컴파일러가 진단한다. `unsafe:` 안에서도 제약이 유지된다. 외부 선언에 붙이면
+바인딩 작성자가 보증하는 계약이다. `Buffer`와 실행기 생성, `str(char)`,
+문자열에서 실수로의 변환은 할당 가능성이 있는 연산이다.
 
-```python
+```taipan
 @no_alloc
-def realtime_tick():
-    ...
+def twice(value: i64) -> i64:
+    return value * 2
+
+def main() -> None:
+    print(twice(21))  # 42
 ```
 
-의 의미는 해당 함수 또는 영역에서 compiler의 memory plan이 allocation을 요구해서는 안 된다는 것이다.
-
-즉:
-
-```text
-unsafe
-= safety proof responsibility 변경
-
-@no_alloc
-= 허용되는 memory plan 제한
-```
-
-이다.
-
-실시간 코드, kernel code, embedded code 등에 사용한다.
+이 검사는 할당에 관한 제약이다. 무한 대기나 정수 오버플로가 없다는 보장,
+특정 시간 안에 처리를 마친다는 보장은 별도의 문제다.
 
 ---
 
@@ -893,9 +907,13 @@ C++ ABI 전체를 언어 차원에서 직접 복제하는 것은 초기 목표�
 초기 구현은 `import c "header.h" as lib`, `import cpp "header.hpp" as lib`와
 본문 없는 `@extern("C")` 함수 선언을 사용한다. 외부 함수 호출은 모두 `unsafe:`가
 필요하다. Clang importer/bridge는 별도 실행 파일이며 frontend는 의존하지 않는다.
-현재 지원 범위·문자열 literal 변환·C++ 예외 경계·메모리 책임과 미지원 선언은
-[interop.md](interop.md)에 기록한다. C struct 값 ABI와 일반 C++ API 전체가
-이미 구현되었다는 뜻은 아니다.
+Clang이 해석한 정수·실수·논리값·포인터와 반환값 없음의 표현을 사용한다.
+C의 `char`는 Taipan의 32비트 `char`와 다르다. 헤더에서 정수 리터럴로 표현한
+일부 객체형 매크로와 열거 상수는 가져올 수 있다. 함수형 매크로에는 어댑터가 필요하다.
+C++은 오버로드되지 않은 자유 함수와 네임스페이스를 우선 지원한다. 이름 장식과
+C++ 호출 규약은 Clang이 처리한다. 생성된 브리지의 예외 경계는 4.0.5절을 따른다.
+구조체 값 ABI, C++ 생성자·멤버·템플릿·STL 값과 함수 포인터는 미지원이다.
+자세한 헤더·링커 사용법은 [interop.md](interop.md)에 있다.
 
 ## 외부 자원 계약
 
@@ -934,7 +952,8 @@ Taipan에는 Java, Go, Python과 같은 managed runtime이 존재하지 않는�
 - allocator integration
 - optional task scheduling and I/O wake-up support
 
-Memory safety는 runtime에 의존해서는 안 된다.
+소유권과 수명은 컴파일러에서 검증한다. 인덱스나 정수 범위처럼 입력에 따라
+달라지는 조건은 필요한 경우 런타임에 검사한다.
 
 Freestanding target에서는 hosted runtime, libc 등을 거의 또는 완전히 제거할 수 있어야 한다.
 
@@ -950,18 +969,13 @@ std/
 
 ---
 
-## 18.1 Async, tasks 및 실행 정책 — 합의된 설계 방향
+<a id="tasks"></a>
 
-이 절은 구현된 부분과 향후 설계를 함께 기록한다. 현재 지원 범위는
-[Executor/Task 구현 문서](executors.md)를 따르며, 전체 async 문법이 구현된 것은 아니다.
-비동기, 동시성, OS 멀티스레딩, 실제 병렬 실행을 구분한다.
-기본 표면 문법은 `async def`, `await`, `Task` 호출 형태로 확정했다.
-실행기 객체를 먼저 생성하고 `Task(calculate, 10, executor=pool)`로 전달하는
-방향을 채택한다. 작업 시작 표기는 앞서 선택했던 `spawn calculate(10)`을 대체한다.
-`Task`에는 실행할 함수와 인자를 따로 전달한다. `calculate(10)`을 먼저 실행한
-결과를 넘기는 형태가 아니다. 실행 방식과 worker 수는 공유 실행기에 설정한다.
-아래 형태는 초기 hosted 구현에서 지원한다. 실행기 이름은 `Executor`, 초기 정책은
-`local`·`pool`·`thread`이며, 기본값·상속과 고급 설정의 세부 API는 미확정이다.
+## 18.1 작업, 실행기, 비동기
+
+**구현** · `std.concurrent`에서 `Task`와 `Executor`를 가져온다.
+`Task`에는 함수와 인자를 따로 전달하고 실행 방식과 스레드 수는 공유 실행기에서 정한다.
+아래 두 작업은 첫 대기 전에 모두 제출된다. 어느 쪽이 먼저 끝나도 100, 400 순서로 출력한다.
 
 ```python
 from std.concurrent import Task, Executor
@@ -978,12 +992,23 @@ def main() -> None:
 ```
 
 두 작업은 같은 실행기를 공유하며 제출할 때마다 새 pool을 만들지 않는다.
-`Task`와 `Executor`는 `std.concurrent`에서 명시적으로 가져온다.
 `job.join()`은 해당 작업이 완료될 때까지 동기적으로 기다리고 함수의 스칼라
 반환값을 돌려준다. 함수가 `None`을 반환하면 문장으로 호출한다.
 같은 핸들은 실행 경로마다 한 번만 명시적으로 합류할 수 있다. 합류한 작업의
 읽기 제약은 그 시점에 끝난다. 다른 작업이 읽는 값에는 해당 제약이 유지된다.
-현재 구현은 명시적으로 합류하지 않은 작업을 스코프 종료 시 기다리고 결과를 버린다.
+명시적으로 합류하지 않은 작업은 스코프를 나갈 때 기다리고 결과를 버린다.
+스코프를 나가는 경로가 하나라도 이 대기에 의존하면 `taipanc`가 작업을 생성한 곳에
+**경고**를 출력한다. 단독 `Task(...)` 문장도 해당한다. 20절에 판정 예시를 둔다.
+
+| 실행기 | 실행 위치 | 인자 |
+| --- | --- | --- |
+| `Executor(mode="local")` | 제출한 스레드가 합류 시 대기열을 처리한다. | `workers`를 받지 않는다. |
+| `Executor(mode="pool", workers=2)` | 고정된 수의 OS 스레드를 공유한다. | 양의 정수 `workers`가 필요하다. |
+| `Executor(mode="thread")` | 작업마다 전용 OS 스레드를 만든다. | `workers`를 받지 않는다. |
+
+작업 대상은 직접 지정한 일반 비제네릭 함수다. 핸들은 새 지역 `auto` 바인딩에 둔다.
+다른 바인딩으로의 복사, 재대입, 매개변수 전달, 반환, 구조체 필드 저장은 지원하지 않는다.
+`join()`에 인자를 넣을 수 없다. 관리 자원 반환과 변경 가능한 캡처도 지원하지 않는다.
 worker 수는 실행기의 처리 용량이며 작업 개수나 함수의 자동 분할을 뜻하지 않는다.
 현재 [hosted Executor/Task 구현](executors.md)은 일반 함수의 스칼라 인자와
 `Buffer`, `str`, 이들로 구성한 중첩 구조체의 읽기 공유를 지원한다.
@@ -991,6 +1016,11 @@ worker 수는 실행기의 처리 용량이며 작업 개수나 함수의 자동
 부모가 새 값으로 재대입하면 자식이 참조하는 이전 값은 합류까지 유지한다.
 외부 자원의 스레드 안전성은 `@resource`만으로 판단할 수 없어 캡처를 허용하지 않는다.
 [플랫폼용 실행기 코어](task-executor.md)도 유지한다. async 프레임 생성·중단·재개는 미구현이다.
+
+### 비동기 실행에 대한 설계 방향
+
+**방향** · `async def`와 `await`의 표기는 채택했지만 아직 실행할 수 없다.
+작업을 시작할 때는 `Task`를 쓴다. 초기의 `spawn` 표기는 채택하지 않았다.
 
 - `async`는 함수가 실행 도중 중단·재개될 수 있음을 표현한다.
   async 함수 호출 자체가 독립 task나 OS 스레드를 생성한다는 뜻은 아니다.
@@ -1063,39 +1093,18 @@ worker를 막는 join만으로 구현하지 않고 중단·재개 경로와 연�
 
 ---
 
-# 19. Toolchain
+# 19. 툴체인과 컴파일 대상
 
-저수준 compiler driver:
+## 19.1 Hiss와 taipanc
 
-```text
-taipanc
-```
+**구현** · `taipanc`는 단일 진입 소스의 모듈을 해석하고 검사·코드 생성·링크를 수행한다.
+`hiss`는 Go로 작성한 툴체인으로 `build`, `run`, `check`, `explain`, `test`, `fmt`, `lint`를 제공한다.
+`hiss explain`과 `taipanc --explain-memory`로 메모리 계획과 작업 합류 지점을 확인할 수 있다.
+Hiss는 독립 진입 파일의 빌드와 테스트를 병렬로 실행하고 입력이 같은 실행 파일을 재사용한다.
+컴파일러 내부 분석의 병렬화와 ThinLTO는 별도의 기능이다.
 
-통합 toolchain/package manager:
-
-```text
-hiss
-```
-
-Hiss의 목표:
-
-```text
-hiss build
-hiss run
-hiss test
-hiss check
-hiss fmt
-hiss doc
-hiss add
-hiss remove
-hiss update
-```
-
-## 19.1 Initial Hiss scope
-
-Hiss는 Go로 작성한다. 초기 명령은 `build`, `run`, `check`, `test`, `fmt`, `lint`다.
-`explain`은 메모리 관리와 분석이 성숙한 뒤 추가한다. 패키지 관리 명령은 향후
-Velocity의 다운로드·설치·동시 실행 기술을 참고해서 설계한다.
+**방향** · 프로젝트 정의와 패키지 관리, `doc`, `add`, `remove`, `update`, `install`,
+`uninstall` 등은 향후 범위다. 패키지 다운로드와 설치에는 Velocity의 동시 실행 설계를 참고한다.
 
 초기 테스트는 인자 없는 최상위 `None` 반환 함수에 `@test` attribute를 붙인다.
 
@@ -1115,20 +1124,62 @@ Hiss는 테스트를 별도 프로세스에서 실행하고 성공·실패를 �
 지역 변수와 매개변수를 경고하고, `_`로 시작하는 이름은 의도적인 미사용으로 본다.
 이 도구 규칙을 새로운 ownership 또는 mutability 규칙으로 해석하지 않는다.
 
-추가적으로 Taipan 특화 기능을 제공할 수 있다.
+<a id="targets"></a>
 
-- memory plan inspection
-- allocation reporting
-- lifetime/escape diagnostics
-- ABI inspection
-- C/Rust/C++ binding generation
-- structured compiler diagnostics
+## 19.2 네이티브 빌드와 크로스 컴파일
+
+**구현** · 현재 LLVM의 기본 타깃 트리플로 코드를 생성한다. 내장 LLD의 실행 파일
+링크 경로는 Linux x86-64용이다. `taipanc app.tp`는 기본적으로 원본 옆에 `app`을 만들며
+`-o`로 경로를 바꿀 수 있다.
+
+| 명령 | 결과 |
+| --- | --- |
+| `taipanc --check app.tp` | 소스와 메모리 규칙을 검사하고 출력 파일을 만들지 않는다. |
+| `taipanc --emit-llvm app.tp` | LLVM IR을 출력한다. 타깃과 데이터 배치 정보가 들어 있다. |
+| `taipanc --emit-object app.tp -o app.o` | 기본 타깃의 목적 파일을 만든다. ThinLTO를 선택하면 비트코드를 사용한다. |
+| `taipanc app.tp -o app` | 런타임과 필요한 네이티브 라이브러리를 링크한다. |
+
+타깃 CPU·운영체제·ABI를 바꾸는 **크로스 컴파일**과 호스트 런타임 의존성을
+줄이는 **프리스탠딩**은 서로 독립적이다. 같은 CPU와 OS에서도 프리스탠딩 실행 파일을
+만들 수 있다. LLVM IR이나 목적 파일을 출력한 사실만으로 다른 플랫폼에서 실행할 수는 없다.
+현재 임의의 타깃과 sysroot를 지정하는 크로스 컴파일 인터페이스는 없다.
+
+**검토** · 다음 항목을 같은 타깃 기준으로 맞춰야 한다.
+
+1. 컴파일러와 Hiss가 CPU·OS·ABI, 지원 기능과 sysroot를 공유하고 캐시를 타깃별로 분리한다.
+2. LLVM 데이터 배치와 Clang 헤더 해석에서 포인터 폭, 정렬, C 정수 폭과 호출 규약을 일치시킨다.
+3. 타깃용 시작 코드, 런타임, 링커와 라이브러리를 선택한다. 스레드나 할당 기능이 없으면 해당 기능을 요구하는 코드를 진단한다. 호스트 라이브러리를 대신 연결하지 않는다.
+4. 목적 파일의 아키텍처 검사, 최종 링크, 에뮬레이터 실행, 실기기 실행을 구분해 검증한다.
+
+첫 추가 타깃, 옵션 표기와 도구 체인의 배포 방식은 미확정이다.
 
 ---
 
 # 20. Compiler diagnostics
 
-Taipan compiler는 오류를 단순히 거부하는 도구가 아니라 이유를 설명해야 한다.
+컴파일러는 원인과 수정 방향을 함께 알린다. 안전을 보장할 수 없는 접근은 오류로
+거부한다. 안전하게 처리할 수 있지만 대기 비용을 놓치기 쉬운 동작은 경고로 알린다.
+
+## 20.1 자동 합류 경고
+
+`libmemprove`가 제어 흐름을 따라 각 작업이 합류 전인지 확인한다.
+`taipanc`는 정리 지점에 아직 합류하지 않은 경로가 있으면 `Task(...)` 생성 위치의
+파일명·행·열과 `warning:`을 표준 오류에 출력한다. `--check`에서도 동작한다.
+작업이 실제로 오래 걸릴지 예측하는 경고는 아니다. 대기 시간은 0일 수도 있다.
+
+| 제어 흐름 | 판정 |
+| --- | --- |
+| 모든 경로에서 명시적으로 한 번 합류 | 경고 없음. 스코프 정리 때 다시 합류하지 않는다. |
+| 일부 분기만 합류하거나 조기 `return`으로 합류를 건너뜀 | 해당 생성 위치에 한 번 경고하고 남은 경로에서 자동 합류한다. |
+| 작업 핸들을 저장하지 않거나 반복문 본문에서 자동 합류 | 생성 위치마다 한 번 경고한다. 반복마다 작업 완료를 기다리므로 병렬성이 줄어들 수 있다. |
+| 같은 경로에서 두 번째 `join()`을 시도 | 컴파일 오류다. |
+| 합류 전에 자식이 읽는 저장소를 변경 | 컴파일 오류다. 자동 합류는 이미 발생할 수 있는 데이터 레이스를 막지 못한다. |
+
+경고는 빌드를 실패시키지 않는다. 대기 시점을 직접 고르려면 `job: auto = Task(...)`로
+핸들을 보관하고 모든 종료 경로에서 `job.join()`을 호출한다. 여러 작업을 겹쳐 실행하려면
+먼저 제출을 끝낸 뒤 필요한 순서로 합류한다. 실행기 생성만으로는 이 경고가 발생하지 않는다.
+
+## 20.2 진단 정보
 
 진단은 다음 정보를 가능한 한 제공한다.
 
@@ -1165,7 +1216,7 @@ Type Checking
   ↓
 Proto / Generic Resolution
   ↓
-Comptime Evaluation
+Comptime Evaluation (향후)
   ↓
 AST + SemanticModel
   ↓
@@ -1212,7 +1263,7 @@ using AstDeclKind = std::variant<
 >;
 ```
 
-모든 declaration은 attributes를 가질 수 있다.
+선언별로 붙일 수 있는 속성은 10절의 제약을 따른다. 위 C++ 예시는 AST 설계를 설명하기 위한 일부다.
 
 ---
 
@@ -1309,7 +1360,7 @@ SemanticModel에서 다룰 것:
 - concrete types
 - generic substitutions
 - proto conformances
-- comptime results
+- comptime results (향후)
 - access contracts
 - lifetime dependency metadata
 
@@ -1655,56 +1706,30 @@ Codex 또는 다른 코드 생성 도구가 Taipan compiler를 수정할 때 다
 
 ---
 
+<a id="open-decisions"></a>
+
 # 35. 아직 미확정인 주요 언어 사양
 
-다음은 의도적으로 열어둔다.
+다음 항목은 검토 중이다. 기존에 채택한 표기와 구분하고, 예시만으로 구현 규칙을 확정하지 않는다.
 
-- `let`의 생략 규칙
-- call-site `inout` 표기 여부
-- call-site `sink` 표기 여부
-- lifetime dependency의 최종 표면 문법
-- user-defined borrowed/view type의 정확한 syntax
-- comptime block/function의 최종 syntax
-- user-defined attribute의 정확한 metaprogramming API
-- dynamic proto object의 문법 및 ABI
-- exception/error handling model
-- optional/sum type의 최종 core syntax
-- concurrency primitives의 표면 문법
-- async/task 실행·취소·동기화의 세부 계약은 18.1의 미확정 항목을 따른다.
-- SIMD intrinsic/abstraction의 구체적 API
-
-이 항목들은 구현 도구가 임의로 결정해서는 안 된다.
+| 분야 | 남은 결정 | 판단 기준 |
+| --- | --- | --- |
+| 오류 처리 | 표준 결과 타입, 실패 전파 단축 문법, 예외와 스택 풀기 도입 여부 | 성공·실패 경로의 가독성, RAII와 자식 합류, 외부 ABI 및 실행 비용 |
+| 함수 값 | 함수 타입과 람다 표기, 클로저의 읽기·변경·탈출 허용 범위 | 수명 추론, 동시 호출 안전성, 할당 여부를 설명할 수 있는가 |
+| 열거형과 패턴 | guard, 중첩 패턴, `match` 식 확장 | 빠진 경우와 도달 불가능한 분기를 계속 진단할 수 있는가 |
+| 객체와 프로토콜 | 속성 요구사항, 연관 타입, 계약 간 관계, 동적 호출의 문법과 ABI | 저장 방식의 독립성, 구체화 비용과 호출 비용 |
+| 자원 | 접근 계약의 이름과 생략 규칙, 사용자 정의 뷰, 명시적 이전과 수명 의존성 | 일반 코드에서 소유권 표기를 얼마나 줄일 수 있는가 |
+| 메타프로그래밍 | `comptime` 표면 문법과 허용 효과, 사용자 정의 속성 API | 런타임과의 일관성, 재현 가능한 빌드와 진단 |
+| 작업과 비동기 | 18.1절의 취소, 중단·재개, 동기화, 오류 전파와 실행 정책 | 자식 수명 보장, 대기 비용의 가시성, 런타임 크기 |
+| 코드 생성 | 크로스 컴파일의 첫 타깃과 도구 배포, SIMD API, 추가 수치 형식 | 타깃 ABI 일치, 소프트웨어 대체 경로와 검증 가능한 비용 |
 
 ---
 
 # 36. 현재 언어의 핵심 요약
 
-Taipan의 core는 다음 조합으로 요약된다.
+- 값의 모양과 경우는 `struct`와 `enum`, 동작의 계약은 `proto`, 재사용은 제네릭으로 표현한다.
+- 선언 속성으로 제약과 외부 계약을 기록한다. 범용 컴파일 시점 실행은 향후 `comptime`으로 통합하는 방향이다.
+- 컴파일러가 논리적 값의 공유와 변경을 추적하고 수명과 정리를 계획한다. 위험한 접근과 외부 호출은 `unsafe:` 경계에서 책임을 명시한다.
+- 병렬 작업은 `std.concurrent`에서 시작한다. 자식의 수명은 부모 스코프에 묶이고 자동 대기 가능성은 컴파일러가 알려 준다.
 
-```text
-struct
-    concrete data
-
-proto
-    behavioral contract
-
-generic
-    parameterization
-
-comptime
-    compile-time execution
-
-attribute
-    declaration-level static semantics
-
-let / inout / sink
-    access contracts
-
-compiler memory planner
-    deterministic memory strategy
-
-unsafe
-    explicit safety escape hatch
-```
-
-Taipan은 이 작은 core를 조합하여 고수준 코드와 저수준 시스템 코드를 모두 표현하는 것을 목표로 한다.
+새 결정은 해당 절에 사용 예와 제한을 함께 적고, 첫머리의 빠른 참조와 35절의 미결정 항목을 같은 변경에서 갱신한다.

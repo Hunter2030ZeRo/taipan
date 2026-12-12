@@ -98,7 +98,11 @@ struct FunctionMemoryPlan {
     // Present only when all managed transfers in the routine are covered.
     std::optional<BufferLifetimePlan> buffer_lifetime;
 };
-struct MemoryPlan { std::vector<FunctionMemoryPlan> functions; };
+struct MemoryPlan {
+    std::vector<FunctionMemoryPlan> functions;
+    // One diagnostic per source site, even across exits and generic instances.
+    std::set<Span> automatic_task_joins;
+};
 struct AnalysisOptions {
     unsigned max_threads{1};
     unsigned* used_threads{};

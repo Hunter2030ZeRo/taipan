@@ -1,6 +1,9 @@
 # taipan
 Reliable, efficient and performant softwares made easy.
 
+[Taipan language specification (한국어)](docs/specification.md) covers current
+syntax, safety rules, runnable examples and open design decisions.
+
 The initial Go toolchain provides `hiss build`, `run`, `check`, `explain`, `test`, `fmt` and
 `lint`. See [Hiss usage and build instructions](hiss/README.md).
 

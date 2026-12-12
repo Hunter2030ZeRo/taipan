@@ -574,6 +574,55 @@ def main() -> None:
         run(compiler, source, "-o", binary)
         assert run(binary).stdout == b"42\n", statement
 
+    # Guarded cleanup is still emitted after explicit joins. It must not
+    # generate a warning if every path already consumed the handle.
+    source.write_text(CONCURRENT + '''def echo(value: i64) -> i64:
+    return value
+
+def main() -> None:
+    local: auto = Executor(mode="local")
+    for i in range(2):
+        job: auto = Task(echo, i, executor=local)
+        if i == 0:
+            print(job.join())
+            continue
+        print(job.join())
+''')
+    assert not run(compiler, source, "--check").stderr
+    assert not run(compiler, source, "-o", binary).stderr
+    assert run(binary).stdout == b"0\n1\n"
+
+    # One warning per submission site, even across multiple exits and
+    # repeated calls. Attribute the partial join to the imported source.
+    (directory / "jobs.tp").write_text(CONCURRENT + '''def emit(value: i64) -> None:
+    print(value)
+
+def submit(flag: bool) -> None:
+    local: auto = Executor(mode="local")
+    job: auto = Task(emit, 7, executor=local)
+    if flag:
+        job.join()
+''')
+    source.write_text(CONCURRENT + '''import jobs
+
+def main() -> None:
+    jobs.submit(True)
+    jobs.submit(False)
+    local: auto = Executor(mode="local")
+    for i in range(3):
+        Task(jobs.emit, i, executor=local)
+        if i == 0:
+            continue
+        break
+''')
+    for flags in (("--check",), ("-o", binary)):
+        diagnostic = run(compiler, source, *flags).stderr
+        warnings = [line for line in diagnostic.splitlines() if b"warning: " in line]
+        assert len(warnings) == 2 and all(b"automatically joined" in line for line in warnings), diagnostic
+        assert any(b"jobs.tp:8:" in line for line in warnings), diagnostic
+        assert any(b"main.tp:10:" in line for line in warnings), diagnostic
+    assert run(binary).stdout == b"7\n7\n0\n1\n"
+
     # Dynamic capacity errors belong to runtime; compile-time constants are
     # rejected by the frontend. No attempt is made to create an unbounded pool.
     source.write_text(CONCURRENT + 'def create(count: i64) -> None:\n'

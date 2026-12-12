@@ -39,6 +39,13 @@ can hide a wait on a latency-sensitive return path. A task that never
 finishes can prevent the parent from leaving its scope. Prefer an explicit
 join to mark a synchronization point or to release a borrow early.
 
+`taipanc` warns at the `Task(...)` call if any control-flow path can leave
+its scope with that task still unjoined. A standalone submission also warns.
+The warning appears once per source site on stderr, including with `--check`.
+It does not prevent code generation or change the automatic wait. Explicitly
+join on every exit path to silence it. An executor by itself never triggers
+this warning.
+
 ## Execution modes
 
 `mode` is required and must be a compile-time string:

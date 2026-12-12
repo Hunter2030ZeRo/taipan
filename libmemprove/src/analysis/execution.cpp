@@ -11,7 +11,9 @@ using Mask = std::uint8_t;
 using State = std::vector<Mask>;
 constexpr Mask inactive = 1, active = 2, either = 3;
 enum class Op : unsigned { Start, Use, Finish, Quiet, Join };
-struct Event { std::size_t site; Op op; Span span{}; };
+// Explicit joins point to the call. Task cleanup points to the submission.
+// Executor cleanup has no task span.
+struct Event { std::size_t site; Op op; std::optional<Span> task_span{}; };
 struct ExecutionFlow {
     TirControlFlow cfg;
     std::size_t count{};
@@ -90,7 +92,7 @@ std::optional<ExecutionFlow> project_execution(const Tir& tir, const TirFunction
                 for (auto id : cleanup.tasks) {
                     if (id.value >= sites.size() || !sites[id.value]
                         || !std::holds_alternative<TirTaskCreate>(f.values[id.value].kind)) return false;
-                    events.push_back({*sites[id.value], Op::Finish});
+                    events.push_back({*sites[id.value], Op::Finish, f.values[id.value].span});
                 }
                 for (auto id : cleanup.executors) {
                     if (id.value >= sites.size() || !sites[id.value]
@@ -133,7 +135,7 @@ std::optional<ExecutionFlow> project_execution(const Tir& tir, const TirFunction
     return flow;
 }
 
-std::vector<State> infer(const ExecutionFlow& flow, BlockId entry) {
+std::vector<State> infer(const ExecutionFlow& flow, BlockId entry, std::set<Span>& automatic_joins) {
     if (!flow.count) return {};
     std::vector<State> incoming(flow.events.size(), State(flow.count));
     auto outgoing = incoming;
@@ -148,13 +150,18 @@ std::vector<State> infer(const ExecutionFlow& flow, BlockId entry) {
             incoming[block.value] = state;
             for (const auto& [site, op, span] : flow.events[block.value]) {
                 if (op == Op::Start) state[site] = active;
-                else if (op == Op::Finish) state[site] = inactive;
+                else if (op == Op::Finish) {
+                    // Masks only grow. A guarded cleanup can wait if even one
+                    // incoming path still has an active task at this point.
+                    if (span && (state[site] & active)) automatic_joins.insert(*span);
+                    state[site] = inactive;
+                }
                 else if (op == Op::Join) {
                     // Predecessor masks only grow. Any path with a consumed
                     // handle invalidates this join, including a loop backedge.
                     state[site] = execution_rules::transitions[state[site]][static_cast<unsigned>(op)];
                     if (!state[site])
-                        throw DiagnosticError(DiagnosticKind::Semantic, "Task.join() may only be called once on each execution path", span);
+                        throw DiagnosticError(DiagnosticKind::Semantic, "Task.join() may only be called once on each execution path", *span);
                 }
             }
             changed |= state != outgoing[block.value];
@@ -188,11 +195,12 @@ bool check(const ExecutionFlow& flow, BlockId entry, const std::vector<State>& i
 }
 
 void infer_execution_lifetimes(const Tir& tir, MemoryPlan& plan) {
+    plan.automatic_task_joins.clear();
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
         auto& memory = plan.functions.at(i);
         const auto flow = project_execution(tir, tir.functions[i], memory);
         if (!flow) throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR execution lifetime schedule", {});
-        memory.execution_in = infer(*flow, tir.functions[i].entry);
+        memory.execution_in = infer(*flow, tir.functions[i].entry, plan.automatic_task_joins);
     }
 }
 
