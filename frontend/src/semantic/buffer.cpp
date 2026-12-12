@@ -20,6 +20,7 @@ void Semantic::buffer_access() {
             else if (const auto* binary = std::get_if<AstBinaryExpr>(&kind)) { expression(binary->lhs); expression(binary->rhs); }
             else if (const auto* negated = std::get_if<AstNotExpr>(&kind)) expression(negated->operand);
             else if (const auto* test = std::get_if<AstIsNoneExpr>(&kind)) expression(test->operand);
+            else if (const auto* propagation = std::get_if<AstPropagateExpr>(&kind)) expression(propagation->operand);
             else if (const auto* pointer = std::get_if<AstAddressExpr>(&kind)) expression(pointer->operand);
             else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&kind)) expression(pointer->operand);
             else if (const auto* unary = std::get_if<AstNegateExpr>(&kind)) expression(unary->operand);

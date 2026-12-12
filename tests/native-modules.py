@@ -207,6 +207,34 @@ def main() -> None:
     assert (project / "main").is_file() and not (project / "common").exists()
     run(hiss, "test", project, *h, contains="2 passed; 0 failed")
 
+    # A local enum named Result must not shadow the prelude in dependencies.
+    write("standard.tp", """def read() -> Result[i64, str]:
+    return Result.Ok(42)
+
+def test() -> i64:
+    match read():
+        case Result.Ok(value):
+            return value
+        case Result.Err(_):
+            return -1
+""")
+    shadow = write("shadow.tp", """import standard
+
+enum Result[T]:
+    Some(value: T)
+    Empty
+
+def main() -> None:
+    found: Result[i64] = Result.Some(standard.test())
+    match found:
+        case Result.Some(value):
+            print(value)
+        case Result.Empty:
+            print(0)
+""")
+    run(compiler, shadow, "-o", binary)
+    assert run(binary).stdout == "42\n"
+
     bad = write("bad.tp", "def wrong() -> i32:\n    return True\n")
     bad_root = write("bad-main.tp", "import bad\ndef main() -> None:\n    return\n")
     run(compiler, bad_root, "--check", failure=True, contains=str(bad) + ":2:")

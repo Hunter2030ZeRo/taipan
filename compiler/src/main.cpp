@@ -9,14 +9,9 @@
 #include "taipan/support/diagnostic.hpp"
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--build-inputs") {
-        try {
-            std::cout << taipan::native_build_inputs();
-            return 0;
-        } catch (const std::exception& error) {
-            std::cerr << error.what() << '\n';
-            return 1;
-        }
+    if (argc == 2 && std::string_view(argv[1]) == "--list-targets") {
+        for (const auto name : taipan::supported_targets()) std::cout << name << '\n';
+        return 0;
     }
     taipan::OutputKind output = taipan::OutputKind::Executable;
     std::string input_path;
@@ -32,12 +27,21 @@ int main(int argc, char** argv) {
             std::cout << "--build-inputs: report native link and compiler library inputs as JSON\n";
             std::cout << "foreign options: -I DIR -D NAME[=VALUE] -L DIR -l NAME --link-object FILE\n";
             std::cout << "--module-path DIR: additional Taipan source module search root\n";
+            std::cout << "--target NAME: select a code generation and link target (default: native)\n";
+            std::cout << "--list-targets: show available targets in this build\n";
             std::cout << "--threads N|auto: maximum compiler/linker threads; small inputs stay serial\n";
             std::cout << "--lto thin|off: ThinLTO bitcode object and executable linking (default: off)\n";
             std::cout << "--time-report: print stage times and selected parallelism as JSON on stderr\n";
             return 0;
         }
-        if (argument == "--threads" || argument.starts_with("--threads=")) {
+        if (argument == "--target" || argument.starts_with("--target=")) {
+            options.target = argument.starts_with("--target=") ? argument.substr(9) : i + 1 < argc ? std::string(argv[++i]) : std::string{};
+            if (options.target.empty() || options.target.front() == '-') {
+                std::cerr << "--target requires a name from --list-targets\n";
+                return 2;
+            }
+        }
+        else if (argument == "--threads" || argument.starts_with("--threads=")) {
             const auto value = argument.starts_with("--threads=") ? argument.substr(10) : i + 1 < argc ? std::string(argv[++i]) : std::string{};
             if (value == "auto") options.threads = 0;
             else {
@@ -80,7 +84,19 @@ int main(int argc, char** argv) {
         else if (!argument.empty() && argument[0] != '-' && input_path.empty()) input_path = argument;
         else { std::cerr << "invalid argument: " << argument << '\n'; return 2; }
     }
-    if (input_path.empty()) { std::cerr << "expected source file; use --help\n"; return 2; }
+    if (input_path.empty()) {
+        if (build_inputs && output_path.empty() && test.empty()) {
+            try {
+                std::cout << taipan::native_build_inputs({}, options);
+                return 0;
+            } catch (const std::exception& error) {
+                std::cerr << error.what() << '\n';
+                return 1;
+            }
+        }
+        std::cerr << "expected source file; use --help\n";
+        return 2;
+    }
     if (!test.empty() && output != taipan::OutputKind::Executable) {
         std::cerr << "--test requires executable output\n"; return 2;
     }
@@ -111,7 +127,7 @@ int main(int argc, char** argv) {
         if (build_inputs) { std::cout << taipan::native_build_inputs(source, options); return 0; }
         if (output == taipan::OutputKind::Executable) {
             const auto result = taipan::build_executable(
-                source, output_path, taipan::native_elf_link_config(), test, options);
+                source, output_path, taipan::target_elf_link_config(options), test, options);
             if (!result.canRunAgain) {
                 std::cerr << "linker cannot be called again; terminating\n";
                 return result.retCode ? result.retCode : 1;

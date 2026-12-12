@@ -97,6 +97,39 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
 endif()
 set(TAIPAN_NATIVE_ELF_LINK "${TAIPAN_NATIVE_ELF_LINK}" PARENT_SCOPE)
 
+# Cross executables use the Linux syscall ABI directly. Compile the matching
+# provider once, without target libc headers, a sysroot or a cross GCC.
+if(TAIPAN_NATIVE_ELF_LINK)
+    execute_process(COMMAND "${TAIPAN_INTEROP_CLANG}" --print-targets
+        OUTPUT_VARIABLE clang_targets)
+    function(taipan_linux_target arch llvm_arch)
+        if(NOT "${llvm_arch}" IN_LIST LLVM_TARGETS_TO_BUILD
+                OR NOT clang_targets MATCHES "[ \t]${arch}[ \t]+-")
+            return()
+        endif()
+        set(provider "${CMAKE_CURRENT_BINARY_DIR}/taipan-${arch}-linux-gnu.o")
+        add_custom_command(OUTPUT "${provider}"
+            COMMAND "${TAIPAN_INTEROP_CLANG}" --target=${arch}-linux-gnu ${ARGN}
+                -std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector
+                -ffunction-sections -fdata-sections -nostdlibinc
+                -I${PROJECT_SOURCE_DIR}/frontend/include -I${PROJECT_SOURCE_DIR}/runtime/include
+                -MD -MF "${provider}.d" -c "${PROJECT_SOURCE_DIR}/runtime/src/cross/linux.c" -o "${provider}"
+            DEPENDS "${PROJECT_SOURCE_DIR}/runtime/src/cross/linux.c" "${TAIPAN_INTEROP_CLANG}"
+            DEPFILE "${provider}.d" VERBATIM)
+        add_custom_target(taipan_linux_${arch} DEPENDS "${provider}")
+        add_dependencies(taipan_core taipan_linux_${arch})
+        string(TOUPPER "${arch}" upper)
+        target_compile_definitions(taipan_core PRIVATE TAIPAN_CROSS_${upper}="${provider}")
+        target_compile_definitions(taipan_backend PRIVATE TAIPAN_CROSS_${upper})
+        if(NOT TARGET LLVM)
+            llvm_map_components_to_libnames(cross_libs ${llvm_arch})
+            target_link_libraries(taipan_backend PRIVATE ${cross_libs})
+        endif()
+    endfunction()
+    taipan_linux_target(aarch64 AArch64)
+    taipan_linux_target(riscv64 RISCV -march=rv64gc -mabi=lp64d -mno-relax)
+endif()
+
 target_include_directories(
     taipan_core
     PUBLIC

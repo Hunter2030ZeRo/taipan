@@ -30,13 +30,17 @@ int main() {
             "    slice: auto = text[::-1]\n    found: auto = text.find(\"🙂\", 0, 2)\n"
             "    repeated: auto = 2 * text\n    changed: auto = text.replace(\"가\", \"나\", 1)\n"
             "    cleaned: auto = text.strip(\"가\")\n    print(a + 1)\n"
+            "    starts: auto = text.startswith(\"가\", -3)\n    ends: auto = text.endswith(\"🙂\", 0, -1)\n"
+            "    occurrences: auto = text.count(\"가\")\n"
+            "    trimmed: auto = text.lstrip().rstrip(\"\\0\").removeprefix(\"가\").removesuffix(\"🙂\")\n"
             "def borrow(text: str) -> str:\n    return text\n");
         const auto& model = result.semantics;
         for (const auto& [id, info] : model.variables) {
             const auto& name = std::get<AstVariableStmt>(result.ast.stmt(id).kind).name;
             const auto expected = name == "a" || name == "c" ? model.types.f32()
                 : name == "b" || name == "d" ? model.types.f64()
-                : name == "size" || name == "found" ? model.types.i64() : model.types.string();
+                : name == "starts" || name == "ends" ? model.types.boolean()
+                : name == "size" || name == "found" || name == "occurrences" ? model.types.i64() : model.types.string();
             require(info.type == expected, "wrong str or float inference");
         }
         require(model.functions.back().parameters.front().access == AccessMode::Let, "str parameter is not read-only");
@@ -57,6 +61,14 @@ int main() {
         reject("def f() -> None:\n    print(\"a\" - \"b\")\n", "invalid binary operand type");
         reject("def f() -> None:\n    print(\"a\".upper(1))\n", "takes no arguments");
         reject("def f() -> None:\n    print(\"a\".find())\n", "one to three");
+        reject("def f() -> None:\n    print(\"a\".count(\"x\", 0, 1, 2))\n", "one to three");
+        reject("def f() -> None:\n    print(\"a\".startswith('a'))\n", "expected str");
+        reject("def f() -> None:\n    print(\"a\".endswith(\"a\", False))\n", "expected i64");
+        reject("def f() -> None:\n    print(\"a\".count(\"a\", start=0))\n", "positional");
+        reject("def f() -> None:\n    print(\"a\".removeprefix())\n", "one argument");
+        reject("def f() -> None:\n    print(\"a\".removesuffix(\"a\", 1))\n", "one argument");
+        reject("def f() -> None:\n    print(\"a\".lstrip(False))\n", "expected str");
+        reject("def f() -> None:\n    print(\"a\".rstrip(\"a\", \"b\"))\n", "zero or one");
         reject("def f() -> None:\n    print(\"a\".replace(\"a\"))\n", "two or three");
         reject("def f() -> None:\n    print(\"a\".unknown())\n", "unknown str method");
         reject("def __taipan_str_free(x: i64) -> None:\n    return\ndef f() -> str:\n    return \"a\"\n", "runtime symbol conflicts");

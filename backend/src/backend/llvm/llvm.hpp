@@ -10,6 +10,7 @@ struct CodegenOptions {
     bool thin_lto{};
     unsigned max_threads{1};
     unsigned* used_units{};
+    std::string_view target_triple{}; // Empty selects the host.
 };
 [[nodiscard]] std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object = false,
                                   std::string_view entrypoint = "main", const std::vector<std::string>& bridges = {},

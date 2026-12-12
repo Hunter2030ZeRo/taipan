@@ -1,7 +1,13 @@
 #include "taipan/semantic/semantic.hpp"
+#include "taipan/semantic/generic.hpp"
 #include "taipan/support/diagnostic.hpp"
 
 namespace taipan {
+
+bool Semantic::is_result(TypeId type) const {
+    const auto found = enum_types_.find(type);
+    return generics_ && found != enum_types_.end() && generics_->is_result(found->second);
+}
 
 void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
                            const std::function<void(AstStructId)>& layout_struct) {
@@ -36,7 +42,9 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
         for (const auto& field : variant.fields) {
             if (!field_names.insert(field.name).second)
                 throw DiagnosticError(DiagnosticKind::Semantic, "duplicate enum field: " + field.name, field.span);
-            const auto field_type = resolve_type(field.type);
+            // Result[None, E] carries the None value, not a void expression.
+            const auto field_type = generics_ && generics_->is_result(id) && field.type.name == "None"
+                && field.type.arguments.empty() && !field.type.pointers ? model_.types.none() : resolve_type(field.type);
             if (model_.types.get(field_type).resource)
                 throw DiagnosticError(DiagnosticKind::Semantic, "resource enum payload awaits aggregate ownership contracts", field.span);
             enum_layout(field_type, state, layout_struct);

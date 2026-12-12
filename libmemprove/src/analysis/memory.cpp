@@ -366,7 +366,11 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::StringIndex:
                         case BuiltinId::StringSlice:
                         case BuiltinId::StringReplace:
+                        case BuiltinId::StringRemovePrefix:
+                        case BuiltinId::StringRemoveSuffix:
                         case BuiltinId::StringStrip:
+                        case BuiltinId::StringLStrip:
+                        case BuiltinId::StringRStrip:
                         case BuiltinId::StringUpper:
                         case BuiltinId::StringLower:
                             analysis.effects.may_allocate = true;
@@ -382,6 +386,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::BufferLength:
                         case BuiltinId::Length:
                         case BuiltinId::StringFind:
+                        case BuiltinId::StringCount:
+                        case BuiltinId::StringStartsWith:
+                        case BuiltinId::StringEndsWith:
                         case BuiltinId::Float32:
                         case BuiltinId::Float64:
                         case BuiltinId::CharConvert:

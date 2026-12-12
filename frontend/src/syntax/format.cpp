@@ -18,7 +18,7 @@ bool operation(TokenKind kind) {
         || kind == TokenKind::ShiftLeft || kind == TokenKind::ShiftRight;
 }
 bool keyword(TokenKind kind) {
-    return kind == TokenKind::Return || kind == TokenKind::If || kind == TokenKind::Elif
+    return kind == TokenKind::Try || kind == TokenKind::Return || kind == TokenKind::If || kind == TokenKind::Elif
         || kind == TokenKind::While || kind == TokenKind::And || kind == TokenKind::Or
         || kind == TokenKind::Not || kind == TokenKind::In || kind == TokenKind::Is
         || kind == TokenKind::Match || kind == TokenKind::Case;
@@ -50,7 +50,7 @@ std::string line_text(const std::vector<Token>& tokens, const std::set<std::size
             else if (type_stars.contains(tokens[i].span.start)) space = false;
             else if (previous == TokenKind::LParen || previous == TokenKind::LBracket
                     || previous == TokenKind::Dot || previous == TokenKind::At) space = false;
-            else if (kind == TokenKind::LParen) space = keyword(previous)
+            else if (kind == TokenKind::LParen) space = keyword(previous) || previous == TokenKind::Colon
                 || (operation(previous) && !unary(tokens, i - 1, type_stars)
                     && !(parentheses && previous == TokenKind::Equal));
             else if (kind == TokenKind::LBracket) space = operation(previous) || keyword(previous) || previous == TokenKind::Comma || previous == TokenKind::Colon;

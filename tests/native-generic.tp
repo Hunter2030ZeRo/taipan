@@ -94,7 +94,23 @@ def contents[T](result: Outcome[T, i64]) -> Optional[T]:
         case Outcome.Empty:
             return None
 
+struct LambdaCounter:
+    count: i64
+    def next(self) -> i64:
+        self.count = self.count + 1
+        return self.count
+
 def audit() -> i64:
+    square: auto = lambda x: x * x
+    counter: auto = LambdaCounter(2)
+    assert(square(counter.next()) == 9)
+    assert(counter.count == 3)
+    assert(square(1.5) == 2.25)
+    assert((lambda x, y: x + y)(square(2), 3) == 7)
+    twice: auto = lambda text: identity(text) + text
+    assert(twice("a" + "b") == "abab")
+    check: auto = lambda: assert(True)
+    check()
     number: i32 = identity(10)
     assert(number == 10)
     assert(identity[i32](number) == 10)

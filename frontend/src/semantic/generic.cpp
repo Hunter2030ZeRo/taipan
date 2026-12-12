@@ -1,6 +1,7 @@
 #include "taipan/semantic/generic.hpp"
 #include "taipan/semantic/symbols.hpp"
 #include "taipan/support/diagnostic.hpp"
+#include "result.hpp"
 #include <set>
 
 namespace taipan {
@@ -96,6 +97,13 @@ GenericContext::GenericContext(Ast& ast) : ast_(ast), source_storage_(std::make_
         functions.push_back(std::move(declaration));
     }
     for (auto& structure : structures) for (auto& method : structure.methods) method = methods.at(method);
+    // An existing user type named Result retains its own nominal identity.
+    if (!kinds_.contains("Result")) {
+        auto result = standard_result();
+        reserve(result, 2);
+        source_storage_->add_enum(std::move(result));
+        standard_result_ = true;
+    }
     ast_.set_declarations(std::move(functions), std::move(structures), std::move(enums), std::move(protocols));
     ast_.preserve_generic_source(source_storage_);
     std::set<std::string> function_names;
@@ -209,7 +217,16 @@ std::optional<std::string> GenericContext::type(const AstNamedType& named) {
         auto enumeration = *source;
         enumeration.name = key; enumeration.generics.clear();
         for (auto& variant : enumeration.variants) for (auto& field : variant.fields) field.type = substitute(field.type, bindings);
-        ast_.add_enum(std::move(enumeration));
+        const bool result = standard_result_ && named.name == "Result";
+        if (result) {
+            enumeration.span = named.span;
+            for (auto& variant : enumeration.variants) {
+                auto& field = variant.fields.front();
+                field.span = field.type.span = named.span;
+            }
+        }
+        const auto id = ast_.add_enum(std::move(enumeration));
+        if (result) results_.insert(id);
     } else {
         for (const auto& source : source_.protocols()) if (source.name == named.name) {
             auto proto = source;
@@ -230,6 +247,17 @@ std::string GenericContext::instantiate(const AstFunction& source, const std::ve
     instances_.push_back({key, source.generics, arguments, source.span});
     auto function = clone(source, bindings);
     function.name = key;
+    (void)ast_.add_function(std::move(function));
+    throw GenericRestart{};
+}
+
+void GenericContext::instantiate_lambda(AstExprId callee, AstFunction function, AstExprId body) {
+    const auto span = ast_.expr(body).span;
+    if (function.return_type.name == "None" && !function.return_type.pointers)
+        function.body.push_back(ast_.add_stmt({AstExprStmt{body}, span}));
+    else
+        function.body.push_back(ast_.add_stmt({AstReturnStmt{body}, span}));
+    rewrite(callee, AstNameExpr{function.name});
     (void)ast_.add_function(std::move(function));
     throw GenericRestart{};
 }
@@ -395,6 +423,13 @@ void GenericContext::validate_contracts() const {
                     result = token(substitute(target->return_type, bindings));
                 }
                 return result;
+            } else if (const auto* propagation = std::get_if<AstPropagateExpr>(&value.kind)) {
+                const auto input = expression(propagation->operand);
+                if (parameters.contains(input)) fail("error propagation requires a Result[T, E] operand", value.span);
+                if (standard_result_ && symbolic_types.contains(input)) {
+                    const auto& result = symbolic_types.at(input);
+                    if (result.name == "Result" && result.arguments.size() == 2) return token(result.arguments.front());
+                }
             } else if (const auto* load = std::get_if<AstDereferenceExpr>(&value.kind)) {
                 const auto pointer = expression(load->operand);
                 if (symbolic_types.contains(pointer)) {

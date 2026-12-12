@@ -18,8 +18,15 @@ inline bool is_string_builtin(BuiltinId builtin) {
     case BuiltinId::StringIndex:
     case BuiltinId::StringSlice:
     case BuiltinId::StringFind:
+    case BuiltinId::StringCount:
+    case BuiltinId::StringStartsWith:
+    case BuiltinId::StringEndsWith:
+    case BuiltinId::StringRemovePrefix:
+    case BuiltinId::StringRemoveSuffix:
     case BuiltinId::StringReplace:
     case BuiltinId::StringStrip:
+    case BuiltinId::StringLStrip:
+    case BuiltinId::StringRStrip:
     case BuiltinId::StringUpper:
     case BuiltinId::StringLower: return true;
     default: return false;

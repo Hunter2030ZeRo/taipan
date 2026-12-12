@@ -83,6 +83,29 @@ test("enum, match and Optional use the implemented spellings", () => {
   expectScope("if value is not None:", "is", "keyword.operator.logical.taipan");
 });
 
+test("Result, prefix try and lambda use complete keyword tokens", () => {
+  expectScope("def load() -> Result[i64, str]:", "Result", "support.type.builtin.taipan");
+  expectScope("return Result.Err(reason)", "Result", "support.type.builtin.taipan");
+  expectScope("value: auto = try read()", "try", "keyword.control.flow.taipan");
+  expectScope("double: auto = lambda x: x * 2", "lambda", "storage.type.function.taipan");
+  expectScope("(lambda: 42)()", "lambda", "storage.type.function.taipan");
+  expectScope("ResultSet()", "ResultSet", "entity.name.type.taipan");
+  expectScope("retry()", "retry", "entity.name.function.call.taipan");
+  expectScope("lambda_value()", "lambda_value", "entity.name.function.call.taipan");
+  expectScope('"try lambda Result"', "try", "string.quoted.double.taipan");
+  assert.deepEqual(scopesAt("read()?", "?"), ["source.taipan"]);
+});
+
+test("string methods highlight only in member calls", () => {
+  for (const name of ["find", "count", "startswith", "endswith", "removeprefix", "removesuffix",
+    "strip", "lstrip", "rstrip", "replace", "upper", "lower"]) {
+    expectScope("text." + name + "()", name, "support.function.builtin.taipan");
+    expectScope(name + "(text)", name, "entity.name.function.call.taipan");
+    assert.deepEqual(scopesAt("text." + name, name), ["source.taipan"]);
+  }
+  expectScope('"가".removeprefix("가").rstrip()', "rstrip", "support.function.builtin.taipan");
+});
+
 test("generic declarations and unsafe pointer expressions tokenize", () => {
   expectScope("def identity[T](value: T) -> T:", "identity", "entity.name.function.taipan");
   expectScope("struct Pair[T]:", "Pair", "entity.name.type.taipan");

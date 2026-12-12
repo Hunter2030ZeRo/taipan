@@ -70,6 +70,7 @@ struct AstNegateExpr { AstExprId operand; };
 struct AstBitNotExpr { AstExprId operand; };
 struct AstNoneExpr {};
 struct AstIsNoneExpr { AstExprId operand; bool negated; };
+struct AstPropagateExpr { AstExprId operand; };
 struct AstIndexExpr { AstExprId object, index; };
 struct AstArrayExpr { std::vector<AstExprId> elements; };
 struct AstSliceExpr {
@@ -84,6 +85,9 @@ struct AstBoolExpr {
 struct AstNameExpr {
   std::string name;
 };
+
+struct AstLambdaParameter { std::string name; Span span; };
+struct AstLambdaExpr { std::vector<AstLambdaParameter> parameters; AstExprId body; };
 
 struct AstBinaryExpr {
   BinaryOp op;
@@ -107,8 +111,8 @@ struct AstMemberExpr {
 };
 
 using AstExprKind = std::variant<AstIntegerExpr, AstStringExpr, AstCharExpr, AstBoolExpr,
-                                 AstNameExpr, AstBinaryExpr, AstCallExpr, AstNotExpr, AstMemberExpr,
-                                 AstFloatExpr, AstNegateExpr, AstBitNotExpr, AstIndexExpr, AstSliceExpr, AstNoneExpr, AstIsNoneExpr,
+                                 AstNameExpr, AstBinaryExpr, AstCallExpr, AstLambdaExpr, AstNotExpr, AstMemberExpr,
+                                 AstFloatExpr, AstNegateExpr, AstBitNotExpr, AstIndexExpr, AstSliceExpr, AstNoneExpr, AstIsNoneExpr, AstPropagateExpr,
                                  AstTypeApplyExpr, AstAddressExpr, AstDereferenceExpr, AstArrayExpr>;
 
 struct AstExpr {

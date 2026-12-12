@@ -19,6 +19,7 @@ private:
     const Ast& ast_;
     GenericContext* generics_{};
     void specialize(AstExprId id, std::optional<TypeId> expected = {});
+    [[noreturn]] void specialize_lambda(const AstCallExpr& call, const AstLambdaExpr& lambda, Span span);
     AstNamedType type_argument(TypeId type, Span span) const;
     void generic_bounds();
     SemanticModel model_;
@@ -30,6 +31,8 @@ private:
     std::map<TypeId, AstStructId> struct_types_;
     std::map<std::string, AstEnumId> enum_names_;
     std::map<TypeId, AstEnumId> enum_types_;
+    TypeId function_return_{};
+    bool is_result(TypeId type) const;
     std::map<SymbolId, TypeId> narrowed_;
     std::optional<TypeId> self_type_;
     std::optional<SymbolId> receiver_;

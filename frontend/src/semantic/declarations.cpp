@@ -277,6 +277,7 @@ void Semantic::receiver_effects() {
                 visit_expression(binary->lhs); visit_expression(binary->rhs);
             } else if (const auto* negated = std::get_if<AstNotExpr>(&kind)) visit_expression(negated->operand);
             else if (const auto* test = std::get_if<AstIsNoneExpr>(&kind)) visit_expression(test->operand);
+            else if (const auto* propagation = std::get_if<AstPropagateExpr>(&kind)) visit_expression(propagation->operand);
             else if (const auto* pointer = std::get_if<AstAddressExpr>(&kind)) visit_expression(pointer->operand);
             else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&kind)) visit_expression(pointer->operand);
             else if (const auto* unary = std::get_if<AstNegateExpr>(&kind)) visit_expression(unary->operand);
@@ -367,6 +368,7 @@ void Semantic::receiver_effects() {
             else if (const auto* member = std::get_if<AstMemberExpr>(&kind)) check(member->object);
             else if (const auto* negated = std::get_if<AstNotExpr>(&kind)) check(negated->operand);
             else if (const auto* test = std::get_if<AstIsNoneExpr>(&kind)) check(test->operand);
+            else if (const auto* propagation = std::get_if<AstPropagateExpr>(&kind)) check(propagation->operand);
             else if (const auto* pointer = std::get_if<AstAddressExpr>(&kind)) check(pointer->operand);
             else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&kind)) check(pointer->operand);
             else if (const auto* unary = std::get_if<AstNegateExpr>(&kind)) check(unary->operand);

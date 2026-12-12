@@ -11,6 +11,48 @@ def make(flag: i32) -> str:
         return "abc".upper()
     return "static"
 
+@no_alloc
+def inspect(text: str) -> bool:
+    return text.startswith("가\0", -4) and text.endswith("🙂", 0, -1) and text.count("가", 2) == 1
+
+def search() -> None:
+    assert(inspect("x가\0🙂가"))
+    assert("가\0🙂가".find("🙂", -3, -1) == 2)
+    assert("가\0🙂가".startswith("\0🙂", 1, -1))
+    assert(not "가\0🙂가".endswith("🙂가", 3))
+    assert(not "abc".startswith("", 4))
+    assert(not "abc".endswith("", 3, 2))
+    assert("".startswith("") and "".endswith(""))
+
+def count_matches() -> None:
+    assert("aaaaa".count("aa") == 2)
+    assert("가🙂가🙂가".count("가🙂", -5, -1) == 2)
+    assert("가🙂".count("") == 3)
+    assert("가🙂".count("", 2) == 1)
+    assert("가🙂".count("", 3) == 0)
+    assert("가🙂".count("", 1, 0) == 0)
+    assert("a\0b\0".count("\0") == 2)
+    assert("ab".count("b", -9223372036854775808, 9223372036854775807) == 1)
+
+def remove_affixes() -> None:
+    assert("가가x".removeprefix("가") == "가x")
+    assert("가가x".lstrip("가") == "x")
+    assert("x\0🙂\0🙂".removesuffix("\0🙂") == "x\0🙂")
+    assert("x\0🙂\0🙂".rstrip("\0🙂") == "x")
+    assert("x".removeprefix("xx").removesuffix("") == "x")
+    assert("x".removesuffix("x").removeprefix("") == "")
+
+def trim_sides() -> None:
+    assert("　🙂 \n".lstrip() == "🙂 \n")
+    assert("　🙂 \n".rstrip() == "　🙂")
+    assert("  ".lstrip() == "" and "  ".rstrip() == "")
+    assert(" x ".lstrip("").rstrip("") == " x ")
+
+def transform(kept: str) -> None:
+    original: auto = (" " + kept).lower()
+    modified: auto = original.lstrip().removeprefix("a").removesuffix("c")
+    assert(modified == "b" and original == " abc")
+
 def audit() -> i64:
     text: auto = make(1)
     kept: auto = identity(text)
@@ -32,6 +74,11 @@ def audit() -> i64:
     assert("가🙂나"[-2] == "🙂")
     assert("가🙂나"[::-1] == "나🙂가")
     assert("A\0B".find("\0") == 1)
+    search()
+    count_matches()
+    remove_affixes()
+    trim_sides()
+    transform(kept)
     assert("ab".replace("", "X") == "XaXbX")
     assert("abba".replace("b", "🙂", 1) == "a🙂ba")
     assert("abc"[::9223372036854775807] == "a")

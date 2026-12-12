@@ -138,9 +138,37 @@ TypeId Semantic::literal_context(AstExprId id) const {
   return model_.types.i64();
 }
 
+namespace {
+struct StringMethod {
+  BuiltinId builtin;
+  TypeId result;
+};
+
+std::optional<StringMethod> string_method(std::string_view name, const TypeStore& types) {
+  if (name == "find") return StringMethod{BuiltinId::StringFind, types.i64()};
+  if (name == "count") return StringMethod{BuiltinId::StringCount, types.i64()};
+  if (name == "startswith") return StringMethod{BuiltinId::StringStartsWith, types.boolean()};
+  if (name == "endswith") return StringMethod{BuiltinId::StringEndsWith, types.boolean()};
+  if (name == "removeprefix") return StringMethod{BuiltinId::StringRemovePrefix, types.string()};
+  if (name == "removesuffix") return StringMethod{BuiltinId::StringRemoveSuffix, types.string()};
+  if (name == "upper") return StringMethod{BuiltinId::StringUpper, types.string()};
+  if (name == "lower") return StringMethod{BuiltinId::StringLower, types.string()};
+  if (name == "strip") return StringMethod{BuiltinId::StringStrip, types.string()};
+  if (name == "lstrip") return StringMethod{BuiltinId::StringLStrip, types.string()};
+  if (name == "rstrip") return StringMethod{BuiltinId::StringRStrip, types.string()};
+  if (name == "replace") return StringMethod{BuiltinId::StringReplace, types.string()};
+  return {};
+}
+}
+
 std::optional<TypeId> Semantic::known_type(AstExprId id) {
   specialize(id);
   const auto &expr = ast_.expr(id);
+  if (const auto* propagation = std::get_if<AstPropagateExpr>(&expr.kind)) {
+    const auto result = known_type(propagation->operand);
+    if (result && is_result(*result)) return model_.types.get(*result).parameters.front();
+    return {};
+  }
   if (const auto* pointer = std::get_if<AstAddressExpr>(&expr.kind)) {
     const auto target = known_type(pointer->operand);
     if (target) return model_.types.pointer_type(*target);
@@ -196,8 +224,7 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
       if (owner && model_.types.get(*owner).kind == TypeKind::Task && member->name == "join")
         return model_.types.get(*owner).result;
       if (owner == model_.types.string() || owner == model_.types.string_literal()) {
-        if (member->name == "find") return model_.types.i64();
-        if (member->name == "upper" || member->name == "lower" || member->name == "strip" || member->name == "replace") return model_.types.string();
+        if (const auto method = string_method(member->name, model_.types)) return method->result;
       }
       if (owner == model_.types.buffer()) {
         if (member->name == "read") return model_.types.u32();
@@ -240,6 +267,8 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
 TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
   specialize(id, expected);
   const auto &expr = ast_.expr(id);
+  if (std::holds_alternative<AstLambdaExpr>(expr.kind))
+    throw DiagnosticError(DiagnosticKind::Semantic, "lambda must be called directly", expr.span);
   if (expected && model_.types.get(*expected).kind == TypeKind::Optional) {
     const auto known = known_type(id);
     if (!known || model_.types.get(*known).kind != TypeKind::Optional) {
@@ -256,7 +285,17 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
   }
   std::optional<SymbolId> symbol;
   TypeId type;
-  if (const auto* pointer = std::get_if<AstAddressExpr>(&expr.kind)) {
+  if (const auto* propagation = std::get_if<AstPropagateExpr>(&expr.kind)) {
+    const auto input = expression(propagation->operand, known_type(propagation->operand));
+    if (!is_result(input))
+      throw DiagnosticError(DiagnosticKind::Semantic, "error propagation requires a Result[T, E] operand", expr.span);
+    if (!is_result(function_return_))
+      throw DiagnosticError(DiagnosticKind::Semantic, "error propagation requires a function returning Result[T, E]", expr.span);
+    const auto& fields = model_.types.get(input).parameters;
+    if (fields.at(1) != model_.types.get(function_return_).parameters.at(1))
+      throw DiagnosticError(DiagnosticKind::Semantic, "propagated error type must match the function's Result error type", expr.span);
+    type = fields.front();
+  } else if (const auto* pointer = std::get_if<AstAddressExpr>(&expr.kind)) {
     if (!unsafe_depth_) throw DiagnosticError(DiagnosticKind::Semantic, "address-of requires unsafe", expr.span);
     const auto target = expression(pointer->operand);
     if (model_.types.get(target).kind == TypeKind::Slice) throw DiagnosticError(DiagnosticKind::Semantic, "Slice addresses await escape contracts", expr.span);
@@ -516,28 +555,43 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         return type;
       }
       if (owner == model_.types.string() || owner == model_.types.string_literal()) {
-        BuiltinId builtin;
-        type = model_.types.string();
+        const auto method = string_method(member->name, model_.types);
+        if (!method) throw DiagnosticError(DiagnosticKind::Semantic, "unknown str method: " + member->name, expr.span);
+        const auto builtin = method->builtin;
+        type = method->result;
         std::vector<TypeId> parameters{model_.types.string()};
         const auto count = call.arguments.size();
-        if (member->name == "upper" || member->name == "lower") {
-          builtin = member->name == "upper" ? BuiltinId::StringUpper : BuiltinId::StringLower;
+        switch (builtin) {
+        case BuiltinId::StringUpper:
+        case BuiltinId::StringLower:
           if (count) throw DiagnosticError(DiagnosticKind::Semantic, "case conversion takes no arguments", expr.span);
-        } else if (member->name == "strip") {
-          builtin = BuiltinId::StringStrip;
-          if (count > 1) throw DiagnosticError(DiagnosticKind::Semantic, "strip takes zero or one argument", expr.span);
+          break;
+        case BuiltinId::StringStrip:
+        case BuiltinId::StringLStrip:
+        case BuiltinId::StringRStrip:
+          if (count > 1) throw DiagnosticError(DiagnosticKind::Semantic, member->name + " takes zero or one argument", expr.span);
           if (count) parameters.push_back(model_.types.string());
-        } else if (member->name == "find") {
-          builtin = BuiltinId::StringFind; type = model_.types.i64();
-          if (count < 1 || count > 3) throw DiagnosticError(DiagnosticKind::Semantic, "find takes one to three arguments", expr.span);
+          break;
+        case BuiltinId::StringRemovePrefix:
+        case BuiltinId::StringRemoveSuffix:
+          if (count != 1) throw DiagnosticError(DiagnosticKind::Semantic, member->name + " takes one argument", expr.span);
+          parameters.push_back(model_.types.string());
+          break;
+        case BuiltinId::StringFind:
+        case BuiltinId::StringCount:
+        case BuiltinId::StringStartsWith:
+        case BuiltinId::StringEndsWith:
+          if (count < 1 || count > 3) throw DiagnosticError(DiagnosticKind::Semantic, member->name + " takes one to three arguments", expr.span);
           parameters.push_back(model_.types.string());
           for (std::size_t i = 1; i < count; ++i) parameters.push_back(model_.types.i64());
-        } else if (member->name == "replace") {
-          builtin = BuiltinId::StringReplace;
+          break;
+        case BuiltinId::StringReplace:
           if (count < 2 || count > 3) throw DiagnosticError(DiagnosticKind::Semantic, "replace takes two or three arguments", expr.span);
           parameters.insert(parameters.end(), {model_.types.string(), model_.types.string()});
           if (count == 3) parameters.push_back(model_.types.i64());
-        } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown str method: " + member->name, expr.span);
+          break;
+        default: throw DiagnosticError(DiagnosticKind::Internal, "invalid str method", expr.span);
+        }
         for (const auto& name : call.argument_names)
           if (!name.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "str methods require positional arguments", expr.span);
         expression(member->object, parameters.front());
@@ -1024,6 +1078,7 @@ SemanticModel Semantic::analyze() {
     }
     if (function.foreign && (result.test || result.inline_hint || function.owner || !function.generics.empty() || function.name == "main"))
       throw DiagnosticError(DiagnosticKind::Semantic, "external declarations require a non-generic top-level signature; main/test/inline are not allowed", function.span);
+    function_return_ = signature.return_type;
     const auto flow = function.foreign ? 0 : statements(function.body, signature.return_type);
     if ((flow & 1) && signature.return_type != model_.types.void_type())
       throw DiagnosticError(DiagnosticKind::Semantic,

@@ -75,6 +75,34 @@ int main() {
         reject("def f() -> None:\n    x: str = \"a\"\n    unsafe:\n        p: auto = &x\n", "value type");
         reject("def f(p: i32*) -> None:\n    unsafe:\n        *p = True\n", "expected i32");
         require(lint_source("def f(p: i32*) -> None:\n    unsafe:\n        *p = 1\n").empty(), "unsafe/pointer operand lost lint reads");
+        const auto lambdas = format_source(identity +
+            "def f(x: i32) -> None:\n"
+            "    times: auto = lambda x, y: x * y\n"
+            "    a: i32 = times(x, x)\n"
+            "    b: f64 = times(2.0, 3.0)\n"
+            "    c: auto = (lambda x: identity(x))(a)\n"
+            "    check: auto = lambda: assert(True)\n"
+            "    check()\n"
+            "    print(times(c, x))\n");
+        require(format_source(lambdas) == lambdas, "lambda formatter is not idempotent");
+        const auto inferred = analyze_source(lambdas);
+        unsigned generated = 0;
+        for (const auto& function : inferred.ast.functions())
+            if (function.name.starts_with("$lambda")) ++generated;
+        require(generated == 4, "lambda specialization was lost or duplicated");
+        reject("def f() -> None:\n    a: auto = lambda x, x: x\n", "duplicate lambda parameter");
+        reject("def f(v: i64) -> None:\n    a: auto = lambda x: x + v\n", "cannot capture");
+        reject("def f(v: i64) -> None:\n    a: auto = lambda: v.field\n", "cannot capture");
+        reject("def f() -> None:\n    a: auto* = lambda: 1\n", "requires auto");
+        reject("def f() -> None:\n    a: auto = lambda x: x\n    b: auto = a\n", "only be called directly");
+        reject("def f() -> None:\n    a: auto = lambda x: x\n    a = 1\n", "cannot rebind");
+        reject("def f() -> i64:\n    return lambda x: x\n", "direct call");
+        reject("def f() -> None:\n    (lambda x: x)()\n", "lambda argument count");
+        reject("def f() -> None:\n    (lambda x: x)(x=1)\n", "named arguments");
+        reject("def f() -> None:\n    nested: auto = lambda x: (lambda y: y)(x)\n", "nested lambdas");
+        reject("@extern(\"C\")\ndef external() -> i64\ndef f() -> None:\n    unsafe:\n"
+               "        call: auto = lambda: external()\n        print(call())\n", "FFI call requires unsafe");
+        reject("def f() -> None:\n    if True:\n        fn: auto = lambda: 1\n    print(fn())\n", "unknown function");
         std::cout << "generic and pointer frontend checks passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

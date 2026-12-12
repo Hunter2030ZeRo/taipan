@@ -21,7 +21,8 @@ enum class SymbolKind {
 
 enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, BufferRead, BufferWrite, BufferLength,
   Float32, Float64, IntegerConvert, CharConvert, StringFromChar, Length, StringConcat, StringRepeat, StringIndex, StringSlice,
-  StringFind, StringReplace, StringStrip, StringUpper, StringLower,
+  StringFind, StringCount, StringStartsWith, StringEndsWith, StringRemovePrefix, StringRemoveSuffix,
+  StringReplace, StringStrip, StringLStrip, StringRStrip, StringUpper, StringLower,
   Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr };
 
 inline std::optional<BuiltinId> find_builtin(std::string_view name) {

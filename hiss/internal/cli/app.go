@@ -31,6 +31,7 @@ Directories expand to .tp files for build, check, explain, test, fmt and lint.
   --time-report           print compiler stage timings and selected parallelism
   --compiler PATH          taipanc path; also HISS_TAIPANC
   --module-path DIR        additional Taipan source module search root
+  --target NAME            build/check/explain for a target from taipanc --list-targets
   --tools PATH             taipan-tools path; also HISS_FRONTEND_TOOLS
   -I DIR -D NAME=VALUE      foreign header search paths and definitions
   -L DIR -l NAME            native library search paths and libraries
@@ -44,6 +45,7 @@ Directories expand to .tp files for build, check, explain, test, fmt and lint.
 type options struct {
 	command, output, compiler, tools string
 	cacheDir                         string
+	target                           string
 	files, arguments                 []string
 	foreignArgs                      []string
 	jobs, threads                    int
@@ -73,7 +75,7 @@ func parse(args []string) (options, error) {
 	args = append([]string(nil), args...)
 	for i := 1; i < len(args); i++ {
 		argument := args[i]
-		if key, value, ok := strings.Cut(argument, "="); ok && (key == "--threads" || key == "--lto") {
+		if key, value, ok := strings.Cut(argument, "="); ok && (key == "--threads" || key == "--lto" || key == "--target") {
 			argument = key
 			args = append(args[:i+1], append([]string{value}, args[i+1:]...)...)
 		}
@@ -92,6 +94,15 @@ func parse(args []string) (options, error) {
 			o.rebuild = true
 		case "--time-report":
 			o.timeReport = true
+		case "--target":
+			if o.command != "build" && o.command != "check" && o.command != "explain" {
+				return o, errors.New("--target requires build, check or explain")
+			}
+			if i+1 == len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				return o, errors.New("--target requires a name from taipanc --list-targets")
+			}
+			i++
+			o.target = args[i]
 		case "--threads", "--lto":
 			if argument == "--threads" {
 				o.threadsSet = true
@@ -185,6 +196,9 @@ func parse(args []string) (options, error) {
 
 func (o options) compilerArgs() []string {
 	args := append([]string{}, o.foreignArgs...)
+	if o.target != "" {
+		args = append(args, "--target", o.target)
+	}
 	if o.threads > 0 {
 		args = append(args, "--threads", strconv.Itoa(o.threads))
 	}

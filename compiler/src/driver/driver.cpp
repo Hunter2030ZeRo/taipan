@@ -62,6 +62,57 @@ static ModuleOptions module_options(const CompileOptions& options) {
   return {path, file_module_resolver(path, options.module_paths)};
 }
 
+namespace {
+struct Target {
+  std::string_view name, triple, emulation, provider;
+};
+constexpr Target targets[]{
+    {"native", {}, {}, {}},
+#ifdef TAIPAN_NATIVE_ELF_LINK
+    {"x86_64-linux-gnu", {}, {}, {}},
+#endif
+#ifdef TAIPAN_CROSS_AARCH64
+    {"aarch64-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64linux", TAIPAN_CROSS_AARCH64},
+#endif
+#ifdef TAIPAN_CROSS_RISCV64
+    {"riscv64-linux-gnu", "riscv64-unknown-linux-gnu", "elf64lriscv", TAIPAN_CROSS_RISCV64},
+#endif
+};
+
+const Target& resolve_target(const CompileOptions& options) {
+  std::string_view name = options.target;
+  if (name == "x86_64-unknown-linux-gnu") name = "x86_64-linux-gnu";
+  if (name == "riscv64gc-unknown-linux-gnu") name = "riscv64-linux-gnu";
+  for (const auto& target : targets) {
+    if (target.name != name && (target.triple.empty() || target.triple != name)) continue;
+    if (!target.triple.empty() && (!options.includes.empty() || !options.defines.empty()
+        || !options.library_paths.empty() || !options.libraries.empty() || !options.objects.empty()))
+      throw DiagnosticError(DiagnosticKind::Semantic, "cross targets do not accept host libraries, objects or header options", {});
+    return target;
+  }
+  throw DiagnosticError(DiagnosticKind::Semantic, "unsupported target '" + options.target + "'. Use --list-targets to see this build's targets", {});
+}
+
+ForeignResolver target_resolver(ImportSession& imports, const Target& target) {
+  if (target.triple.empty()) return imports.resolver();
+  return [](const AstImport& source) -> ForeignModule {
+    throw DiagnosticError(DiagnosticKind::Semantic, "cross targets do not support C/C++ header imports", source.span);
+  };
+}
+}
+
+std::vector<std::string_view> supported_targets() {
+  std::vector<std::string_view> result;
+  for (const auto& target : targets) result.push_back(target.name);
+  return result;
+}
+
+ElfLinkConfig target_elf_link_config(const CompileOptions& options) {
+  const auto& target = resolve_target(options);
+  if (target.triple.empty()) return native_elf_link_config();
+  return {std::string(target.emulation), {}, {}, {}, {std::string(target.provider)}, {}};
+}
+
 static std::string compile_impl(std::string_view source, OutputKind output, std::string_view test,
                                const CompileOptions& options, bool* uses_cpp = nullptr,
                                std::vector<std::string>* partitions = nullptr, CompileStats* statistics = nullptr) {
@@ -72,13 +123,21 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
   stats.limit = thread_limit(options);
   auto clock = Clock::now();
   ImportSession imports(options);
-  const auto frontend = analyze_source(source, imports.resolver(), module_options(options));
+  const auto& target = resolve_target(options);
+  const auto frontend = analyze_source(source, target_resolver(imports, target), module_options(options));
   stats.frontend = elapsed(clock);
   try {
   if (!options.output_path.empty()) for (const auto& file : frontend.sources.files) if (file.path != "<memory>") {
     std::error_code error;
     if (std::filesystem::equivalent(options.output_path, file.path, error))
       throw DiagnosticError(DiagnosticKind::Semantic, "output must not overwrite a source module: " + file.path, {});
+  }
+  if (!target.triple.empty()) {
+    for (const auto& function : frontend.semantics.functions) {
+      const auto& decl = frontend.ast.function(function.id);
+      if (decl.foreign)
+        throw DiagnosticError(DiagnosticKind::Semantic, "cross targets do not support foreign declarations", decl.span);
+    }
   }
   if (uses_cpp) *uses_cpp = imports.uses_cpp();
   if (!test.empty()) {
@@ -101,7 +160,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
   }
   const auto bridges = output == OutputKind::Object || output == OutputKind::Llvm ? imports.compile_bridges() : std::vector<std::string>{};
   const auto llvm = emit_llvm(tir, plan, output == OutputKind::Object, test.empty() ? "main" : test, bridges,
-      {options.thin_lto, stats.limit, &stats.codegen_units}, partitions);
+      {options.thin_lto, stats.limit, &stats.codegen_units, target.triple}, partitions);
   stats.backend = elapsed(clock);
   if (!statistics) report(stats, options);
   if (output == OutputKind::Check)
@@ -305,7 +364,8 @@ ElfLinkConfig native_elf_link_config() {
 }
 
 std::string native_build_inputs(std::string_view source, const CompileOptions& options) {
-  const auto config = native_elf_link_config();
+  const auto& target = resolve_target(options);
+  const auto config = target_elf_link_config(options);
   llvm::json::Array files;
   ImportSession imports(options);
   llvm::json::Array modules;
@@ -314,7 +374,7 @@ std::string native_build_inputs(std::string_view source, const CompileOptions& o
   if (!source.empty()) {
     SourceMap sources;
     Ast ast;
-    try { ast = resolve_modules(source, imports.resolver(), module_options(options), sources); }
+    try { ast = resolve_modules(source, target_resolver(imports, target), module_options(options), sources); }
     catch (DiagnosticError& error) { sources.annotate(error); throw; }
     for (const auto& file : sources.files) if (file.path != "<memory>") { files.push_back(file.path); modules.push_back(file.path); }
     for (const auto& function : ast.functions()) if (!function.owner && function.name == "main" && sources.primary(function.span)) entrypoint = true;
@@ -329,30 +389,34 @@ std::string native_build_inputs(std::string_view source, const CompileOptions& o
     // Thin archives and linker scripts can refer to additional, unreported files.
     if (!bytes.starts_with("\x7f" "ELF") && bytes != "!<arch>\n" && !bytes.starts_with("BC\xc0\xde")) cacheable = false;
   }
-#ifdef TAIPAN_HOST_LIBSTDCXX
-  files.push_back(TAIPAN_HOST_LIBSTDCXX);
-  files.push_back(TAIPAN_HOST_LIBM);
+#if defined(TAIPAN_HOST_LIBSTDCXX) && defined(TAIPAN_HOST_LIBM)
+  if (target.triple.empty()) {
+    files.push_back(TAIPAN_HOST_LIBSTDCXX);
+    files.push_back(TAIPAN_HOST_LIBM);
+  }
 #endif
   for (const auto &path : config.startup_objs) files.push_back(path.string());
   for (const auto &path : config.termination_objs) files.push_back(path.string());
   for (const auto &argument : config.runtime_args)
     if (std::filesystem::path(argument).is_absolute()) files.push_back(argument);
-  files.push_back(config.dynamic_linker.string());
+  if (!config.dynamic_linker.empty()) files.push_back(config.dynamic_linker.string());
 #ifdef TAIPAN_NATIVE_ELF_LINK
-  files.push_back(TAIPAN_HOST_LIBGCC);
-  files.push_back(TAIPAN_HOST_LIBC);
+  if (target.triple.empty()) {
+    files.push_back(TAIPAN_HOST_LIBGCC);
+    files.push_back(TAIPAN_HOST_LIBC);
 #ifdef TAIPAN_HOST_LIBC_SHARED
-  files.push_back(TAIPAN_HOST_LIBC_SHARED);
+    files.push_back(TAIPAN_HOST_LIBC_SHARED);
 #endif
 #ifdef TAIPAN_HOST_LIBC_NONSHARED
-  files.push_back(TAIPAN_HOST_LIBC_NONSHARED);
+    files.push_back(TAIPAN_HOST_LIBC_NONSHARED);
 #endif
 #ifdef TAIPAN_HOST_LIBGCC_SHARED
-  files.push_back(TAIPAN_HOST_LIBGCC_SHARED);
+    files.push_back(TAIPAN_HOST_LIBGCC_SHARED);
 #endif
 #ifdef TAIPAN_HOST_LIBGCC_SCRIPT
-  files.push_back(TAIPAN_HOST_LIBGCC_SCRIPT);
+    files.push_back(TAIPAN_HOST_LIBGCC_SCRIPT);
 #endif
+  }
   dl_iterate_phdr([](dl_phdr_info *info, std::size_t, void *data) {
     const std::filesystem::path path(info->dlpi_name);
     if (path.is_absolute()) static_cast<llvm::json::Array *>(data)->push_back(path.string());
@@ -360,7 +424,7 @@ std::string native_build_inputs(std::string_view source, const CompileOptions& o
   }, &files);
 #endif
   return llvm::formatv("{0}\n", llvm::json::Value(llvm::json::Object{
-      {"version", 1}, {"cacheable", cacheable},
+      {"version", 1}, {"cacheable", cacheable}, {"target", std::string(target.name)},
       {"entrypoint", entrypoint}, {"modules", std::move(modules)},
       {"files", std::move(files)}})).str();
 }
@@ -369,6 +433,9 @@ LinkResult build_executable(std::string_view source,
                             const std::filesystem::path &output,
                             const ElfLinkConfig &config, std::string_view test, const CompileOptions& options) {
 
+  const auto& target = resolve_target(options);
+  if (!target.triple.empty() && config.emulation != target.emulation)
+    throw DiagnosticError(DiagnosticKind::Semantic, "ELF configuration does not match the selected target", {});
   bool uses_cpp = false;
   auto configured = options;
   configured.output_path = output;
@@ -396,20 +463,18 @@ LinkResult build_executable(std::string_view source,
   stats.link_threads = std::min(stats.limit, std::max(1U, stats.codegen_units + static_cast<unsigned>(options.objects.size())));
   auto link_clock = Clock::now();
 
-  std::vector<std::string> arguments = {
-      "ld.lld",
-      "-m",
-      config.emulation,
-      "-pie",
-      "--eh-frame-hdr",
-      "--dynamic-linker",
-      config.dynamic_linker.string(),
-      "-o",
-      output.string(),
-  };
+  std::vector<std::string> arguments = {"ld.lld", "-m", config.emulation, "-o", output.string()};
+  if (!target.triple.empty()) {
+    arguments.insert(arguments.end(), {"-static", "--entry=_start", "--undefined=main",
+        "--no-undefined", "--gc-sections", "--no-relax"});
+  } else {
+    arguments.insert(arguments.end(), {"-pie", "--eh-frame-hdr", "--dynamic-linker", config.dynamic_linker.string()});
+  }
 
   arguments.push_back("--threads=" + std::to_string(stats.link_threads));
   if (options.thin_lto) {
+    if (target.name == "riscv64-linux-gnu")
+      arguments.push_back("--mllvm=-mattr=+m,+a,+f,+d,+c");
     arguments.push_back("--thinlto-jobs=" + std::to_string(stats.link_threads));
     arguments.push_back("--lto-O2");
   }
@@ -424,7 +489,7 @@ LinkResult build_executable(std::string_view source,
     arguments.push_back("-L" + path.string());
   for (const auto& library : options.libraries) arguments.push_back("-l" + library);
   if (uses_cpp) {
-#ifdef TAIPAN_HOST_LIBSTDCXX
+#if defined(TAIPAN_HOST_LIBSTDCXX) && defined(TAIPAN_HOST_LIBM)
     arguments.push_back(TAIPAN_HOST_LIBSTDCXX);
     arguments.push_back(TAIPAN_HOST_LIBM);
 #else

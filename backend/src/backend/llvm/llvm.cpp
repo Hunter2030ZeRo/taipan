@@ -38,6 +38,28 @@
 
 namespace taipan {
 
+// Keep the cross runtime boundary explicit for --check and IR/object output
+// as well as ELF builds. A missing provider must never select the host's ABI.
+static void require_cross_runtime(std::string_view name, Span span) {
+    static const std::set<std::string_view> supported{
+        "__taipan_print", "__taipan_assert", "__taipan_str_free", "__taipan_str_len",
+        "__taipan_int_check", "__taipan_int_binary", "__taipan_int_ratio", "__taipan_int_convert",
+        "__taipan_int_from_float", "__taipan_check_shift", "__taipan_check_range_step",
+        "__taipan_builtin_empty", "__taipan_array_index", "__taipan_slice_index", "__taipan_slice_normalize",
+        "memcpy", "memmove", "memset",
+    };
+    if (!supported.contains(name))
+        throw DiagnosticError(DiagnosticKind::Semantic,
+            "cross target lacks runtime support for " + std::string(name), span);
+}
+
+static void validate_cross_runtime(const llvm::Module& module) {
+    for (const auto& fn : module) {
+        if (!fn.isDeclaration() || fn.isIntrinsic() || fn.use_empty()) continue;
+        require_cross_runtime(std::string_view(fn.getName()), {});
+    }
+}
+
 std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::string_view entrypoint,
                       const std::vector<std::string>& bridges, const CodegenOptions& options,
                       std::vector<std::string>* partitions) {
@@ -82,13 +104,35 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         if (llvm::InitializeNativeTarget() || llvm::InitializeNativeTargetAsmPrinter()) {
             throw DiagnosticError(DiagnosticKind::Internal, "cannot initialize native LLVM target", {});
         }
+#ifdef TAIPAN_CROSS_AARCH64
+        LLVMInitializeAArch64TargetInfo();
+        LLVMInitializeAArch64Target();
+        LLVMInitializeAArch64TargetMC();
+        LLVMInitializeAArch64AsmPrinter();
+#endif
+#ifdef TAIPAN_CROSS_RISCV64
+        LLVMInitializeRISCVTargetInfo();
+        LLVMInitializeRISCVTarget();
+        LLVMInitializeRISCVTargetMC();
+        LLVMInitializeRISCVAsmPrinter();
+#endif
     });
-    const llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+    const bool cross = !options.target_triple.empty();
+    const llvm::Triple triple(cross ? std::string(options.target_triple) : llvm::sys::getDefaultTargetTriple());
+    if (cross && !bridges.empty())
+        throw DiagnosticError(DiagnosticKind::Semantic, "cross targets do not support foreign bridges", {});
     std::string target_error;
     const auto* target_description = llvm::TargetRegistry::lookupTarget(triple, target_error);
     if (!target_description) throw DiagnosticError(DiagnosticKind::Internal, target_error, {});
+    llvm::TargetOptions target_options;
+    const bool rv64 = cross && triple.getArch() == llvm::Triple::riscv64;
+    const auto features = rv64 ? "+m,+a,+f,+d,+c" : "";
+    if (rv64) {
+        target_options.MCOptions.ABIName = "lp64d";
+        module.addModuleFlag(llvm::Module::Error, "target-abi", llvm::MDString::get(context, "lp64d"));
+    }
     std::unique_ptr<llvm::TargetMachine> machine(target_description->createTargetMachine(
-        triple, "generic", "", llvm::TargetOptions{}, llvm::Reloc::PIC_));
+        triple, rv64 ? "generic-rv64" : "generic", features, target_options, llvm::Reloc::PIC_));
     if (!machine) throw DiagnosticError(DiagnosticKind::Internal, "cannot create target machine", {});
     module.setTargetTriple(triple);
     module.setDataLayout(machine->createDataLayout());
@@ -189,6 +233,11 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) called.at(task->function.value) = true;
     }
     for (const auto& function : tir.functions) {
+        if (cross && function.foreign)
+            throw DiagnosticError(DiagnosticKind::Semantic, "cross targets do not support foreign declarations", {});
+        if (cross && (function.name == "_start" || function.name == "memcpy"
+                || function.name == "memmove" || function.name == "memset"))
+            throw DiagnosticError(DiagnosticKind::Semantic, function.name + " is reserved for the cross runtime", {});
         if (function.foreign && !called.at(function.id.value)) {
             functions.push_back(nullptr);
             continue;
@@ -643,6 +692,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 const auto& value = function.values.at(id.value);
                 llvm::Value* emitted;
                 if (const auto* executor = std::get_if<TirExecutorCreate>(&value.kind)) {
+                    if (cross) require_cross_runtime("__taipan_executor_create", value.span);
                     const auto create = module.getOrInsertFunction("__taipan_executor_create",
                         llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt32Ty(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
                     emitted = builder.CreateCall(create, {builder.getInt32(static_cast<unsigned>(executor->mode)),
@@ -883,6 +933,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         default: throw DiagnosticError(DiagnosticKind::Internal, "invalid float operation", value.span);
                         }
                     } else if (operand_type == tir.types.string()) {
+                        if (cross) require_cross_runtime("__taipan_str_compare", value.span);
                         const auto runtime = module.getOrInsertFunction("__taipan_str_compare", llvm::FunctionType::get(builder.getInt32Ty(),
                             {builder.getPtrTy(), builder.getInt64Ty(), builder.getPtrTy(), builder.getInt64Ty()}, false));
                         auto* compared = builder.CreateCall(runtime, {builder.CreateExtractValue(lhs, {0}), builder.CreateExtractValue(lhs, {1}),
@@ -963,21 +1014,34 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         case BuiltinId::StringRepeat: name = "__taipan_str_repeat"; break;
                         case BuiltinId::StringIndex: name = "__taipan_str_index"; break;
                         case BuiltinId::StringSlice: name = "__taipan_str_slice"; break;
-                        case BuiltinId::StringFind: {
-                            name = "__taipan_str_find";
+                        case BuiltinId::StringFind:
+                        case BuiltinId::StringCount:
+                        case BuiltinId::StringStartsWith:
+                        case BuiltinId::StringEndsWith:
                             if (ids.size() == 2) arguments.push_back(builder.getInt64(0));
-                            if (ids.size() < 4) {
-                                const auto length = module.getOrInsertFunction("__taipan_str_len", llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy(), builder.getInt64Ty()}, false));
-                                arguments.push_back(builder.CreateCall(length, {arguments[0], arguments[1]}));
+                            // The runtime clamps the upper bound to the scalar length.
+                            if (ids.size() < 4) arguments.push_back(builder.getInt64(INT64_MAX));
+                            if (builtin->builtin == BuiltinId::StringFind) name = "__taipan_str_find";
+                            else if (builtin->builtin == BuiltinId::StringCount) name = "__taipan_str_count";
+                            else {
+                                name = "__taipan_str_affix";
+                                arguments.push_back(builder.getInt32(builtin->builtin == BuiltinId::StringEndsWith));
                             }
                             break;
-                        }
+                        case BuiltinId::StringRemovePrefix:
+                        case BuiltinId::StringRemoveSuffix:
+                            name = "__taipan_str_remove_affix";
+                            arguments.push_back(builder.getInt32(builtin->builtin == BuiltinId::StringRemoveSuffix));
+                            break;
                         case BuiltinId::StringReplace:
                             name = "__taipan_str_replace";
                             if (ids.size() == 3) arguments.push_back(builder.getInt64(-1));
                             break;
                         case BuiltinId::StringStrip:
-                            name = "__taipan_str_strip";
+                        case BuiltinId::StringLStrip:
+                        case BuiltinId::StringRStrip:
+                            name = builtin->builtin == BuiltinId::StringLStrip ? "__taipan_str_lstrip"
+                                : builtin->builtin == BuiltinId::StringRStrip ? "__taipan_str_rstrip" : "__taipan_str_strip";
                             if (ids.size() == 1) { arguments.push_back(llvm::ConstantPointerNull::get(builder.getPtrTy())); arguments.push_back(builder.getInt64(0)); }
                             arguments.push_back(builder.getInt32(ids.size() > 1));
                             break;
@@ -991,10 +1055,14 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         std::vector<llvm::Type*> parameters;
                         for (auto* argument : arguments) parameters.push_back(argument->getType());
                         const bool string_result = value.type == tir.types.string();
-                        llvm::Type* result_type = string_result ? static_cast<llvm::Type*>(builder.getPtrTy()) : builder.getInt64Ty();
+                        const bool boolean_result = value.type == tir.types.boolean();
+                        llvm::Type* result_type = string_result ? static_cast<llvm::Type*>(builder.getPtrTy())
+                            : boolean_result ? builder.getInt32Ty() : builder.getInt64Ty();
+                        if (cross) require_cross_runtime(name, value.span);
                         const auto runtime = module.getOrInsertFunction(name, llvm::FunctionType::get(result_type, parameters, false));
                         emitted = builder.CreateCall(runtime, arguments);
-                        if (string_result) {
+                        if (boolean_result) emitted = builder.CreateICmpNE(emitted, builder.getInt32(0));
+                        else if (string_result) {
                             const auto bytes = module.getOrInsertFunction("__taipan_str_bytes", llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
                             auto* length = builder.CreateCall(bytes, {emitted});
                             emitted = builder.CreateInsertValue(llvm::PoisonValue::get(managed_string_type), emitted, {0});
@@ -1003,6 +1071,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         }
                     } else if (builtin->builtin == BuiltinId::BufferCreate) {
                         auto* length = definition(builtin->arguments.at(0), value.span);
+                        if (cross) require_cross_runtime("__taipan_buffer_alloc", value.span);
                         const auto runtime = module.getOrInsertFunction("__taipan_buffer_alloc",
                             llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty()}, false));
                         auto* data = builder.CreateCall(runtime, {length});
@@ -1103,6 +1172,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         break;
                     case TypeKind::F32:
                     case TypeKind::F64:
+                        if (cross)
+                            throw DiagnosticError(DiagnosticKind::Semantic, "cross targets do not support floating-point print", value.span);
                         kind = tir.types.get(function.values.at(argument.value).type).kind == TypeKind::F32 ? TAIPAN_PRINT_F32 : TAIPAN_PRINT_F64;
                         scalar = builder.CreateBitCast(kind == TAIPAN_PRINT_F32 ? builder.CreateFPExt(printed, builder.getDoubleTy()) : printed, builder.getInt64Ty());
                         break;
@@ -1256,6 +1327,11 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         if (llvm::Linker::linkModules(module, std::move(*imported), llvm::Linker::Flags::LinkOnlyNeeded))
             throw std::runtime_error("cannot link foreign bridge bitcode");
     }
+    if (cross) validate_cross_runtime(module);
+    // Preserve the floating-point ABI and ISA when LLD creates the ThinLTO
+    // target machine from bitcode, independently of the compiler instance.
+    if (rv64) for (auto& function : module)
+        if (!function.isDeclaration()) function.addFnAttr("target-features", features);
     std::string errors;
     llvm::raw_string_ostream error_stream(errors);
     if (llvm::verifyModule(module, &error_stream)) {

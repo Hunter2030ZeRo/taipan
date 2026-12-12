@@ -1,0 +1,26 @@
+enum PortError:
+    Negative(value: i64)
+    TooLarge(message: str)
+
+def port(n: i64) -> Result[u16, PortError]:
+    if n < 0:
+        return Result.Err(PortError.Negative(n))
+    if n > 65535:
+        return Result.Err(PortError.TooLarge("port out of range"))
+    return Result.Ok(u16(n))
+
+def check(n: i64) -> Result[bool, PortError]:
+    number: auto = try port(n)
+    return Result.Ok(number > 0)
+
+def main() -> None:
+    for n in [443, -1, 70000]:
+        match check(n):
+            case Result.Ok(enabled):
+                print(enabled)
+            case Result.Err(error):
+                match error:
+                    case PortError.Negative(value):
+                        print(value)
+                    case PortError.TooLarge(message):
+                        print(message)

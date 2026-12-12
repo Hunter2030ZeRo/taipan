@@ -22,6 +22,45 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
     return {std::string(model_.types.name(type)), span};
 }
 
+void Semantic::specialize_lambda(const AstCallExpr& call, const AstLambdaExpr& lambda, Span span) {
+    if (call.arguments.size() != lambda.parameters.size())
+        throw DiagnosticError(DiagnosticKind::Semantic, "incorrect lambda argument count", span);
+    auto infer = [&](AstExprId id) {
+        const auto type = known_type(id).value_or(literal_context(id));
+        if (model_.types.is_scoped_handle(type))
+            throw DiagnosticError(DiagnosticKind::Semantic, "lambda cannot accept or return a scoped handle", ast_.expr(id).span);
+        return type == model_.types.string_literal() ? model_.types.string() : type;
+    };
+    // The source position identifies the expression across calls and modules.
+    // '$' cannot occur in a source identifier.
+    const auto origin = ast_.expr(call.callee).span;
+    AstNamedType key{"$lambda" + std::to_string(origin.start), origin};
+    AstFunction function;
+    function.span = origin;
+    std::unordered_map<std::string, LocalSymbol> parameters;
+    for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+        const auto type = infer(call.arguments[i]);
+        const auto& parameter = lambda.parameters[i];
+        parameters.emplace(parameter.name, LocalSymbol{SymbolId{next_symbol_++}, type});
+        key.arguments.push_back(type_argument(type, parameter.span));
+        function.parameters.push_back({parameter.name, key.arguments.back(), parameter.span});
+    }
+    function.name = GenericContext::spelling(key);
+    if (functions_.contains(function.name)) {
+        generics_->rewrite(call.callee, AstNameExpr{function.name});
+        throw GenericRestart{};
+    }
+    // This pass always restarts after specialization. Infer in the lambda's
+    // own scope. The next pass checks its body as an ordinary safe function.
+    locals_ = std::move(parameters);
+    narrowed_.clear();
+    self_type_.reset();
+    receiver_.reset();
+    unsafe_depth_ = 0;
+    function.return_type = type_argument(infer(lambda.body), ast_.expr(lambda.body).span);
+    generics_->instantiate_lambda(call.callee, std::move(function), lambda.body);
+}
+
 void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     if (!generics_) return;
     const auto source = ast_.expr(id);
@@ -57,6 +96,8 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     }
     auto callee_id = call->callee;
     const auto callee = ast_.expr(callee_id);
+    if (const auto* lambda = std::get_if<AstLambdaExpr>(&callee.kind))
+        specialize_lambda(*call, *lambda, source.span);
     const auto* applied = std::get_if<AstTypeApplyExpr>(&callee.kind);
     const auto* name = std::get_if<AstNameExpr>(applied ? &ast_.expr(applied->object).kind : &callee.kind);
     const AstFunction* function = name && !locals_.contains(name->name) ? generics_->function(name->name) : nullptr;

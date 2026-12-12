@@ -76,6 +76,8 @@ Ast relocate(const Ast& source, std::size_t base, const std::string& path) {
     Ast result;
     for (auto value : source.expressions()) {
         value.span = shifted(value.span, base);
+        if (auto* lambda = std::get_if<AstLambdaExpr>(&value.kind))
+            for (auto& parameter : lambda->parameters) parameter.span = shifted(parameter.span, base);
         if (auto* applied = std::get_if<AstTypeApplyExpr>(&value.kind)) for (auto& type : applied->arguments) shift_type(type, base);
         (void)result.add_expr(std::move(value));
     }
@@ -136,7 +138,13 @@ std::vector<std::string> components(std::string_view name) {
         start = dot + 1;
     }
 }
-std::string qualified(const Unit& unit, std::string_view name) { return unit.prefix.empty() ? std::string(name) : unit.prefix + "." + std::string(name); }
+std::string qualified(const Unit& unit, std::string_view name) {
+    if (!unit.prefix.empty()) return unit.prefix + "." + std::string(name);
+    // A declaration in the entry module can shadow the prelude locally, but
+    // must not change what Result means inside an imported module.
+    if (name == "Result" && !unit.ast.module_imports.empty()) return "__taipan_module_0.Result";
+    return std::string(name);
+}
 
 void bind_import(Namespace& space, const std::string& name, Binding value, Span span) {
     const auto found = space.members.find(name);
@@ -274,9 +282,14 @@ struct Composer {
                 throw DiagnosticError(DiagnosticKind::Semantic, "import alias cannot be shadowed: " + name, {});
     }
 
-    struct Scope { std::set<std::string> locals, parameters; };
+    struct Scope {
+        std::set<std::string> locals, parameters;
+        std::map<std::string, AstExprId> lambdas;
+        const std::set<std::string>* outer_locals{};
+    };
     void local(const Unit& unit, Scope& scope, const std::string& name, Span span) {
         if (unit.foreign_aliases.contains(name)) throw DiagnosticError(DiagnosticKind::Semantic, "import alias cannot be shadowed: " + name, span);
+        if (scope.lambdas.contains(name)) throw DiagnosticError(DiagnosticKind::Semantic, "cannot rebind a lambda: " + name, span);
         scope.locals.insert(name);
     }
     struct Resolved { Binding binding; std::vector<std::string> members; };
@@ -313,9 +326,40 @@ struct Composer {
         if (const auto* member = std::get_if<AstMemberExpr>(&value)) if (const auto base = expression_path(ast, member->object)) return *base + "." + member->name;
         return {};
     }
-    AstExprId expression(const Unit& unit, AstExprId id, const Scope& scope) {
+    AstExprId expression(const Unit& unit, AstExprId id, const Scope& scope, bool direct = false) {
         auto result = unit.ast.expr(id);
-        if (const auto path = expression_path(unit.ast, id)) if (const auto found = resolve(unit, *path, scope.locals, result.span)) {
+        if (auto* lambda = std::get_if<AstLambdaExpr>(&result.kind)) {
+            if (!direct)
+                throw DiagnosticError(DiagnosticKind::Semantic, "lambda requires a direct call or an auto local binding", result.span);
+            if (!scope.parameters.empty() || scope.outer_locals)
+                throw DiagnosticError(DiagnosticKind::Semantic, "nested lambdas and lambdas in generic declarations are not supported", result.span);
+            Scope inner;
+            inner.outer_locals = &scope.locals;
+            for (const auto& parameter : lambda->parameters) {
+                if (inner.locals.contains(parameter.name))
+                    throw DiagnosticError(DiagnosticKind::Semantic, "duplicate lambda parameter: " + parameter.name, parameter.span);
+                local(unit, inner, parameter.name, parameter.span);
+            }
+            lambda->body = expression(unit, lambda->body, inner);
+            return output.add_expr(std::move(result));
+        }
+        if (const auto* name = std::get_if<AstNameExpr>(&result.kind)) {
+            if (const auto it = scope.lambdas.find(name->name); it != scope.lambdas.end()) {
+                if (!direct) throw DiagnosticError(DiagnosticKind::Semantic, "lambda binding can only be called directly", result.span);
+                // The definition was checked to have no captures. Resolve a fresh
+                // body for each use, independent of names shadowed at the call.
+                return expression(unit, it->second, {}, true);
+            }
+        }
+        const auto path = expression_path(unit.ast, id);
+        if (path && scope.outer_locals) {
+            // A local can shadow an imported namespace. Check the root before
+            // module resolution folds qualified paths into a single symbol.
+            const auto root = path->substr(0, path->find('.'));
+            if (scope.outer_locals->contains(root) && !scope.locals.contains(root))
+                throw DiagnosticError(DiagnosticKind::Semantic, "lambda cannot capture local '" + root + "'; pass it as a parameter", result.span);
+        }
+        if (path) if (const auto found = resolve(unit, *path, scope.locals, result.span)) {
             if (found->binding.space) throw DiagnosticError(DiagnosticKind::Semantic, "module namespace cannot be used as a value", result.span);
             auto value = output.add_expr({found->binding.constant ? AstExprKind{AstIntegerExpr{*found->binding.constant}} : AstExprKind{AstNameExpr{found->binding.symbol}}, result.span});
             for (const auto& member : found->members) value = output.add_expr({AstMemberExpr{value, member}, result.span});
@@ -326,7 +370,7 @@ struct Composer {
             using T = std::decay_t<decltype(value)>;
             if constexpr (requires { value.operand; }) child(value.operand);
             else if constexpr (std::is_same_v<T, AstBinaryExpr>) { child(value.lhs); child(value.rhs); }
-            else if constexpr (std::is_same_v<T, AstCallExpr>) { child(value.callee); for (auto& argument : value.arguments) child(argument); }
+            else if constexpr (std::is_same_v<T, AstCallExpr>) { value.callee = expression(unit, value.callee, scope, true); for (auto& argument : value.arguments) child(argument); }
             else if constexpr (std::is_same_v<T, AstTypeApplyExpr>) { child(value.object); for (auto& argument : value.arguments) argument = type(unit, argument, scope); }
             else if constexpr (std::is_same_v<T, AstMemberExpr>) child(value.object);
             else if constexpr (std::is_same_v<T, AstIndexExpr>) { child(value.object); child(value.index); }
@@ -343,6 +387,21 @@ struct Composer {
         std::vector<AstStmtId> result;
         for (const auto id : source) {
             auto statement = unit.ast.stmt(id);
+            if (const auto* var = std::get_if<AstVariableStmt>(&statement.kind);
+                var && std::holds_alternative<AstLambdaExpr>(unit.ast.expr(var->initializer).kind)) {
+                if (var->type.name != "auto" || var->type.pointers || !var->type.arguments.empty())
+                    throw DiagnosticError(DiagnosticKind::Semantic, "a lambda binding requires auto", var->type.span);
+                if (scope.locals.contains(var->name))
+                    throw DiagnosticError(DiagnosticKind::Semantic, "duplicate local: " + var->name, statement.span);
+                // Check lexical captures even if there are no calls. A static
+                // lambda name does not need a runtime value or a cleanup slot.
+                (void)expression(unit, var->initializer, scope, true);
+                local(unit, scope, var->name, statement.span);
+                scope.lambdas.emplace(var->name, var->initializer);
+                continue;
+            }
+            if (const auto* assign = std::get_if<AstAssignStmt>(&statement.kind); assign && scope.lambdas.contains(assign->name))
+                throw DiagnosticError(DiagnosticKind::Semantic, "cannot rebind a lambda: " + assign->name, statement.span);
             auto expr = [&](AstExprId& value) { value = expression(unit, value, scope); };
             std::visit([&](auto& value) {
                 using T = std::decay_t<decltype(value)>;
@@ -434,7 +493,11 @@ struct Composer {
 Ast resolve_modules(std::string_view source, const ForeignResolver& foreign, const ModuleOptions& options, SourceMap& sources) {
     Composer composer{foreign, options, sources, {}, {}, {}, {}};
     composer.load({options.source_path.empty() ? "<memory>" : options.source_path, std::string(source)}, {});
-    if (composer.units.size() == 1 && composer.units.front()->ast.module_imports.empty()) return std::move(composer.units.front()->ast);
+    const auto& entry = composer.units.front()->ast;
+    if (composer.units.size() == 1 && entry.module_imports.empty() &&
+        std::none_of(entry.expressions().begin(), entry.expressions().end(),
+                     [](const auto& expr) { return std::holds_alternative<AstLambdaExpr>(expr.kind); }))
+        return std::move(composer.units.front()->ast);
     // Keep entry declarations first so its main/test names and legacy IDs retain
     // their role. All units are parsed before generic/semantic resolution.
     for (const auto& unit : composer.units) composer.append(*unit);

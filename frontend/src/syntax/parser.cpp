@@ -428,7 +428,8 @@ AstStmtId Parser::parse_statement() {
     return parse_variable();
   } else if (at(TokenKind::Identifier) && at(TokenKind::Equal, 1)) {
     return parse_assignment();
-  } else if (at(TokenKind::Identifier) || at(TokenKind::String) || at(TokenKind::LParen) || at(TokenKind::Star) || at(TokenKind::Ampersand) || at(TokenKind::LBracket)) {
+  } else if (at(TokenKind::Identifier) || at(TokenKind::String) || at(TokenKind::LParen)
+             || at(TokenKind::Star) || at(TokenKind::Ampersand) || at(TokenKind::LBracket) || at(TokenKind::Try)) {
     const auto start = current().span.start;
     const auto value = parse_expression();
     if (at(TokenKind::Equal)) {
@@ -578,7 +579,25 @@ AstStmtId Parser::parse_return() {
   });
 }
 
-AstExprId Parser::parse_expression() { return parse_or(); }
+AstExprId Parser::parse_expression() {
+  if (!at(TokenKind::Lambda)) return parse_or();
+
+  const auto start = advance().span.start;
+  const auto outer = value_names_;
+  std::vector<AstLambdaParameter> parameters;
+  while (!at(TokenKind::Colon)) {
+    const auto name = expect(TokenKind::Identifier, "expected lambda parameter");
+    parameters.push_back({name.text, name.span});
+    value_names_.insert(name.text);
+    if (!at(TokenKind::Comma)) break;
+    advance();
+  }
+  expect(TokenKind::Colon, "expected ':' before lambda expression");
+  const auto body = parse_expression();
+  value_names_ = outer;
+  return ast_.add_expr({AstLambdaExpr{std::move(parameters), body},
+                        {start, ast_.expr(body).span.end}});
+}
 
 AstExprId Parser::parse_or() {
   auto lhs = parse_and();
@@ -889,6 +908,11 @@ AstExprId Parser::parse_multiplicative() {
 }
 
 AstExprId Parser::parse_unary() {
+  if (at(TokenKind::Try)) {
+    const auto start = advance().span.start;
+    const auto operand = parse_unary();
+    return ast_.add_expr({AstPropagateExpr{operand}, {start, ast_.expr(operand).span.end}});
+  }
   if (at(TokenKind::Ampersand) || at(TokenKind::Star)) {
     const auto token = advance();
     const auto operand = parse_unary();

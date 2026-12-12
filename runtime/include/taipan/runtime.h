@@ -55,8 +55,13 @@ void *__taipan_str_repeat(const char *data, int64_t bytes, int64_t count);
 void *__taipan_str_index(const char *data, int64_t bytes, int64_t index);
 void *__taipan_str_slice(const char *data, int64_t bytes, int64_t start, int64_t stop, int64_t step, uint32_t present);
 int64_t __taipan_str_find(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop);
+int64_t __taipan_str_count(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop);
+uint32_t __taipan_str_affix(const char *data, int64_t bytes, const char *affix, int64_t size, int64_t start, int64_t stop, uint32_t suffix);
+void *__taipan_str_remove_affix(const char *data, int64_t bytes, const char *affix, int64_t size, uint32_t suffix);
 void *__taipan_str_replace(const char *data, int64_t bytes, const char *old, int64_t nold, const char *next, int64_t nnext, int64_t count);
 void *__taipan_str_strip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);
+void *__taipan_str_lstrip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);
+void *__taipan_str_rstrip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);
 void *__taipan_str_case(const char *data, int64_t bytes, uint32_t upper);
 
 #ifdef __cplusplus

@@ -2,6 +2,7 @@
 #include "taipan/syntax/ast.hpp"
 #include <map>
 #include <functional>
+#include <set>
 
 namespace taipan {
 struct GenericRestart {};
@@ -21,7 +22,9 @@ public:
     const AstFunction* function(std::string_view name) const;
     const AstStruct* structure(std::string_view name) const;
     const AstEnum* enumeration(std::string_view name) const;
+    bool is_result(AstEnumId id) const { return results_.contains(id); }
     std::string instantiate(const AstFunction& function, const std::vector<AstNamedType>& arguments);
+    [[noreturn]] void instantiate_lambda(AstExprId callee, AstFunction function, AstExprId body);
     const std::vector<GenericInstance>& instances() const { return instances_; }
     AstNamedType substitute(AstNamedType type, const std::map<std::string, AstNamedType>& bindings) const;
     static std::string spelling(const AstNamedType& type);
@@ -34,6 +37,8 @@ private:
     std::map<std::string, unsigned> kinds_;
     std::map<std::string, std::string> cache_;
     std::vector<GenericInstance> instances_;
+    bool standard_result_{};
+    std::set<AstEnumId> results_;
     std::map<std::string, AstNamedType> bind(const std::vector<AstGenericParameter>& parameters,
                                            const std::vector<AstNamedType>& arguments, Span span) const;
     AstExprId expression(AstExprId id, const std::map<std::string, AstNamedType>& bindings);

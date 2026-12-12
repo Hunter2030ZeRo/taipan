@@ -55,6 +55,9 @@ if(BUILD_TESTING AND TAIPAN_BUILD_COMPILER)
     add_test(NAME slice_pipeline COMMAND taipan_slice_tests)
     if(TAIPAN_NATIVE_ELF_LINK AND TARGET hiss)
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        add_test(NAME cross_targets_pipeline COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cross-targets.py
+            $<TARGET_FILE:taipanc> ${CMAKE_CURRENT_BINARY_DIR}/hiss/hiss ${CMAKE_CURRENT_BINARY_DIR})
         add_test(NAME executor_runtime_pipeline COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/executor-runtime.py
             ${TAIPAN_INTEROP_CLANG} ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})

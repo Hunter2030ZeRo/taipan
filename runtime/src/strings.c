@@ -126,24 +126,56 @@ void *__taipan_str_slice(const char *data, int64_t bytes, int64_t start, int64_t
     return result;
 }
 
-int64_t __taipan_str_find(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop) {
+/* Return the starting scalar index and the half-open byte window. A start
+ * beyond the string rejects even an empty needle, unlike an empty slice. */
+static int64_t search_window(const char *data, int64_t bytes, int64_t start, int64_t stop,
+                             size_t *begin, size_t *end) {
+    if (start == 0 && stop == INT64_MAX) {
+        *begin = 0;
+        *end = (size_t)bytes;
+        return 0;
+    }
     const int64_t length = __taipan_str_len(data, bytes);
     if (start > length) return -1;
     start = slice_bound(start, length, 0);
     stop = slice_bound(stop, length, 0);
     if (stop < start) return -1;
-    size_t offset = byte_offset(data, bytes, start), end = byte_offset(data, bytes, stop);
-    for (int64_t index = start; index <= stop; ++index) {
+    *begin = byte_offset(data, bytes, start);
+    *end = stop == length ? (size_t)bytes : byte_offset(data, bytes, stop);
+    return start;
+}
+
+int64_t __taipan_str_find(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop) {
+    size_t offset, end;
+    const int64_t first = search_window(data, bytes, start, stop, &offset, &end);
+    if (first < 0) return -1;
+    for (int64_t index = first;; ++index) {
         if ((uint64_t)size <= end - offset && !memcmp(data + offset, needle, (size_t)size)) return index;
-        if (index == stop) break;
+        if (offset == end) break;
         uint32_t point;
         offset = __taipan_str_next(data, bytes, offset, &point);
     }
     return -1;
 }
 
-void *__taipan_str_replace(const char *data, int64_t bytes, const char *old, int64_t nold, const char *next, int64_t nnext, int64_t count) {
-    const int64_t maximum = count < 0 ? INT64_MAX : count;
+uint32_t __taipan_str_affix(const char *data, int64_t bytes, const char *affix, int64_t size,
+                            int64_t start, int64_t stop, uint32_t suffix) {
+    size_t begin, end;
+    if (search_window(data, bytes, start, stop, &begin, &end) < 0 || (uint64_t)size > end - begin) return 0;
+    const size_t offset = suffix ? end - (size_t)size : begin;
+    return !memcmp(data + offset, affix, (size_t)size);
+}
+
+void *__taipan_str_remove_affix(const char *data, int64_t bytes, const char *affix, int64_t size, uint32_t suffix) {
+    if (!__taipan_str_affix(data, bytes, affix, size, 0, INT64_MAX, suffix)) size = 0;
+    char *result = __taipan_str_alloc(bytes - size);
+    memcpy(result, data + (suffix ? 0 : size), (size_t)(bytes - size));
+    return result;
+}
+
+/* Non-overlapping matches. For an empty needle, advance by one scalar
+ * after each match and include the boundary just past the last scalar. */
+static int64_t count_matches(const char *data, int64_t bytes, const char *old, int64_t nold, int64_t maximum) {
     int64_t matches = 0;
     size_t offset = 0;
     while (offset <= (size_t)bytes && matches < maximum) {
@@ -155,6 +187,17 @@ void *__taipan_str_replace(const char *data, int64_t bytes, const char *old, int
         uint32_t point;
         offset = __taipan_str_next(data, bytes, offset, &point);
     }
+    return matches;
+}
+
+int64_t __taipan_str_count(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop) {
+    size_t begin, end;
+    if (search_window(data, bytes, start, stop, &begin, &end) < 0) return 0;
+    return count_matches(data + begin, (int64_t)(end - begin), needle, size, INT64_MAX);
+}
+
+void *__taipan_str_replace(const char *data, int64_t bytes, const char *old, int64_t nold, const char *next, int64_t nnext, int64_t count) {
+    const int64_t matches = count_matches(data, bytes, old, nold, count < 0 ? INT64_MAX : count);
     int64_t size = bytes;
     if (nnext >= nold) {
         const int64_t extra = nnext - nold;
@@ -162,7 +205,7 @@ void *__taipan_str_replace(const char *data, int64_t bytes, const char *old, int
         size += matches * extra;
     } else size -= matches * (nold - nnext);
     char *result = __taipan_str_alloc(size);
-    offset = 0;
+    size_t offset = 0;
     size_t written = 0;
     int64_t replaced = 0;
     while (offset <= (size_t)bytes) {

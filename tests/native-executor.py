@@ -592,6 +592,42 @@ def main() -> None:
     assert not run(compiler, source, "-o", binary).stderr
     assert run(binary).stdout == b"0\n1\n"
 
+    # Propagating Err leaves before the explicit join. The local job must
+    # still see its managed capture before the caller observes the error.
+    source.write_text('''from std.concurrent import Task, Executor
+
+def mark(text: str) -> None:
+    print(text)
+
+def source(n: i64) -> Result[i64, str]:
+    print(n)
+    if n < 0:
+        return Result.Err("failed".upper())
+    return Result.Ok(n)
+
+def forward[T, E](value: Result[T, E]) -> Result[T, E]:
+    return Result.Ok(try value)
+
+def check(n: i64) -> Result[bool, str]:
+    local: auto = Executor(mode="local")
+    msg: auto = "child".upper()
+    job: auto = Task(mark, msg, executor=local)
+    v: auto = try forward(source(n))
+    job.join()
+    return Result.Ok(v > 0)
+
+def main() -> None:
+    for n in [-1, 1]:
+        match check(n):
+            case Result.Ok(ok):
+                print(ok)
+            case Result.Err(reason):
+                print(reason)
+''')
+    diagnostic = run(compiler, source, "-o", binary).stderr
+    assert diagnostic.count(b"automatically joined") == 1, diagnostic
+    assert run(binary).stdout == b"-1\nCHILD\nFAILED\n1\nCHILD\nTrue\n"
+
     # One warning per submission site, even across multiple exits and
     # repeated calls. Attribute the partial join to the imported source.
     (directory / "jobs.tp").write_text(CONCURRENT + '''def emit(value: i64) -> None:

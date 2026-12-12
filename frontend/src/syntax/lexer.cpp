@@ -81,6 +81,8 @@ std::vector<Token> Lexer::lex() const {
                 const auto word = source_.substr(begin, offset - begin);
                 auto kind = TokenKind::Identifier;
                 if (word == "def") kind = TokenKind::Def;
+                else if (word == "lambda") kind = TokenKind::Lambda;
+                else if (word == "try") kind = TokenKind::Try;
                 else if (word == "struct") kind = TokenKind::Struct;
                 else if (word == "proto") kind = TokenKind::Proto;
                 else if (word == "enum") kind = TokenKind::Enum;

@@ -15,20 +15,35 @@ static int strip_point(uint32_t point, const char *chars, int64_t bytes, uint32_
     return 0;
 }
 
-void *__taipan_str_strip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars) {
+static void *strip(const char *data, int64_t bytes, const char *chars, int64_t nchar,
+                   uint32_t explicit_chars, int left, int right) {
     size_t offset = 0, begin = 0, end = 0;
-    int leading = 1;
     while (offset < (size_t)bytes) {
         uint32_t point;
         const size_t next = __taipan_str_next(data, bytes, offset, &point);
-        if (!strip_point(point, chars, nchar, explicit_chars)) { leading = 0; end = next; }
-        if (leading) begin = next;
+        if (!strip_point(point, chars, nchar, explicit_chars)) {
+            end = next;
+            if (!right) break;
+        } else if (left && !end) begin = next;
         offset = next;
     }
-    if (leading) begin = end = (size_t)bytes;
+    if (!right) end = (size_t)bytes;
+    if (end < begin) end = begin;
     char *result = __taipan_str_alloc((int64_t)(end - begin));
     memcpy(result, data + begin, end - begin);
     return result;
+}
+
+void *__taipan_str_strip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars) {
+    return strip(data, bytes, chars, nchar, explicit_chars, 1, 1);
+}
+
+void *__taipan_str_lstrip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars) {
+    return strip(data, bytes, chars, nchar, explicit_chars, 1, 0);
+}
+
+void *__taipan_str_rstrip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars) {
+    return strip(data, bytes, chars, nchar, explicit_chars, 0, 1);
 }
 
 void *__taipan_str_case(const char *data, int64_t bytes, uint32_t upper) {

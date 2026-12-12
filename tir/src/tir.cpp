@@ -243,6 +243,27 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         kind = TirAddress{places.at(target.root), target.fields};
       } else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&expr.kind)) {
         kind = TirLoad{expression(pointer->operand)};
+      } else if (const auto* propagation = std::get_if<AstPropagateExpr>(&expr.kind)) {
+        const auto input = expression(propagation->operand);
+        const auto tag = emit_value(TirTag{input}, tir.types.u32(), expr.span);
+        const auto zero = emit_value(TirInteger{0}, tir.types.u32(), expr.span);
+        const auto ok = emit_value(TirBinary{BinaryOp::Equal, tag, zero}, tir.types.boolean(), expr.span);
+        const auto success = new_block(), failure = new_block();
+        function.blocks.at(current->value).terminator = TirBranch{ok, success, failure};
+
+        // Only the error path owns these temporaries. Rewrap the same E since
+        // the enclosing function can have a different success type.
+        current = failure;
+        scopes.push_back({false, {}, {}});
+        const auto error_type = tir.types.get(function.return_type).parameters.at(1);
+        const auto error = emit_value(TirEnumField{input, 1}, error_type, expr.span);
+        const auto result = emit_value(TirEnumConstruct{1, {error}}, function.return_type, expr.span);
+        return_value(result, expr.span);
+        cleanup_to(0);
+        scopes.pop_back();
+
+        current = success;
+        kind = TirEnumField{input, 0};
       } else if (const auto constructor = semantics.enum_constructors.find(id); constructor != semantics.enum_constructors.end()) {
         std::vector<ValueId> arguments;
         if (const auto* call = std::get_if<AstCallExpr>(&expr.kind))

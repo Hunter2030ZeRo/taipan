@@ -1,7 +1,9 @@
 #pragma once
 #include <stdint.h>
 #include <float.h>
+#if !defined(__STDC_HOSTED__) || __STDC_HOSTED__
 #include <string.h>
+#endif
 
 /* Shared, allocation-free arithmetic for frontend constants and runtime checks.
    All inputs/results are fixed-width two's-complement bit patterns. */
@@ -86,6 +88,10 @@ static inline int taipan_integer_ratio(uint64_t lhs, uint64_t rhs, unsigned widt
         bits |= (uint64_t)(exponent + 1023) << 52;
         bits |= mantissa & ((UINT64_C(1) << 52) - 1);
     }
+#if !defined(__STDC_HOSTED__) || __STDC_HOSTED__
     memcpy(result, &bits, sizeof(*result));
+#else
+    __builtin_memcpy(result, &bits, sizeof(*result));
+#endif
     return TAIPAN_INT_OK;
 }

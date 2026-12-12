@@ -8,6 +8,8 @@ namespace taipan {
 
 enum class TokenKind {
   Def,
+  Lambda,
+  Try,
   Struct,
   Proto,
   Enum,

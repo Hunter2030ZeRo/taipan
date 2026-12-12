@@ -69,6 +69,19 @@ int main() {
         reject("def f(x: Optional[i64]) -> None:\n    if x is not None:\n        while True:\n            print(x + 1)\n            x = None\n", "print requires");
         reject("def f(x: Optional[i64]) -> None:\n    if x is None and x > 0:\n        return\n", "invalid binary operand");
         reject("def f() -> None:\n    print(None == None)\n", "invalid binary operand");
-        std::cout << "enum, exhaustive match and Optional frontend checks passed\n";
+        const std::string propagation =
+            "def flag(value: Result[i64, str]) -> Result[bool, str]:\n"
+            "    return Result.Ok(try value > 0)\n";
+        (void)analyze_source(propagation);
+        (void)analyze_source("def f(x: Result[None, str]) -> Result[None, str]:\n"
+                             "    try x\n    return Result.Ok(None)\n");
+        require(format_source(propagation) == propagation, "try must be separated from its operand");
+        reject("def f(x: i64) -> Result[i64, str]:\n    return Result.Ok(try x)\n", "Result[T, E] operand");
+        reject("def f(x: Result[i64, str]) -> i64:\n    return try x\n", "function returning Result");
+        reject("def f(x: Result[i64, i32]) -> Result[i64, str]:\n    return Result.Ok(try x)\n", "propagated error type");
+        reject("def f(x: Result[i64, str]) -> None:\n    match x:\n        case Result.Ok(v):\n            print(v)\n", "non-exhaustive");
+        reject("enum Result[T, E]:\n    Ok(x: T)\n    Err(e: E)\n"
+               "def f(x: Result[i64, str]) -> Result[i64, str]:\n    return Result.Ok(try x)\n", "Result[T, E] operand");
+        std::cout << "enum, exhaustive match, Result and Optional frontend checks passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

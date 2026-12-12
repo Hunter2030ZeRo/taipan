@@ -7,6 +7,11 @@ syntax, safety rules, runnable examples and open design decisions.
 The initial Go toolchain provides `hiss build`, `run`, `check`, `explain`, `test`, `fmt` and
 `lint`. See [Hiss usage and build instructions](hiss/README.md).
 
+Use `taipanc --list-targets` to see the targets built into this compiler.
+`taipanc --target aarch64-linux-gnu app.tp -o app-arm64` and
+`hiss build app.tp --target riscv64-linux-gnu -o app-rv64` produce static
+Linux executables with a [limited cross runtime](docs/specification.md#targets).
+
 The compiler can select parallel local TIR analysis for substantial independent
 work. Optional ThinLTO adds summary bitcode and bounded parallel backend jobs;
 Hiss coordinates the total thread budget. See [parallel build and ThinLTO](docs/parallel-build.md).
@@ -23,6 +28,9 @@ See [libmemprove architecture and proof limits](docs/libmemprove.md).
 For tagged enums, exhaustive `match/case` and `Optional[T]` with Python-style
 None checks, see [the runnable example](examples/enum.tp) and
 [the current implementation scope](docs/stage0-implementation.md).
+The [Result example](examples/result.tp) uses `try port(n)` to propagate typed
+errors and `match` to handle them. [Python-style lambdas](examples/lambdas.tp)
+support direct calls and local `auto` bindings without captures.
 
 User-defined `[T]` generics and unsafe `T*` pointers have runnable examples in
 [generics.tp](examples/generics.tp) and [pointers.tp](examples/pointers.tp).

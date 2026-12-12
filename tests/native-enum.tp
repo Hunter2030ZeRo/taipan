@@ -51,7 +51,32 @@ def choose(value: Optional[i64]) -> i64:
         return 0
     return value + 1
 
+def read_text(flag: bool) -> Result[str, str]:
+    if flag:
+        return Result.Ok("Hello".upper())
+    return Result.Err("bad".upper())
+
+def measured(flag: bool) -> Result[i64, str]:
+    scratch: auto = Buffer(32)
+    scratch.write(0, 1)
+    return Result.Ok(len(try read_text(flag)))
+
+def valid(flag: bool) -> Result[None, str]:
+    try measured(flag)
+    return Result.Ok(None)
+
 def audit() -> i64:
+    for i in range(8):
+        match measured(i % 2 == 0):
+            case Result.Ok(length):
+                assert(i % 2 == 0 and length == 5)
+            case Result.Err(reason):
+                assert(i % 2 == 1 and reason == "BAD")
+    match valid(True):
+        case Result.Ok(_):
+            assert(True)
+        case Result.Err(_):
+            assert(False)
     point: Optional[Point] = Point(1)
     old_point: auto = point
     if point is not None:

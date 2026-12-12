@@ -118,7 +118,7 @@
     },
     "builtinTypes": {
       "name": "support.type.builtin.taipan",
-      "match": "\\b(?:i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|str|char|bool|Buffer|None|Self|Optional|Array|Slice)\\b"
+      "match": "\\b(?:i8|u8|i16|u16|i32|u32|i64|u64|f32|f64|str|char|bool|Buffer|None|Self|Optional|Result|Array|Slice)\\b"
     },
     "constants": {
       "name": "constant.language.boolean.taipan",
@@ -144,7 +144,11 @@
         },
         {
           "name": "keyword.control.flow.taipan",
-          "match": "\\b(?:return|unsafe)\\b"
+          "match": "\\b(?:return|unsafe|try)\\b"
+        },
+        {
+          "name": "storage.type.function.taipan",
+          "match": "\\blambda\\b"
         },
         {
           "name": "keyword.operator.logical.taipan",
@@ -173,8 +177,16 @@
       "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
     },
     "builtinCalls": {
-      "name": "support.function.builtin.taipan",
-      "match": "\\b(?:print|Print|range|len|abs|min|max|sum|all|any|bool|int|float|ord|chr)(?=[ \\t]*\\()"
+      "patterns": [
+        {
+          "name": "support.function.builtin.taipan",
+          "match": "\\b(?:print|Print|range|len|abs|min|max|sum|all|any|bool|int|float|ord|chr)(?=[ \\t]*\\()"
+        },
+        {
+          "name": "support.function.builtin.taipan",
+          "match": "(?<=\\.)(?:find|count|startswith|endswith|removeprefix|removesuffix|strip|lstrip|rstrip|replace|upper|lower)(?=[ \\t]*\\()"
+        }
+      ]
     },
     "functionCalls": {
       "name": "entity.name.function.call.taipan",

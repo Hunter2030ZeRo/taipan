@@ -1,0 +1,6 @@
+def main() -> None:
+    square: auto = lambda x: x * x
+    add: auto = lambda x, y: x + y
+    print(square(6))
+    print(add(2, 3))
+    print((lambda text: text.upper())("taipan"))
