@@ -17,9 +17,8 @@ def main() -> None:
 
 The two calls submit independent work to one shared executor. A discarded Task
 handle still belongs to the creating scope. Submission does not wait for the
-callback to complete. Arguments are evaluated once before submission; the task
-observes those scalar values even if the parent later reassigns its binding.
-This does not introduce payload cloning or shared mutable captures.
+callback to complete. Arguments are evaluated once before submission. The task
+observes the original values even if the parent later reassigns a binding.
 
 ## Execution modes
 
@@ -51,10 +50,37 @@ iteration reuses their storage. Submitting several tasks in the same scope lets
 them run concurrently; putting a single task inside each iteration does not
 create a group that outlives those iterations.
 
-The initial safe boundary accepts direct, non-generic Taipan functions with
-integer, floating-point, bool or char parameters and a scalar or None return.
-Mutable parameter access, receivers, direct FFI targets and managed values,
-pointers, views or aggregates crossing the task boundary are diagnosed.
+Task accepts direct, non-generic Taipan functions with a scalar or None return.
+Arguments may be integers, floats, bool, char, Buffer, str or plain structs
+composed recursively of these types. The frame stores scalar values and
+descriptors for shared data. Capturing a Buffer never clones its payload.
+
+```python
+def read_first(data: Buffer) -> None:
+    assert(data.read(0) == 7)
+
+def main() -> None:
+    pool: auto = Executor(mode="pool", workers=2)
+    data: auto = Buffer(1)
+    data.write(0, 7)
+    if data.length() > 0:
+        Task(read_first, data, executor=pool)
+        Task(read_first, data, executor=pool)
+        assert(data.read(0) == 7)
+        # Writing data here would conflict with the readers.
+    data.write(0, 8)
+```
+
+The borrow lasts until the lexical join, even for local execution. Parent
+and sibling reads can overlap. A write through any alias of a field that a
+child may read is rejected, including writes made through helper functions.
+An unrelated field can still be written. Rebinding to a fresh Buffer permits
+writes to the new storage while the frame retains the old storage.
+`taipanc --explain-memory` shows managed arguments, Buffer paths and join sites.
+
+Mutable parameter access, receivers, direct FFI targets, pointers, views,
+arrays, sum types, handles and `@resource` wrappers are excluded. A releaser
+does not establish whether concurrent reads of an external handle are safe.
 Functions may still use ordinary local resources and explicitly unsafe FFI
 internally. The unsafe binding author remains responsible for foreign thread
 safety. Scalar return values are discarded; result retrieval and await are not
@@ -69,7 +95,7 @@ avoid claiming general inter-task ownership inference before it exists.
 
 The hosted adapter is a separate static archive member. Executor/task
 bookkeeping allocates and uses pthreads; `@no_alloc` rejects its creation paths.
-Scalar argument frames use compiler-owned stack storage, kept alive until join.
+Argument frames use compiler-owned stack storage, kept alive until join.
 Completion synchronization publishes callback results before the frame can be
 reused. Executor shutdown waits for worker termination before freeing its state.
 
@@ -79,5 +105,5 @@ Executor API freestanding. Programs that never use Executor/Task do not select
 the hosted adapter from the archive. External linking of emitted LLVM/object
 files should include `-pthread`; taipanc's ELF path supplies its thread library.
 
-Still pending: async def/await lowering, result access, managed captures, public
-cancellation/detach, stackful fibers and target-specific freestanding providers.
+Async def/await lowering, result access, mutable captures, cancellation,
+stackful fibers and target-specific freestanding providers remain pending.

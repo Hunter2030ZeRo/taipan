@@ -131,6 +131,29 @@ public:
   bool is_scoped_handle(TypeId id) const {
     return get(id).kind == TypeKind::Executor || get(id).kind == TypeKind::Task;
   }
+  bool is_task_result(TypeId id) const {
+    return id.value < size() && (id == void_ || is_task_scalar(id));
+  }
+  // Only the descriptor crosses the task boundary for managed leaves.
+  // libmemprove checks the actual access effects and the lifetime until join.
+  bool is_task_capture(TypeId id) const {
+    std::vector<std::uint8_t> state;
+    const auto visit = [&](auto&& self, TypeId current) -> bool {
+      if (current.value >= size()) return false;
+      if (is_task_scalar(current) || current == buffer_ || current == string_) return true;
+      const auto& type = get(current);
+      if (type.kind != TypeKind::Struct || type.resource) return false;
+      if (state.empty()) state.resize(size());
+      auto& status = state[current.value];
+      if (status) return status == 2;
+      status = 1;
+      for (const auto field : type.parameters)
+        if (!self(self, field)) return false;
+      status = 2;
+      return true;
+    };
+    return visit(visit, id);
+  }
   std::optional<TypeId> named_integer(std::string_view name) const {
     for (const auto id : {i8_, u8_, i16_, u16_, i32_, u32_, i64_, u64_}) if (this->name(id) == name) return id;
     return {};
@@ -309,6 +332,9 @@ public:
     return visit(id);
   }
 private:
+  bool is_task_scalar(TypeId id) const {
+    return is_numeric(id) || id == bool_ || id == char_;
+  }
   bool contains_resource(TypeId id, bool mutable_only) const {
     std::vector<bool> visited(types_.size());
     std::function<bool(TypeId)> visit = [&](TypeId current) {

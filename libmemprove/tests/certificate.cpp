@@ -13,6 +13,64 @@ namespace {
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+
+void check_task_borrows() {
+    using namespace taipan;
+    const auto captures = analyze_source(R"(struct Pair:
+    left: Buffer
+    right: Buffer
+def inspect(item: Pair) -> u32:
+    return item.left.read(0)
+def relay(item: Pair) -> None:
+    local: auto = Executor(mode="local")
+    Task(inspect, item, executor=local)
+def share(pair: Pair, flag: bool) -> None:
+    pool: auto = Executor(mode="thread")
+    Task(relay, pair, executor=pool)
+    if flag:
+        pair.right.write(0, 7)
+)");
+    const auto shared_tir = lower_tir(captures.ast, captures.semantics);
+    const auto shared_plan = plan_memory(shared_tir, analyze_memory(shared_tir));
+    require(verify_execution_lifetimes(shared_tir, shared_plan)
+            && verify_managed_identities(shared_tir, shared_plan), "valid nested Task borrow rejected");
+    const auto& caller = shared_plan.functions.at(2);
+    require(!caller.buffer_lifetime, "Task frame requires guarded RAII");
+    require(shared_plan.functions[1].managed_identity->summary.accesses[0] == managed::Demand{{0}},
+            "nested Task lost field demand or included a disjoint field");
+    auto damaged = shared_plan;
+    auto reader = std::make_shared<managed::Certificate>(*caller.managed_identity);
+    bool removed = false;
+    for (auto& state : reader->alias_in) {
+        // One Task site. Remove only its edges, preserving the shape,
+        // symmetry, reflexivity and all ordinary alias facts.
+        require(!state.empty(), "missing Task alias row");
+        const auto site = state.size() - 1;
+        if (state[site].size() == 1) continue;
+        for (std::size_t i = 0; i < site; ++i) state[i].erase(site);
+        state[site] = {site};
+        removed = true;
+    }
+    require(removed, "missing live reader across conditional CFG edge");
+    damaged.functions[2].managed_identity = reader;
+    require(!verify_managed_identities(shared_tir, damaged), "lost Task reader edges accepted");
+    damaged = shared_plan;
+    auto relay = std::make_shared<managed::Certificate>(*shared_plan.functions[1].managed_identity);
+    relay->summary.accesses[0].clear();
+    damaged.functions[1].managed_identity = relay;
+    require(!verify_managed_identities(shared_tir, damaged), "incomplete Task read summary accepted");
+    damaged = shared_plan;
+    relay = std::make_shared<managed::Certificate>(*shared_plan.functions[1].managed_identity);
+    relay->summary.writes[0].insert({1});
+    damaged.functions[1].managed_identity = relay;
+    require(!verify_managed_identities(shared_tir, damaged), "Task with a potential writer accepted");
+    auto unsafe_capture = shared_tir;
+    unsafe_capture.functions[1].parameter_access[0] = AccessMode::InOut;
+    require(!verify_execution_lifetimes(unsafe_capture, shared_plan), "mutable Task parameter accepted on replay");
+    unsafe_capture = shared_tir;
+    unsafe_capture.functions[1].parameters[0] = unsafe_capture.types.pointer_type(unsafe_capture.types.i32());
+    require(!verify_execution_lifetimes(unsafe_capture, shared_plan), "invalid Task argument ABI accepted on replay");
+}
 }
 
 int main() {
@@ -179,6 +237,7 @@ int main() {
         for (auto& block : bad_execution.functions[1].cleanups)
             for (auto& point : block) point.executors.clear();
         require(!verify_execution_lifetimes(execution_tir, bad_execution), "executor closure obligation lost");
+        check_task_borrows();
         // Enumerate small carrier sequences independently of the guard code.
         // Exactly one release is expected for any nonempty active group only
         // when no external alias is retained.

@@ -153,6 +153,61 @@ theorem alias_join_sound {a b : Alias} {actual : Objects}
   · exact Or.inl (aOK x y same)
   · exact Or.inr (bOK x y same)
 
+-- A task can read several different identities. Its synthetic reader is a
+-- set of edges, not a new identity equating all of its inputs.
+abbrev Captures := Nat → Identity → Prop
+abbrev Readers := Nat → Carrier → Prop
+def readersValid (edges : Readers) (jobs : Captures) (actual : Objects) : Prop :=
+  ∀ site c, jobs site (actual c) → edges site c
+
+theorem submit_sound {edges jobs actual relation}
+    (validReaders : readersValid edges jobs actual) (known : aliasValid relation actual)
+    (site : Nat) (inputs : Carrier → Prop) :
+    readersValid
+      (fun t c => if t = site then ∃ src, inputs src ∧ relation src c else edges t c)
+      (fun t obj => if t = site then ∃ src, inputs src ∧ actual src = obj else jobs t obj)
+      actual := by
+  intro t c h
+  by_cases same : t = site
+  · simp only [same, if_true] at h ⊢
+    obtain ⟨src, input, eq⟩ := h
+    exact ⟨src, input, known src c eq⟩
+  · simp only [same, if_false] at h ⊢
+    exact validReaders t c h
+
+theorem reader_reference_sound {edges jobs actual}
+    (known : readersValid edges jobs actual) (dst src : Carrier) :
+    readersValid (fun t c => edges t (if c = dst then src else c))
+      jobs (reference actual dst src) := by
+  intro t c h
+  by_cases same : c = dst
+  · simp only [reference, same, if_true] at h ⊢
+    exact known t src h
+  · simp only [reference, same, if_false] at h ⊢
+    exact known t c h
+
+-- Freshness must include objects held only by a child after parent rebind.
+theorem reader_fresh_sound {edges jobs actual}
+    (known : readersValid edges jobs actual) (dst : Carrier) (id : Identity)
+    (fresh : ∀ t, ¬jobs t id) :
+    readersValid (fun t c => c ≠ dst ∧ edges t c) jobs (freshObject actual dst id) := by
+  intro t c h
+  by_cases same : c = dst
+  · exact False.elim (fresh t (by simpa [freshObject, same] using h))
+  · exact ⟨same, known t c (by simpa [freshObject, same] using h)⟩
+
+theorem finish_sound {edges jobs actual}
+    (known : readersValid edges jobs actual) (site : Nat) :
+    readersValid (fun t c => t ≠ site ∧ edges t c)
+      (fun t obj => t ≠ site ∧ jobs t obj) actual := by
+  intro t c h
+  exact ⟨h.1, known t c h.2⟩
+
+theorem write_excludes_readers {edges jobs actual}
+    (known : readersValid edges jobs actual) (target : Carrier)
+    (allowed : ∀ t, ¬edges t target) :
+    ∀ t, ¬jobs t (actual target) := fun t shared => allowed t (known t target shared)
+
 -- Liveness transfer is monotone: an over-approximation of successor demands
 -- cannot lose any required surviving or newly generated demand.
 def liveTransfer (out killed generated : Carrier → Prop) : Carrier → Prop :=
@@ -200,6 +255,11 @@ theorem grounded_in_closed_set {seeds facts : List Nat} {next : Nat → List Nat
 #print axioms reference_sound
 #print axioms fresh_sound
 #print axioms alias_join_sound
+#print axioms submit_sound
+#print axioms reader_reference_sound
+#print axioms reader_fresh_sound
+#print axioms finish_sound
+#print axioms write_excludes_readers
 #print axioms no_alias_if_excluded
 #print axioms liveness_monotone
 #print axioms grow_grounded

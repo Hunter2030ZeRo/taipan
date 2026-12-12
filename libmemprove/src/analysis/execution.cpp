@@ -1,5 +1,6 @@
 #include "analysis/memory.hpp"
 #include "execution_rules.hpp"
+#include "task.hpp"
 #include "taipan/support/diagnostic.hpp"
 
 #include <algorithm>
@@ -69,8 +70,7 @@ std::optional<ExecutionFlow> project_execution(const Tir& tir, const TirFunction
     std::vector<std::optional<std::size_t>> parents(f.values.size());
     for (std::size_t i = 0; i < f.values.size(); ++i) {
         if (const auto* task = std::get_if<TirTaskCreate>(&f.values[i].kind)) {
-            if (task->executor.value >= f.values.size()
-                || tir.types.get(f.values[task->executor.value].type).kind != TypeKind::Executor) return std::nullopt;
+            if (!analysis_detail::valid_task_signature(tir, f, f.values[i].type, *task)) return std::nullopt;
             const auto parent = source_site(task->executor);
             if (!parent) return std::nullopt;
             parents[i] = *parent;

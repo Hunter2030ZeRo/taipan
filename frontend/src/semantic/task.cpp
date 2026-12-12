@@ -83,12 +83,12 @@ TypeId Semantic::task_expression(AstExprId id, std::string_view name, std::optio
     const auto& declaration = ast_.function(function.id);
     if (declaration.foreign || declaration.owner || function.receiver)
         fail("Task target must be a direct Taipan function without a receiver or FFI signature", ast_.expr(target_id).span);
-    const auto scalar = [&](TypeId type) {
-        return model_.types.is_numeric(type) || type == model_.types.boolean() || type == model_.types.character();
-    };
-    if (!std::all_of(function.parameters.begin(), function.parameters.end(), scalar)
-        || (function.return_type != model_.types.void_type() && !scalar(function.return_type)))
-        fail("Task currently requires scalar parameters and a scalar or None result; managed captures, pointers, views and aggregates need task lifetime contracts", ast_.expr(target_id).span);
+    for (const auto type : function.parameters)
+        if (!model_.types.is_task_capture(type))
+            fail("unsupported Task capture type " + std::string(model_.types.name(type))
+                + "; expected a scalar, Buffer, str or a plain struct of these types", ast_.expr(target_id).span);
+    if (!model_.types.is_task_result(function.return_type))
+        fail("Task target must return a scalar or None", ast_.expr(target_id).span);
     for (std::size_t i = 0; i < model_.types.size(); ++i)
         if (model_.types.get(TypeId{static_cast<std::uint32_t>(i)}).releaser == function.id)
             fail("resource release function is reserved for automatic cleanup", ast_.expr(target_id).span);

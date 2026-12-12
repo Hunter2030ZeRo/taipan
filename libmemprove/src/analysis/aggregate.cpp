@@ -79,6 +79,9 @@ struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> aft
 struct Carrier { bool value{}; std::size_t index{}; Path path; auto operator<=>(const Carrier&) const = default; };
 struct AliasFlow {
     std::map<Carrier, std::size_t> ids;
+    // One synthetic reader per Task site, after all ordinary carriers.
+    // It can overlap several leaves without making them aliases of each other.
+    std::map<std::size_t, std::size_t> readers;
     std::vector<Aliases> incoming;
 };
 void fresh(Aliases& state, std::size_t destination) {
@@ -112,6 +115,17 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
     const auto* id = std::get_if<ValueId>(&instruction);
     if (!id) return;
     const auto& value = function.values[id->value];
+    if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
+        const auto reader = flow.readers.find(id->value);
+        if (reader == flow.readers.end()) return;
+        std::vector<std::size_t> inputs;
+        const auto& summary = summaries.at(task->function.value);
+        for (std::size_t i = 0; i < task->arguments.size(); ++i)
+            for (const auto& path : summary.accesses.at(i))
+                inputs.push_back(flow.ids.at({true, task->arguments[i].value, path}));
+        reference(state, reader->second, inputs);
+        return;
+    }
     if (std::holds_alternative<TirReceiver>(value.kind)) return; // Initialized together with the call result.
     if (const auto* call = std::get_if<TirCall>(&value.kind)) {
         struct Copy { std::size_t destination; std::vector<std::size_t> sources; };
@@ -156,6 +170,15 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
         if (roots.empty()) fresh(state, destination); else reference(state, destination, roots);
     }
 }
+// End a borrow at its lexical join, including a join on an outgoing edge.
+// An ordinary argument temporary may have been dropped much earlier.
+void finish_readers(const TirBlock& block, std::size_t position, std::size_t& next,
+                    const AliasFlow& flow, Aliases& state) {
+    while (next < block.cleanups.size() && block.cleanups[next].before_instruction == position)
+        for (const auto task : block.cleanups[next++].tasks)
+            if (const auto found = flow.readers.find(task.value); found != flow.readers.end())
+                fresh(state, found->second);
+}
 AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
                   Shapes& shapes, const std::vector<Aliases>* certificate = nullptr) {
     AliasFlow result;
@@ -163,11 +186,27 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
         for (const auto& [path, kind] : shapes.get(function.places[i].type)) { (void)kind; result.ids.emplace(Carrier{false, i, path}, result.ids.size()); }
     for (std::size_t i = 0; i < function.values.size(); ++i)
         for (const auto& [path, kind] : shapes.get(function.values[i].type)) { (void)kind; result.ids.emplace(Carrier{true, i, path}, result.ids.size()); }
-    Aliases empty(result.ids.size());
+    for (std::size_t i = 0; i < function.values.size(); ++i)
+        if (const auto* task = std::get_if<TirTaskCreate>(&function.values[i].kind)) {
+            const auto& summary = summaries.at(task->function.value);
+            if (std::ranges::any_of(summary.writes, [](const Demand& paths) { return !paths.empty(); }))
+                throw DiagnosticError(DiagnosticKind::Semantic, "Task target may mutate a captured resource", function.values[i].span);
+            if (std::ranges::any_of(summary.accesses, [](const Demand& paths) { return !paths.empty(); }))
+                result.readers.emplace(i, result.ids.size() + result.readers.size());
+        }
+    Aliases empty(result.ids.size() + result.readers.size());
     for (std::size_t i = 0; i < empty.size(); ++i) empty[i].insert(i);
     result.incoming.resize(function.blocks.size(), empty);
     std::vector<Aliases> outgoing(function.blocks.size(), empty);
     const auto control = analyze_control_flow(function);
+    auto transfer = [&](const TirBlock& block, Aliases& state) {
+        std::size_t next = 0;
+        for (std::size_t i = 0; i < block.instructions.size(); ++i) {
+            finish_readers(block, i, next, result, state);
+            transition(tir, function, block.instructions[i], summaries, shapes, result, state);
+        }
+        finish_readers(block, block.instructions.size(), next, result, state);
+    };
     if (certificate) {
         result.incoming = *certificate;
         check(result.incoming.size() == function.blocks.size());
@@ -178,8 +217,7 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
         }
         for (auto block : control.order) {
             auto state = result.incoming[block.value];
-            for (const auto& instruction : function.blocks[block.value].instructions)
-                transition(tir, function, instruction, summaries, shapes, result, state);
+            transfer(function.blocks[block.value], state);
             for (const auto successor : control.successors[block.value])
                 check(included(state, result.incoming[successor.value]));
         }
@@ -193,7 +231,7 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
             if (block != function.entry) for (const auto previous : control.predecessors[block.value])
                 for (std::size_t i = 0; i < state.size(); ++i) merge(state[i], outgoing[previous.value][i]);
             result.incoming[block.value] = state;
-            for (const auto& instruction : function.blocks[block.value].instructions) transition(tir, function, instruction, summaries, shapes, result, state);
+            transfer(function.blocks[block.value], state);
             changed |= state != outgoing[block.value]; outgoing[block.value] = std::move(state);
         }
     } while (changed);
@@ -374,6 +412,12 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
                     for (const auto& path : needed) if (prefix(path, construct->fields[j])) live.values[construct->arguments[j].value].insert(Path(path.begin() + 1, path.end()));
             } else if (const auto* builtin = std::get_if<TirBuiltinCall>(&value.kind)) {
                 for (const auto argument : builtin->arguments) all(argument);
+            } else if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
+                // Propagate the child's demand back to the parent's callers.
+                // Distinct formal parameters can alias at a call site.
+                const auto& summary = summaries.at(task->function.value);
+                for (std::size_t j = 0; j < task->arguments.size(); ++j)
+                    merge(live.values[task->arguments[j].value], summary.accesses.at(j));
             } else if (const auto* load = std::get_if<TirLoad>(&value.kind)) all(load->pointer);
             else {
                 const auto* call = std::get_if<TirCall>(&value.kind);
@@ -620,8 +664,17 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
         for (const auto block : analyze_control_flow(function).order) {
             auto relations = alias.incoming[block.value];
             const auto& instructions = function.blocks[block.value].instructions;
+            std::size_t next = 0;
             for (std::size_t i = 0; i < instructions.size(); ++i) {
+                finish_readers(function.blocks[block.value], i, next, alias, relations);
                 auto mutate = [&](ValueId target, const Path& path, Span span) {
+                    const auto target_id = carrier(alias, true, target.value, path);
+                    if (target_id && !alias.readers.empty()) {
+                        const auto& links = relations[*target_id];
+                        const bool captured = links.lower_bound(alias.ids.size()) != links.end();
+                        if (!permission_rules::writes[false][captured])
+                            throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live Task capture", span);
+                    }
                     const auto& roots = at(flow.values[target.value], path);
                     bool relevant = false;
                     for (const auto& root : roots) if (mutable_origin(tir, root) && tir.types.get(root.kind).releaser != function.id) relevant = true;
@@ -629,7 +682,6 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                     const auto& owners = at(flow.owners[target.value], path);
                     const auto owner = owners.size() == 1 ? std::optional{*owners.begin()} : std::nullopt;
                     const auto& after = live.after[block.value][i];
-                    const auto target_id = carrier(alias, true, target.value, path);
                     auto overlaps = [&](bool value, std::size_t index, const Path& other) {
                         const auto id = carrier(alias, value, index, other);
                         return target_id && id && relations[*target_id].contains(*id);

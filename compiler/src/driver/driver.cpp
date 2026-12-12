@@ -141,6 +141,23 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
       report << "  managed summary: return dependencies=" << outputs << "; accessed parameter leaves=" << reads
              << "; written parameter leaves=" << writes << '\n';
     }
+    for (std::size_t site = 0; site < function.values.size(); ++site) {
+      const auto* task = std::get_if<TirTaskCreate>(&function.values[site].kind);
+      if (!task) continue;
+      const auto& target = tir.functions.at(task->function.value);
+      const auto& identity = plan.functions.at(task->function.value).managed_identity;
+      for (std::size_t arg = 0; arg < task->arguments.size(); ++arg) {
+        const auto type = target.parameters[arg];
+        if (!tir.types.is_resource(type)) continue;
+        report << "  Task " << site << " -> " << target.name << " argument " << arg
+               << " (" << tir.types.name(type) << ") retained until join";
+        if (identity) for (const auto& path : identity->summary.accesses.at(arg)) {
+          report << "; shared read of Buffer";
+          for (const auto field : path) report << '.' << field;
+        }
+        report << '\n';
+      }
+    }
     if (const auto& physical = plan.functions[i].buffer_lifetime) {
       std::size_t states = 0, direct = 0, skip = 0, guarded = 0;
       for (const auto& block : physical->incoming) states += block.size();
@@ -190,6 +207,10 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
         for (const auto id : cleanup.values) report << ' ' << id.value;
         report << "; bindings:";
         for (const auto id : cleanup.places) report << ' ' << id.value;
+        if (!cleanup.tasks.empty()) {
+          report << "; join before release:";
+          for (const auto id : cleanup.tasks) report << ' ' << id.value;
+        }
         report << "; retained aliases excluded\n";
       }
     if (tir.types.get(function.return_type).kind == TypeKind::Slice) {

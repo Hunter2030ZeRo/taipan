@@ -714,11 +714,12 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   automatic release and external pointer contracts are described in
   [resources.md](resources.md); see [interop.md](interop.md) for ABI/build limits.
 - [Executor/Task calls](executors.md) are implemented for ordinary named
-  functions with scalar arguments and scalar/None results. Shared local, pool
+  functions with scalar/None results. Arguments support scalars and scoped
+  read sharing of Buffer, str and nested plain structs. Shared local, pool
   and dedicated-thread executors use compiler-generated lexical joins and
   RAII shutdown. Hosted bookkeeping allocates and pthread support is selected
   only by programs using it. Result access, async/await state-machine lowering,
-  managed captures, handle escape and cancellation are not implemented. The
+  mutable captures, handle escape and cancellation are not implemented. The
   [private executor core](task-executor.md) remains freestanding and allocation-free;
   that does not make the hosted adapter a freestanding source API.
 - Integer arithmetic is checked in all builds. Fixed-width bitwise operations

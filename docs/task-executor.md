@@ -105,9 +105,9 @@ fiber). This core implements neither worker ownership nor stackful switching.
 The hosted adapter in `executor.c` supplies the source-level executor object's
 configuration, worker management and shutdown. TIR cleanup metadata joins tasks
 before releasing parent resources and closes executors owned by the scope.
-Sharing an executor does not extend a child's creating scope. The first source
-implementation restricts captures to scalar arguments; general managed capture
-analysis and async suspension remain pending. See [executors.md](executors.md)
+Sharing an executor does not extend a child's creating scope. Hosted tasks
+support scalars and scoped read sharing of Buffer, str and nested plain structs.
+Async suspension remains pending. See [executors.md](executors.md)
 for accepted syntax, limits and allocation costs.
 
 Whether a direct async call prepares a lazy computation remains undecided, as

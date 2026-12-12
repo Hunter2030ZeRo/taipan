@@ -42,7 +42,8 @@ struct Certificate {
     Summary summary;
     Flow flow;
     std::vector<Live> live_in;
-    // Carrier order is reconstructed from place/value IDs and field paths.
+    // Place/value leaves in ID and field order, then one reader for each
+    // Task site with a nonempty managed access summary, in ValueId order.
     std::vector<Aliases> alias_in;
 };
 }

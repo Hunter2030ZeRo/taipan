@@ -1,4 +1,5 @@
 #include "analysis/memory.hpp"
+#include "task.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -338,19 +339,10 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         analysis.effects.may_allocate = true;
                     }
                     if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
-                        if (task->function.value >= tir.functions.size())
-                            throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR task function", value.span);
-                        const auto& callee = tir.functions.at(task->function.value);
-                        const auto& result = tir.types.get(value.type);
-                        const auto scalar = [&](TypeId id) { return tir.types.is_numeric(id) || id == tir.types.boolean() || id == tir.types.character(); };
-                        if (result.kind != TypeKind::Task || result.result != callee.return_type
-                            || tir.types.get(use(task->executor, value.span).type).kind != TypeKind::Executor
-                            || task->arguments.size() != callee.parameters.size() || callee.foreign || callee.mutates_receiver
-                            || (callee.return_type != tir.types.void_type() && !scalar(callee.return_type)))
+                        if (!analysis_detail::valid_task_signature(tir, function, value.type, *task))
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR task signature", value.span);
-                        for (std::size_t j = 0; j < task->arguments.size(); ++j)
-                            if (use(task->arguments[j], value.span).type != callee.parameters[j] || !scalar(callee.parameters[j]))
-                                throw DiagnosticError(DiagnosticKind::Internal, "unsupported TIR task capture", value.span);
+                        (void)use(task->executor, value.span);
+                        for (const auto argument : task->arguments) (void)use(argument, value.span);
                         analysis.effects.calls.push_back(task->function);
                         analysis.effects.may_allocate = true;
                         analysis.effects.may_spawn = true;

@@ -142,8 +142,42 @@ sites must be inactive on a normal return. This covers nested scopes, early
 returns, branches and arbitrary loop iterations. `run_sound`,
 `included_sound` and `path_sound` prove the abstract mask transitions and
 path composition. The runtime's actual scheduling, join synchronization,
-thread progress, scalar capture ABI and generated LLVM are still trusted.
-This does not add async or managed Task captures.
+thread progress, capture ABI and generated LLVM are still trusted.
+
+### Read-only Task captures
+
+The hosted [Task subset](executors.md) shares Buffer and str payloads and
+supports nested plain structs. The execution checker revalidates argument
+and result types and rejects mutable and consuming parameters. The managed
+checker also checks the target's transitive write summary. For example, a
+write through a helper's borrowed return can be detected even when the
+frontend cannot infer the write directly from a parameter name.
+
+The alias certificate appends one synthetic reader per Task site with a
+nonempty Buffer read set. Submission links the reader to the possible aliases
+of the accessed argument fields. This keeps distinct input fields separate.
+Rebinding updates ordinary carrier edges. Each cleanup removes just the
+readers of the tasks joined there, including at block ends and loop exits.
+Before a write, the checker requires the target to have no reader edge.
+Task reads also feed the enclosing function's access summary, so the caller
+must check whether separate parameters can refer to the same object.
+
+The LLVM frame's managed argument fields participate in guarded RAII.
+They retain even temporary arguments across statement cleanup. Dropping a
+frame field after join excludes still-live siblings, bindings, borrowed inputs
+and returned values from release. Immutable strings require retention only.
+Physical release specialization stays disabled for routines with Task handles.
+
+`ManagedIdentity.lean` proves abstract reader coverage for submission,
+reference propagation, fresh rebindings and join, and proves that excluding
+reader edges excludes writes to the identities covered by those readers.
+This assumes sound access summaries and alias projection, fresh identities
+distinct from every retained object and correct synchronization at join.
+Unsafe FFI and thread safety of external handles remain outside the proof.
+
+On a host with Clang ThreadSanitizer, run
+`TAIPAN_TEST_TSAN=1 ctest --test-dir build -R native_executor_pipeline --output-on-failure`
+to instrument generated LLVM functions and the C runtime in a separate test.
 
 ## Release guards and abstract last-alias cost
 
@@ -367,7 +401,7 @@ lean -DwarningAsError=true --run proof/BufferLifetime.lean src/analysis/buffer_l
 2. Prove completeness of the native return projection and worklist, including
    recursive call summaries and concrete allocation identities.
 3. Extend the model to regions, storage placement/reuse, derived pointer
-   lifetimes, managed Task captures and suspension boundaries.
+   lifetimes, exclusive Task transfers and suspension boundaries.
 4. Verify allocation/copy costs and resource-leak properties against
    explicit operational semantics.
 5. Reduce the trusted boundary with verified projection and lowering or

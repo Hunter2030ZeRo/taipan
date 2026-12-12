@@ -57,7 +57,9 @@ differences from Python](docs/builtins.md). The [minimal runtime and Task/async
 design](docs/runtime-and-tasks.md) separates current support from proposed
 freestanding execution. The [private Task executor core](docs/task-executor.md)
 is available. [Scoped Executor/Task calls](docs/executors.md) support ordinary
-functions on local, pool and dedicated-thread executors; async lowering is pending.
+functions on local, pool and dedicated-thread executors. They can share
+Buffer and str payloads in read-only arguments, including nested plain structs.
+Async lowering is pending.
 
 `int(text, base=...)` and `float(text)` parse numeric strings with Python-style
 signs, whitespace, separators and Unicode decimal digits. Integer parsing stays

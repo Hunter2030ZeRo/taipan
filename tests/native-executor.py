@@ -1,6 +1,7 @@
 """Source Task/Executor execution, scoped joins, host threads and dependency isolation."""
 from pathlib import Path
 import os
+import re
 import resource
 import subprocess
 import sys
@@ -205,6 +206,11 @@ void audit_finish(void) {
     audit_expect(30, 1);
     audit_expect(31, 1);
     audit_expect(40, 1);
+    audit_expect(41, 4);
+    audit_expect(42, 1);
+    audit_expect(43, 1);
+    audit_expect(44, 1);
+    audit_expect(45, 1);
     audit_expect(51, 1);
     audit_expect(52, 0);
     if (evaluations != 1 || scalars != 1 || released != 1)
@@ -253,9 +259,20 @@ def local_job(slot: i32) -> None:
     unsafe:
         audit_local(slot)
 
-def pair(group: i32, member: i32) -> None:
+struct Payload:
+    data: Buffer
+    text: str
+
+struct Envelope:
+    payload: Payload
+    sequence: u32
+
+def pair(group: i32, member: i32, item: Envelope, alias: Buffer) -> None:
     unsafe:
         audit_parallel(group, member)
+    assert(item.payload.data.read(0) == item.sequence)
+    assert(alias.read(0) == item.sequence)
+    assert(item.payload.text == "SHARED")
 
 def argument(value: i32) -> i32:
     unsafe:
@@ -291,25 +308,73 @@ def local_scopes(flag: bool) -> None:
 
 def pool_runs(workers: i64) -> None:
     pool: auto = Executor(mode="pool", workers=workers)
+    data: Buffer = Buffer(1)
+    data.write(0, 27)
+    item: auto = Envelope(Payload(data, "shared".upper()), 27)
     if True:
-        first: auto = Task(pair, 0, 0, executor=pool)
-        Task(pair, 0, 1, executor=pool)
+        first: auto = Task(pair, 0, 0, item, data, executor=pool)
+        Task(pair, 0, 1, item, data, executor=pool)
+        assert(data.read(0) == 27)
     unsafe:
         audit_phase(0)
     if True:
-        Task(pair, 1, 0, executor=pool)
-        second: auto = Task(pair, 1, 1, executor=pool)
+        Task(pair, 1, 0, item, data, executor=pool)
+        second: auto = Task(pair, 1, 1, item, data, executor=pool)
+        data = Buffer(1)
+        data.write(0, 9)
     unsafe:
         audit_phase(1)
     Task(scalar_job, -101, 18446744073709551615, True, '가', 1.25, -9.5, executor=pool)
 
 def thread_runs() -> None:
     executor: auto = Executor(mode="thread")
+    data: Buffer = Buffer(1)
+    item: auto = Envelope(Payload(data, "shared".upper()), 0)
     if True:
-        Task(pair, 2, 0, executor=executor)
-        Task(pair, 2, 1, executor=executor)
+        Task(pair, 2, 0, item, data, executor=executor)
+        Task(pair, 2, 1, item, data, executor=executor)
+    data.write(0, 5)
     unsafe:
         audit_phase(2)
+
+def observe(data: Buffer, expected: u32, slot: i32) -> None:
+    assert(data.read(0) == expected)
+    record(slot)
+
+def observe_text(text: str) -> None:
+    assert(text == "TASK")
+    record(42)
+
+struct Buffers:
+    first: Buffer
+    second: Buffer
+
+def capture_scopes() -> Buffer:
+    executor: auto = Executor(mode="local")
+    buffers: auto = Buffers(Buffer(1), Buffer(1))
+    for i in range(6):
+        buffers.first.write(0, u32(i))
+        Task(observe, buffers.first, u32(i), 41, executor=executor)
+        buffers.second.write(0, 8)
+        if i < 3:
+            continue
+        break
+    buffers.first.write(0, 77)
+    Task(observe_text, "task".upper(), executor=executor)
+    Task(observe, Buffer(1), 0, 43, executor=executor)
+    if buffers.second.read(0) == 8:
+        Task(observe, buffers.first, 77, 44, executor=executor)
+        return buffers.first
+    return buffers.second
+
+def deferred_reads() -> None:
+    data: Buffer = capture_scopes()
+    executor: auto = Executor(mode="local")
+    Task(observe, data, 77, 45, executor=executor)
+    data = Buffer(1)
+    data.write(0, 13)
+    unsafe:
+        audit_expect(45, 0)
 
 def loops() -> None:
     outer: auto = Executor(mode="local")
@@ -371,6 +436,7 @@ def main() -> None:
     local_scopes(False)
     pool_runs(2)
     thread_runs()
+    deferred_reads()
     loops()
     nested_runs()
     resource_scope()
@@ -387,6 +453,10 @@ with tempfile.TemporaryDirectory(prefix="executor space ", dir=work) as temporar
         ("main.tp", "program", "main.ll", "main.o", "audit.c", "audit.o")]
     source.write_text(PROGRAM)
     audit.write_text(AUDIT)
+    report = run(compiler, source, "--explain-memory").stdout
+    assert b"-> pair argument 2 (Envelope) retained until join; shared read of Buffer.0.0" in report
+    assert b"-> observe_text argument 0 (str) retained until join" in report
+    assert b"join before release:" in report
     run(clang, "-std=c11", "-pthread", "-c", audit, "-o", native)
 
     def check():
@@ -410,6 +480,20 @@ with tempfile.TemporaryDirectory(prefix="executor space ", dir=work) as temporar
     run(clang, "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
         ir, *audited, "-o", binary)
     check()
+
+    if os.environ.get("TAIPAN_TEST_TSAN") == "1":
+        # Clang needs the function attribute to instrument pre-existing IR.
+        # Leave malloc and pthread hooks to TSan for this separate run.
+        original = ir.read_text()
+        instrumented, count = re.subn(r"^(define .*\)) \{$", r"\1 sanitize_thread {", original, flags=re.M)
+        assert count > 0 and count == len(re.findall(r"^define ", original, flags=re.M))
+        checked = directory / "checked.ll"
+        checked.write_text(instrumented)
+        run(clang, "-O1", "-g", "-fsanitize=thread", "-fno-omit-frame-pointer",
+            checked, audit, *runtime_sources, "-pthread",
+            "-I" + str(root / "runtime/include"), "-I" + str(root / "frontend/include"),
+            "-licuuc", "-licudata", "-lm", "-o", binary)
+        check()
 
     # The checked-in example exercises native linking with no additional flags.
     run(compiler, root / "examples/tasks.tp", "-o", binary)
@@ -441,14 +525,62 @@ with tempfile.TemporaryDirectory(prefix="executor space ", dir=work) as temporar
         source.write_text(prefix + body)
         result = run(compiler, source, "--check", failure=True)
         assert b"internal compiler error" not in result.stderr, (index, result.stderr)
-    for result_type, argument_type, argument in (("None", "Buffer", "Buffer(1)"),
-                                                 ("Buffer", "i64", "1")):
-        body = '    return Buffer(1)\n' if result_type == "Buffer" else '    return\n'
-        source.write_text(f'def capture(value: {argument_type}) -> {result_type}:\n' + body +
-                          'def main() -> None:\n    pool: auto = Executor(mode="local")\n' +
-                          f'    Task(capture, {argument}, executor=pool)\n')
+    source.write_text('def capture(value: i64) -> Buffer:\n    return Buffer(value)\n'
+                      'def main() -> None:\n    pool: auto = Executor(mode="local")\n'
+                      '    Task(capture, 1, executor=pool)\n')
+    result = run(compiler, source, "--check", failure=True)
+    assert b"internal compiler error" not in result.stderr, result.stderr
+
+    conflicts = '''struct Wrapper:
+    data: Buffer
+
+def observe(data: Buffer) -> u32:
+    return data.read(0)
+
+def write(data: Buffer) -> None:
+    data.write(0, 7)
+
+def forward(data: Buffer) -> None:
+    write(data)
+
+def identity(data: Buffer) -> Buffer:
+    return data
+
+def indirect_writer(data: Buffer) -> None:
+    alias: auto = identity(data)
+    alias.write(0, 7)
+
+def overlapping(readable: Buffer, writable: Buffer) -> None:
+    executor: auto = Executor(mode="thread")
+    Task(observe, readable, executor=executor)
+    write(writable)
+
+def main() -> None:
+    pool: auto = Executor(mode="pool", workers=2)
+    data: Buffer = Buffer(1)
+'''
+    # This control distinguishes valid calls with two distinct buffers from
+    # the very same callee receiving aliases in the final rejection below.
+    source.write_text(conflicts + '    overlapping(data, Buffer(1))\n')
+    run(compiler, source, "--check")
+    shared = '    Task(observe, data, executor=pool)\n'
+    source.write_text(conflicts + shared + '    data.write(0, 1)\n')
+    run(compiler, source, "--check", failure=True, contains="live Task capture")
+    source.write_text(conflicts + '    Task(indirect_writer, data, executor=pool)\n')
+    run(compiler, source, "--check", failure=True, contains="Task target may mutate a captured resource")
+    for body in (
+        shared + '    if data.length() > 0:\n        forward(data)\n',
+        shared + '    for i in range(2):\n        write(data)\n',
+        shared + '    if True:\n        Task(observe, data, executor=pool)\n    write(data)\n',
+        shared + '    alias: Buffer = identity(data)\n    write(alias)\n',
+        shared + '    Task(forward, data, executor=pool)\n',
+        '    box: auto = Wrapper(data)\n    Task(observe, box.data, executor=pool)\n    write(data)\n',
+        '    overlapping(data, data)\n',
+    ):
+        source.write_text(conflicts + body)
         result = run(compiler, source, "--check", failure=True)
-        assert b"internal compiler error" not in result.stderr, result.stderr
+        assert result.returncode > 0 and b"internal compiler error" not in result.stderr, (body, result.stderr)
+        assert any(reason in result.stderr for reason in (b"Task", b"mutation", b"overlap")), (body, result.stderr)
     source.write_text('@no_alloc\ndef pure() -> None:\n'
                       '    pool: auto = Executor(mode="local")\n')
     run(compiler, source, "--check", failure=True, contains="@no_alloc function may allocate")

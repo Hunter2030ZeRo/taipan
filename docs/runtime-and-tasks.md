@@ -30,8 +30,8 @@ ABI, helper dependencies, failure handling and a complete link still need proof.
 The private ready-queue executor is implemented with caller-owned storage and
 platform synchronization/notification hooks; see [task-executor.md](task-executor.md).
 Async state-machine lowering, suspension frames and a freestanding executable
-mode are not yet implemented. Scalar callback frames and lexical Task cleanup
-are implemented by the hosted subset. Compiler/Hiss build parallelism is
+mode are not yet implemented. The hosted subset implements lexical Task cleanup and callback frames for
+scalars and read-only Buffer, str and plain struct arguments. Compiler/Hiss build parallelism is
 separate from concurrency in generated Taipan programs.
 
 The existing resource implementation emits scope cleanup with active carrier

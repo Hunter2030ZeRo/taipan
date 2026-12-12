@@ -305,7 +305,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 if (parameters[index]) builder.CreateStore(parameters[index], addressed[index]);
             }
         struct BufferSlot {
-            llvm::AllocaInst* value;
+            llvm::Value* value;
             llvm::AllocaInst* active;
             llvm::Type* type;
             TypeId source_type;
@@ -351,9 +351,9 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             for (const auto field : source.parameters) count += self(self, field);
             return count;
         };
-        auto add_slot = [&](TypeId id) {
+        auto add_slot = [&](TypeId id, llvm::Value* storage = nullptr) {
             const auto index = buffer_slots.size();
-            BufferSlot slot{builder.CreateAlloca(type(id), nullptr, "resource.handle"),
+            BufferSlot slot{storage ? storage : builder.CreateAlloca(type(id), nullptr, "resource.handle"),
                             builder.CreateAlloca(builder.getInt1Ty(), nullptr, "resource.active"), type(id), id,
                             memory.buffer_lifetime ? leaf_count(leaf_count, id) : 0};
             builder.CreateStore(llvm::Constant::getNullValue(slot.type), slot.value);
@@ -373,6 +373,31 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             }
         for (std::size_t j = 0; j < function.values.size(); ++j)
             if (tir.types.is_resource(function.values[j].type)) value_slots[j] = add_slot(function.values[j].type);
+        // The runtime borrows this frame until join. Register its managed
+        // fields directly so a parent rebind or temporary drop sees the loan.
+        // Initialize guards in entry even when submission is conditional.
+        struct TaskFrame {
+            llvm::StructType* type;
+            llvm::AllocaInst* storage;
+            std::vector<std::size_t> captures;
+        };
+        std::map<std::size_t, TaskFrame> task_frames;
+        for (std::size_t j = 0; j < function.values.size(); ++j) {
+            const auto* task = std::get_if<TirTaskCreate>(&function.values[j].kind);
+            if (!task) continue;
+            std::vector<llvm::Type*> fields;
+            for (const auto argument : task->arguments) fields.push_back(type(function.values.at(argument.value).type));
+            auto& frame = task_frames[j];
+            frame.type = llvm::StructType::get(context, fields);
+            frame.storage = builder.CreateAlloca(frame.type, nullptr, "task.arguments");
+            for (unsigned k = 0; k < task->arguments.size(); ++k) {
+                const auto argument = function.values.at(task->arguments[k].value).type;
+                if (!tir.types.is_resource(argument)) continue;
+                if (memory.buffer_lifetime)
+                    throw DiagnosticError(DiagnosticKind::Internal, "Task capture requires guarded resource cleanup", function.values[j].span);
+                frame.captures.push_back(add_slot(argument, builder.CreateStructGEP(frame.type, frame.storage, k)));
+            }
+        }
         if (memory.buffer_lifetime && memory.buffer_lifetime->slots != buffer_slots.size())
             throw DiagnosticError(DiagnosticKind::Internal, "physical resource carrier count changed in LLVM lowering", {});
         const auto release_leaf = [&](const ResourceLeaf& leaf) {
@@ -565,7 +590,11 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             auto cleanup_before = [&](std::size_t position, const std::vector<ResourceLeaf>& retained) {
                 while (next_cleanup < cleanups.size() && cleanups[next_cleanup].before_instruction == position) {
                     const auto& cleanup = cleanups[next_cleanup++];
-                    for (const auto id : cleanup.tasks) release_execution(task_slots.at(id.value), true);
+                    for (const auto id : cleanup.tasks) {
+                        release_execution(task_slots.at(id.value), true);
+                        for (const auto slot : task_frames.at(id.value).captures)
+                            discard_slot(slot, retained, {});
+                    }
                     for (const auto id : cleanup.values) {
                         const auto slot = *value_slots.at(id.value);
                         discard_slot(slot, retained, release_actions(slot));
@@ -605,26 +634,27 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         executor->workers ? definition(*executor->workers, value.span) : builder.getInt64(0), builder.getInt64(value.span.start)});
                     builder.CreateStore(emitted, executor_slots.at(id.value));
                 } else if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
-                    std::vector<llvm::Type*> fields;
-                    for (const auto argument : task->arguments) fields.push_back(type(function.values.at(argument.value).type));
-                    auto* frame_type = llvm::StructType::get(context, fields);
-                    llvm::IRBuilder<> allocation(&target->getEntryBlock(), target->getEntryBlock().begin());
-                    auto* frame = allocation.CreateAlloca(frame_type, nullptr, "task.arguments");
+                    const auto& frame = task_frames.at(id.value);
                     for (unsigned j = 0; j < task->arguments.size(); ++j)
-                        builder.CreateStore(definition(task->arguments[j], value.span), builder.CreateStructGEP(frame_type, frame, j));
+                        builder.CreateStore(definition(task->arguments[j], value.span), builder.CreateStructGEP(frame.type, frame.storage, j));
+                    // Execution lifetime replay requires the previous iteration
+                    // to join before this site can be submitted again.
+                    for (const auto slot : frame.captures)
+                        builder.CreateStore(builder.getTrue(), buffer_slots[slot].active);
                     auto* callback = llvm::Function::Create(
                         llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false),
                         llvm::Function::InternalLinkage, "__taipan_task_entry." + std::to_string(function.id.value) + "." + std::to_string(id.value), module);
                     llvm::IRBuilder<> resume(llvm::BasicBlock::Create(context, "entry", callback));
                     std::vector<llvm::Value*> arguments;
-                    for (unsigned j = 0; j < fields.size(); ++j)
-                        arguments.push_back(resume.CreateLoad(fields[j], resume.CreateStructGEP(frame_type, callback->getArg(0), j)));
+                    for (unsigned j = 0; j < task->arguments.size(); ++j)
+                        arguments.push_back(resume.CreateLoad(frame.type->getElementType(j),
+                            resume.CreateStructGEP(frame.type, callback->getArg(0), j)));
                     // Scalar results have no public retrieval operation in this stage.
                     resume.CreateCall(functions.at(task->function.value), arguments);
                     resume.CreateRetVoid();
                     const auto submit = module.getOrInsertFunction("__taipan_task_start",
                         llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy(), builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()}, false));
-                    emitted = builder.CreateCall(submit, {definition(task->executor, value.span), callback, frame, builder.getInt64(value.span.start)});
+                    emitted = builder.CreateCall(submit, {definition(task->executor, value.span), callback, frame.storage, builder.getInt64(value.span.start)});
                     builder.CreateStore(emitted, task_slots.at(id.value));
                 } else if (const auto* address = std::get_if<TirAddress>(&value.kind)) {
                     emitted = addressed.at(address->place.value);

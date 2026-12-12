@@ -96,9 +96,50 @@ int main() {
         reject("def f() -> Executor:\n    return Executor(mode=\"local\")\n", "unknown type");
         reject("def f(value: Executor) -> None:\n    return\n", "unknown type");
         reject("struct Box:\n    value: Executor\n", "unknown type");
-        for (const auto* type : {"Buffer", "str", "i64*", "Slice[i64]", "Array[i64, 1]"})
-            reject("def work(value: " + std::string(type) + ") -> None:\n    return\ndef main() -> None:\n    pool: auto = Executor(mode=\"local\")\n    Task(work, 1, executor=pool)\n", "scalar parameters");
-        reject("def work() -> str:\n    return \"text\"\ndef main() -> None:\n    pool: auto = Executor(mode=\"local\")\n    Task(work, executor=pool)\n", "scalar parameters");
+        const auto captures = analyze_source(R"(struct Payload:
+    data: Buffer
+    label: str
+struct Packet:
+    payload: Payload
+    code: i32
+def inspect(data: Buffer, text: str, packet: Packet) -> None:
+    print(data.read(0))
+    print(text)
+    print(packet.payload.data.length())
+def submit(packet: Packet) -> None:
+    pool: auto = Executor(mode="pool", workers=2)
+    Task(inspect, packet.payload.data, "hello", packet, executor=pool)
+    Task(inspect, Buffer(2), packet.payload.label, packet, executor=pool)
+)");
+        require(captures.semantics.tasks.size() == 2, "read-only Task captures missing");
+        for (const auto& parameter : captures.semantics.functions.front().parameters)
+            require(parameter.access == AccessMode::Let, "managed Task parameters must be read-only");
+        for (const auto* type : {"i64*", "Slice[i64]", "Array[i64, 1]", "Optional[i64]"})
+            reject("def work(value: " + std::string(type) + ") -> None:\n    return\ndef submit(value: " + type + ") -> None:\n    pool: auto = Executor(mode=\"local\")\n    Task(work, value, executor=pool)\n", "unsupported Task capture type");
+        reject("def work() -> str:\n    return \"text\"\ndef main() -> None:\n    pool: auto = Executor(mode=\"local\")\n    Task(work, executor=pool)\n", "must return a scalar or None");
+        reject("def change(data: Buffer) -> None:\n    data.write(0, 1)\n" + header
+            + "    Task(change, Buffer(1), executor=pool)\n", "mutable capture access");
+        reject(R"(struct Box:
+    data: Buffer
+def change(data: Buffer) -> None:
+    data.write(0, 2)
+def work(box: Box) -> None:
+    change(box.data)
+def submit(box: Box) -> None:
+    thread: auto = Executor(mode="thread")
+    Task(work, box, executor=thread)
+)", "mutable capture access");
+        const std::string native = R"(@resource(release)
+struct Handle:
+    id: i32
+def release(value: Handle) -> None:
+    return
+struct Wrapped:
+    handle: Handle
+)";
+        for (const auto* type : {"Handle", "Wrapped"})
+            reject(native + "def work(value: " + type + ") -> None:\n    return\ndef submit(value: " + type
+                + ") -> None:\n    pool: auto = Executor(mode=\"local\")\n    Task(work, value, executor=pool)\n", "unsupported Task capture type");
         reject("def work[T](value: T) -> T:\n    return value\ndef main() -> None:\n    pool: auto = Executor(mode=\"local\")\n    Task(work, 1, executor=pool)\n", "direct non-generic");
         reject("def __taipan_executor_create() -> None:\n    return\ndef main() -> None:\n    pool: auto = Executor(mode=\"local\")\n", "runtime symbol conflicts");
         const std::string formatting = "def main()->None:\n  pool:auto=Executor(mode=\"pool\",workers=2)\n";
