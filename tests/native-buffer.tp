@@ -24,6 +24,17 @@ def replace_parameter(b: Buffer) -> None:
     b = Buffer(1)
     b.write(0, 99)
 
+def choose_buffer(value: Buffer, keep: bool) -> Buffer:
+    if keep:
+        return value
+    return Buffer(4)
+
+def borrowed_or_fresh(keep: bool) -> i64:
+    old: Buffer = Buffer(2)
+    chosen: Buffer = choose_buffer(old, keep)
+    old = Buffer(1)
+    return chosen.length() + old.length()
+
 def repeat(n: i64) -> u32:
     total: u32 = 0
     for i in range(n):
@@ -57,6 +68,22 @@ def control(n: i64) -> u32:
         if index == 3:
             return b.read(0)
     return 0
+
+def mixed(flag: bool) -> i64:
+    a: Buffer = Buffer(1)
+    b: Buffer = a
+    if flag:
+        a = Buffer(2)
+    return b.length() + a.length()
+
+def rollover(n: i64) -> i64:
+    a: Buffer = Buffer(1)
+    total: i64 = 0
+    for i in range(n):
+        saved: Buffer = a
+        a = Buffer(2)
+        total = total + saved.length()
+    return total + a.length()
 
 def recursive(n: i64) -> Buffer:
     unused: Buffer = Buffer(1)
@@ -113,6 +140,11 @@ def main() -> None:
     print(branch(False))
     print(control(0))
     print(control(5))
+    print(mixed(False))
+    print(mixed(True))
+    print(rollover(4))
+    print(borrowed_or_fresh(True))
+    print(borrowed_or_fresh(False))
     print(Buffer(0).length())
     print(recursive(4).length())
     Buffer(1)

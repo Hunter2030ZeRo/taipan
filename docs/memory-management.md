@@ -113,10 +113,20 @@ for the implemented ownership and unsafe-binding limits.
 ## Compiler boundary and verification
 
 The independent [libmemprove middle-end](libmemprove.md) owns these analyses.
-The Lean model establishes definite binding initialization across TIR CFG
-paths; the C++ checker uses its rule table (revalidated in proof-enabled builds), and the
-permission model is machine-checked in isolation. The existing
-RAII/alias algorithms below have not yet been formalized end-to-end.
+The Lean model establishes definite binding initialization and direct managed
+carrier availability across TIR CFG paths. The C++ checker validates carrier
+uses and cleanup events, and Buffer mutation uses the Lean-derived exclusive
+write rule (rule tables are revalidated in proof-enabled builds).
+The checker also validates TIR value definitions, structured execution scopes,
+and Array logical backing identities; the backend uses the verified Boolean
+release guard model. Buffer and native managed fields have a field-sensitive
+origin/alias/liveness certificate with interprocedural return and access
+summaries. Physical lifetime certificates track borrowed parameter roots,
+fresh result groups and aliases between returned fields and updated receivers.
+Lean proves per-identity conservation for valid handoff traces. LLVM can
+omit or directly emit proven Buffer and native resource releases per field.
+The concrete projection and general physical resource release have not yet
+been formalized end-to-end.
 
 TIR lowering records resource cleanup points between instructions on the paths
 that leave scopes or finish temporaries. MemoryPlan validates their positions and
@@ -124,8 +134,9 @@ resource operands; LLVM lowering discards the corresponding finite carrier slots
 using the existing alias comparisons and active flags. Return paths also retain
 output resource leaves. There is no extra IR, runtime control block, GC or hidden
 RC. The frontend remains usable without LLVM. `--explain-memory` lists cleanup
-block/instruction locations and candidate value/binding IDs; alias guards can
-defer physical release at those locations.
+block/instruction locations and candidate value/binding IDs, plus physical
+certificate counts and joint ownership outcomes. Where static proof cannot select a release,
+existing alias guards defer physical release at those locations.
 
 `raii_pipeline` checks scope plans, loop exits and invalid cleanup metadata.
 `native_raii_pipeline` uses an independent C audit for release order/counts and

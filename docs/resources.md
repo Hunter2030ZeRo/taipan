@@ -66,9 +66,13 @@ function is the designated destruction boundary and is exempt from that borrowin
 restriction. A managed handle cannot be re-adopted as another resource when its
 existing provenance is known.
 
-LLVM lowering retains bounded function-local carrier slots and active flags,
-compares fixed representations to retain aliases, and invokes the release function
-once when the final owning carrier is discarded. Carriers are discarded at
+LLVM lowering retains bounded function-local carrier slots and active flags.
+The physical lifetime checker treats each adopted wrapper as a single resource
+under the unique-representation contract above, even inside nested structs.
+It tracks returns that share input handles as well as newly acquired handles.
+When a release depends on the path taken, LLVM compares fixed representations
+to retain aliases. The final owning carrier invokes the typed releaser once.
+Carriers are discarded at
 replacement/reuse, statement/condition temporary boundaries, lexical block exits
 and normal/early function return. Break/continue clean exited loop-body scopes.
 An outer alias or returned resource extends the resource lifetime beyond its

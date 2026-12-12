@@ -1,6 +1,10 @@
 #pragma once
 
 #include "ir/tir.hpp"
+#include "analysis/managed_identity.hpp"
+#include <cstdint>
+#include <memory>
+#include <set>
 
 namespace taipan {
 
@@ -27,6 +31,13 @@ struct BlockAnalysis {
     std::vector<bool> initialized_out;
     std::vector<bool> live_in;
     std::vector<bool> live_out;
+    std::vector<bool> defined_in;
+};
+struct ArrayIdentityFacts {
+    // Versions are ValueIds or values.size() + parameter index.
+    using Origins = std::set<std::size_t>;
+    std::vector<Origins> values;
+    std::vector<std::vector<Origins>> incoming;
 };
 struct FunctionAnalysis {
     struct ResourceDependency {
@@ -44,13 +55,48 @@ struct FunctionAnalysis {
     // Roots below values.size() name a TIR definition; higher roots name an
     // Array parameter (values.size() + parameter index).
     std::vector<std::optional<std::size_t>> array_backings;
+    ArrayIdentityFacts array_identity;
+    std::shared_ptr<const managed::Certificate> managed_identity;
+    // Number of Buffer write operands authorized by the permission rules.
+    std::size_t buffer_writes_checked{};
 };
 struct Analysis { std::vector<FunctionAnalysis> functions; };
+enum class BufferRelease { Guarded, Skip, Direct };
+struct BufferDrop {
+    std::size_t slot;
+    BufferRelease action;
+    std::size_t leaf{};
+    bool operator==(const BufferDrop&) const = default;
+};
+struct BufferLifetimePlan {
+    // Zero is inactive; equal nonzero labels denote the same active storage.
+    using State = std::vector<std::uint16_t>;
+    std::size_t slots{};
+    // A row is a joint outcome for the result and changed receiver. Labels
+    // 1..inputs.size() borrow that input. Higher labels are fresh ownership
+    // groups, shared between fields with the same label in this outcome.
+    std::vector<managed::Location> inputs;
+    std::vector<managed::Output> outputs;
+    std::set<State> returns;
+    std::vector<std::vector<State>> incoming;
+    std::vector<std::vector<BufferDrop>> drops;
+};
 struct FunctionMemoryPlan {
     std::vector<Placement> places;
     std::vector<std::vector<bool>> initialized_in;
     std::vector<std::optional<std::size_t>> array_backings;
     std::vector<std::vector<TirCleanup>> cleanups;
+    // Definite availability of resource places, then resource values, in ID
+    // order. Empty for functions without managed carriers.
+    std::vector<std::vector<bool>> resource_live_in;
+    // Definite definitions of every TIR ValueId, before any block instruction.
+    std::vector<std::vector<bool>> defined_in;
+    // Possible inactive/active states (bit mask) of each execution creation site.
+    std::vector<std::vector<std::uint8_t>> execution_in;
+    ArrayIdentityFacts array_identity;
+    std::shared_ptr<const managed::Certificate> managed_identity;
+    // Present only when all managed transfers in the routine are covered.
+    std::optional<BufferLifetimePlan> buffer_lifetime;
 };
 struct MemoryPlan { std::vector<FunctionMemoryPlan> functions; };
 struct AnalysisOptions {
@@ -62,6 +108,17 @@ struct AnalysisOptions {
 // Checks only definite binding initialization on all finite CFG paths.
 // It is not yet a heap/ownership, FFI, or concurrency proof.
 [[nodiscard]] bool verify_initialization(const Tir& tir, const MemoryPlan& plan);
+[[nodiscard]] bool verify_value_definitions(const Tir& tir, const MemoryPlan& plan);
+[[nodiscard]] bool verify_execution_lifetimes(const Tir& tir, const MemoryPlan& plan);
+[[nodiscard]] bool verify_array_identities(const Tir& tir, const MemoryPlan& plan);
+[[nodiscard]] bool verify_managed_identities(const Tir& tir, const MemoryPlan& plan);
+void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan);
+[[nodiscard]] bool verify_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan);
+void infer_execution_lifetimes(const Tir& tir, MemoryPlan& plan);
+// Checks direct resource carrier uses and cleanup schedule consistency,
+// not physical allocation identity or the validity of unsafe pointers.
+[[nodiscard]] bool verify_resource_carriers(const Tir& tir, const MemoryPlan& plan);
+void infer_resource_carriers(const Tir& tir, MemoryPlan& plan);
 // Whether this build checked the native rule table against the Lean model.
 [[nodiscard]] bool has_verified_initialization_rules() noexcept;
 void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis);

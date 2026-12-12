@@ -1,9 +1,9 @@
-/- An abstract binding initialization model. No heap or pointer semantics
-   are assumed here. Each binding has a separate Boolean initialization fact. -/
+/- An abstract initialization and carrier availability model. A drop
+   invalidates one carrier, not the shared storage or any other carrier. -/
 namespace Memprove
 
 inductive Op where
-  | read | write | invalid
+  | read | write | drop | invalid
   deriving Repr, DecidableEq
 
 inductive SafeTrace : Bool → List Op → Bool → Prop where
@@ -11,11 +11,14 @@ inductive SafeTrace : Bool → List Op → Bool → Prop where
   | read : SafeTrace true tail last → SafeTrace true (.read :: tail) last
   | write : SafeTrace true tail last →
       SafeTrace s (.write :: tail) last
+  | drop : SafeTrace false tail last →
+      SafeTrace s (.drop :: tail) last
 
 def run : Bool → List Op → Option Bool
   | s, [] => some s
   | true, .read :: tail => run true tail
   | _, .write :: tail => run true tail
+  | _, .drop :: tail => run false tail
   | _, _ => none
 
 def implies (known actual : Bool) : Bool := !known || actual
@@ -42,6 +45,10 @@ theorem run_sound {entry ops last}
       have written : run true tail = some last := by
         cases entry <;> simpa [run] using h
       exact .write (ih written)
+    | drop =>
+      have dropped : run false tail = some last := by
+        cases entry <;> simpa [run] using h
+      exact .drop (ih dropped)
     | invalid => simp [run] at h
 
 theorem implies_trans {a b c : Bool}
@@ -60,6 +67,8 @@ theorem safe_weaken {entry ops last actual}
     exact ⟨last, .read rest, by cases last <;> rfl⟩
   | write rest =>
     exact ⟨last, .write rest, by cases last <;> rfl⟩
+  | drop rest =>
+    exact ⟨last, .drop rest, by cases last <;> rfl⟩
 
 -- A checked summary is safe even when the real entry has more initialized
 -- bindings than the conservative must-analysis certificate claims.
@@ -105,7 +114,8 @@ theorem path_sound {incoming actual : Bool} {path : List Summary}
 
 -- A byte sequence uses unknown opcodes only as rejected operations.
 def decode (byte : UInt8) : Op :=
-  if byte == 0 then .read else if byte == 1 then .write else .invalid
+  if byte == 0 then .read else if byte == 1 then .write
+  else if byte == 2 then .drop else .invalid
 
 def checkBytes (entry exit : Bool) (bytes : ByteArray) : Bool :=
   checkTrace entry exit (bytes.data.toList.map decode)
@@ -122,6 +132,7 @@ theorem checkBytes_sound {entry exit actual bytes}
 def advance : Option Bool → Op → Option Bool
   | some true, .read => some true
   | some _, .write => some true
+  | some _, .drop => some false
   | _, _ => none
 
 def runSteps : Option Bool → List Op → Option Bool
@@ -140,6 +151,16 @@ theorem runSteps_equiv (entry : Bool) (ops : List Op) :
   | cons op tail ih =>
     cases entry <;> cases op <;> simp [runSteps, advance, run, runSteps_none, ih]
 
+-- A carrier cannot be accessed immediately after it is discarded.
+theorem drop_requires_redefinition (entry : Bool) (tail : List Op) :
+    run entry (.drop :: .read :: tail) = none := by
+  cases entry <;> rfl
+
+-- Cleanup of an inactive carrier is harmless; the backend has an active flag.
+theorem drop_idempotent (entry : Bool) (tail : List Op) :
+    run entry (.drop :: .drop :: tail) = run entry (.drop :: tail) := by
+  cases entry <;> rfl
+
 def stateCode : Option Bool → Nat
   | some false => 0
   | some true => 1
@@ -149,19 +170,21 @@ def stateCode : Option Bool → Nat
 -- The build compares this output byte-for-byte with the native header.
 def rulesHeader : String :=
   let states := [some false, some true, none]
-  let ops := [Op.read, Op.write, Op.invalid]
+  let ops := [Op.read, Op.write, Op.drop, Op.invalid]
   let row (values : List Nat) := "    {" ++ String.intercalate ", " (values.map toString) ++ "},\n"
   let transitions := states.map fun s => row (ops.map fun op => stateCode (advance s op))
   let facts := [false, true]
   let implications := facts.map fun known => row (facts.map fun actual => if implies known actual then 1 else 0)
   "// Generated from proof/Initialization.lean; do not edit by hand.\n" ++
   "#pragma once\n\nnamespace taipan::initialization_rules {\n" ++
-  "inline constexpr unsigned char transitions[3][3] = {\n" ++ String.join transitions ++ "};\n" ++
+  "inline constexpr unsigned char transitions[3][4] = {\n" ++ String.join transitions ++ "};\n" ++
   "inline constexpr bool implications[2][2] = {\n" ++ String.join implications ++ "};\n}\n"
 
 #print axioms checkBytes_sound
 #print axioms path_sound
 #print axioms runSteps_equiv
+#print axioms drop_requires_redefinition
+#print axioms drop_idempotent
 
 end Memprove
 

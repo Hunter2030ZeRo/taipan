@@ -1,4 +1,16 @@
-set(expected "3\n0\n20\n21\n21\n255\n7\n7\n6\n6\n6\n9\n12\n12\n41\n42\n0\n30\n17\n18\n0\n7\n0\n2\n255\n5\n")
+set(expected "3\n0\n20\n21\n21\n255\n7\n7\n6\n6\n6\n9\n12\n12\n41\n42\n0\n30\n17\n18\n0\n7\n2\n3\n9\n3\n5\n0\n2\n255\n5\n")
+execute_process(COMMAND "${COMPILER}" --explain-memory "${SOURCE_DIR}/native-buffer.tp"
+    RESULT_VARIABLE status OUTPUT_VARIABLE memory_report ERROR_VARIABLE errors TIMEOUT 30)
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "Buffer memory report failed: ${errors}")
+endif()
+string(REGEX MATCHALL "physical Buffer certificate: carriers=[0-9]+" certificates "${memory_report}")
+list(LENGTH certificates certified_count)
+if(certified_count LESS 12 OR NOT memory_report MATCHES "ownership transfer: borrowed=[1-9]"
+    OR NOT memory_report MATCHES "ownership transfer: borrowed=0; fresh=[1-9]"
+    OR NOT memory_report MATCHES "guarded releases=[1-9][0-9]*")
+    message(FATAL_ERROR "Missing Buffer lifetime, borrowed result, fresh result or mixed release facts")
+endif()
 foreach(mode IN ITEMS llvm object executable)
     if(mode STREQUAL executable AND NOT EMBEDDED_LINK)
         continue()

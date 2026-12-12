@@ -81,6 +81,33 @@ theorem read_preserves_storage {s next} (h : step s .read = some next) :
     storageCount next = storageCount s := by
   cases step_sound h <;> rfl
 
+-- The native Buffer pass obtains these two conservative facts from its
+-- alias and liveness analysis. A read-only binding itself prevents a write,
+-- even if no other carrier is live. The object is assumed allocated.
+def accessState (readonly overlaps : Bool) : State :=
+  if readonly || overlaps then .reading 0 else .idle
+
+def permitsWrite (readonly overlaps : Bool) : Bool :=
+  (step (accessState readonly overlaps) .write).isSome
+
+theorem write_permission_sound {readonly overlaps}
+    (h : permitsWrite readonly overlaps = true) :
+    readonly = false ∧ overlaps = false ∧
+      step (accessState readonly overlaps) .write = some .writing := by
+  cases readonly <;> cases overlaps <;> simp [permitsWrite, accessState, step] at *
+
+theorem write_permission_complete :
+    permitsWrite false false = true := rfl
+
+def rulesHeader : String :=
+  let facts := [false, true]
+  let row (readonly : Bool) :=
+    "    {" ++ String.intercalate ", " (facts.map fun overlaps =>
+      if permitsWrite readonly overlaps then "1" else "0") ++ "},\n"
+  "// Generated from proof/Permissions.lean; do not edit by hand.\n" ++
+  "#pragma once\n\nnamespace taipan::permission_rules {\n" ++
+  "inline constexpr bool writes[2][2] = {\n" ++ String.join (facts.map row) ++ "};\n}\n"
+
 example : run .dead [.allocate, .read, .read, .endRead, .endRead,
     .write, .endWrite, .release] = some .dead := by decide
 example : run .dead [.allocate, .read, .write] = none := by decide
@@ -90,4 +117,11 @@ example : run .dead [.allocate, .read, .release] = none := by decide
 #print axioms write_requires_idle
 #print axioms release_requires_idle
 #print axioms read_preserves_storage
+#print axioms write_permission_sound
+#print axioms write_permission_complete
 end Memprove.Permission
+
+def main (args : List String) : IO Unit :=
+  match args with
+  | [path] => IO.FS.writeFile path Memprove.Permission.rulesHeader
+  | _ => throw (IO.userError "expected one destination for the permission rules header")

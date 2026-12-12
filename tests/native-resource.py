@@ -1,5 +1,6 @@
 """Check foreign contracts and managed resource cleanup against C and C++ libraries."""
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
@@ -47,6 +48,22 @@ def owned(flag: bool) -> NativeBuffer:
         return create(3)
     value: auto = create(4)
     return value
+
+def choose_native(value: NativeBuffer, keep: bool) -> NativeBuffer:
+    if keep:
+        return borrow(value)
+    return create(83)
+
+def transfer() -> None:
+    for index in range(20):
+        current: auto = create(17)
+        saved: auto = choose_native(current, index % 2 == 0)
+        current = create(31)
+        assert(current.read() == 31)
+        if index % 2 == 0:
+            assert(saved.read() == 17)
+        else:
+            assert(saved.read() == 83)
 
 def scope(early: bool) -> None:
     current: auto = create(10)
@@ -104,6 +121,11 @@ def resource_case() -> None:
     assert(item.read() == 5)
 
 def main() -> None:
+    transfer()
+    unsafe:
+        assert(audit.tp_resource_created() == 50)
+        assert(audit.tp_resource_destroyed() == 50)
+        assert(audit.tp_resource_live() == 0)
     scope(True)
     scope(False)
     loop()
@@ -124,6 +146,10 @@ def main() -> None:
         run(compiler, main, "--check", *arguments)
         report = run(compiler, main, "--explain-memory", *arguments).stdout
         assert "trusted parameter 0: reads; noescape" in report and "releaser:" in report
+        choice = re.search(r"(?m)^choose_native: scalar/aggregate.*(?:\n  .*)*", report)
+        assert choice, "missing choose_native report"
+        assert "physical Buffer certificate: carriers=" in choice[0], choice[0]
+        assert re.search(r"ownership transfer:.*borrowed=[1-9]\d*.*fresh=[1-9]\d*", choice[0]), choice[0]
         run(compiler, main, "-o", binary, *arguments)
         assert run(binary).stdout == "42\nresources passed\n"
         for mode, artifact in (("--emit-llvm", ir), ("--emit-object", obj)):

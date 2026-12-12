@@ -1,32 +1,13 @@
 #include "analysis/memory.hpp"
 #include "taipan/support/diagnostic.hpp"
+#include "permission_rules.hpp"
+#include <algorithm>
 #include <map>
 #include <set>
 
 namespace taipan {
 namespace {
-using Path = std::vector<std::uint32_t>;
-struct Output { bool receiver{}; Path path; auto operator<=>(const Output&) const = default; };
-struct Origin {
-    bool input{};
-    std::size_t index{};
-    Path path;
-    Output fresh;
-    TypeId kind;
-    auto operator<=>(const Origin&) const = default;
-};
-struct Dependency {
-    bool input{};
-    std::size_t parameter{};
-    Path path;
-    Output fresh;
-    auto operator<=>(const Dependency&) const = default;
-};
-struct Location { std::size_t place; Path path; auto operator<=>(const Location&) const = default; };
-using Origins = std::set<Origin>;
-using Data = std::map<Path, Origins>;
-using Owners = std::map<Path, std::set<Location>>;
-using Demand = std::set<Path>;
+using namespace managed;
 template<class T> bool merge(std::set<T>& target, const std::set<T>& source) {
     const auto size = target.size(); target.insert(source.begin(), source.end()); return size != target.size();
 }
@@ -38,6 +19,34 @@ template<class T> bool merge(std::map<Path, std::set<T>>& target, const std::map
 template<class T> const T& at(const std::map<Path, T>& source, const Path& path) {
     static const T empty{};
     const auto found = source.find(path); return found == source.end() ? empty : found->second;
+}
+template<class T> bool included(const std::set<T>& a, const std::set<T>& b) {
+    return std::includes(b.begin(), b.end(), a.begin(), a.end());
+}
+template<class K, class T> bool included(const std::map<K, std::set<T>>& a, const std::map<K, std::set<T>>& b) {
+    for (const auto& [key, items] : a) {
+        if (items.empty()) continue;
+        const auto found = b.find(key);
+        if (found == b.end() || !included(items, found->second)) return false;
+    }
+    return true;
+}
+template<class T> bool included(const std::vector<T>& a, const std::vector<T>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) if (!included(a[i], b[i])) return false;
+    return true;
+}
+bool included(const State& a, const State& b) {
+    return included(a.values, b.values) && included(a.owners, b.owners);
+}
+bool included(const Live& a, const Live& b) {
+    return included(a.places, b.places) && included(a.values, b.values);
+}
+bool included(const Summary& a, const Summary& b) {
+    return included(a.outputs, b.outputs) && included(a.accesses, b.accesses) && included(a.writes, b.writes);
+}
+void check(bool condition) {
+    if (!condition) throw DiagnosticError(DiagnosticKind::Internal, "invalid managed identity facts", {});
 }
 bool prefix(const Path& path, std::uint32_t field) { return !path.empty() && path.front() == field; }
 Path prepend(std::uint32_t field, Path path) { path.insert(path.begin(), field); return path; }
@@ -66,16 +75,8 @@ struct Shapes {
         return result;
     }
 };
-struct Summary {
-    std::map<Output, std::set<Dependency>> outputs;
-    std::vector<Demand> accesses, writes;
-};
-struct State { std::vector<Data> values; std::vector<Owners> owners; bool operator==(const State&) const = default; };
-struct Flow { std::vector<State> incoming; std::vector<Data> values; std::vector<Owners> owners; };
-struct Live { std::vector<Demand> places, values; bool operator==(const Live&) const = default; };
 struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> after; };
 struct Carrier { bool value{}; std::size_t index{}; Path path; auto operator<=>(const Carrier&) const = default; };
-using Aliases = std::vector<std::set<std::size_t>>;
 struct AliasFlow {
     std::map<Carrier, std::size_t> ids;
     std::vector<Aliases> incoming;
@@ -155,7 +156,8 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
         if (roots.empty()) fresh(state, destination); else reference(state, destination, roots);
     }
 }
-AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries, Shapes& shapes) {
+AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
+                  Shapes& shapes, const std::vector<Aliases>* certificate = nullptr) {
     AliasFlow result;
     for (std::size_t i = 0; i < function.places.size(); ++i)
         for (const auto& [path, kind] : shapes.get(function.places[i].type)) { (void)kind; result.ids.emplace(Carrier{false, i, path}, result.ids.size()); }
@@ -166,6 +168,23 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
     result.incoming.resize(function.blocks.size(), empty);
     std::vector<Aliases> outgoing(function.blocks.size(), empty);
     const auto control = analyze_control_flow(function);
+    if (certificate) {
+        result.incoming = *certificate;
+        check(result.incoming.size() == function.blocks.size());
+        for (const auto& state : result.incoming) {
+            check(state.size() == empty.size() && included(empty, state));
+            for (std::size_t i = 0; i < state.size(); ++i)
+                for (auto j : state[i]) check(j < state.size() && state[j].contains(i));
+        }
+        for (auto block : control.order) {
+            auto state = result.incoming[block.value];
+            for (const auto& instruction : function.blocks[block.value].instructions)
+                transition(tir, function, instruction, summaries, shapes, result, state);
+            for (const auto successor : control.successors[block.value])
+                check(included(state, result.incoming[successor.value]));
+        }
+        return result;
+    }
     bool changed;
     do {
         changed = false;
@@ -181,7 +200,8 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
     return result;
 }
 
-Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries, Shapes& shapes) {
+Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
+             Shapes& shapes, const Flow* certificate = nullptr) {
     const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
     const State empty{std::vector<Data>(pc), std::vector<Owners>(pc)};
     auto entry = empty;
@@ -190,17 +210,14 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
             entry.values[i][path].insert({true, *parameter, path, {}, kind});
             entry.owners[i][path].insert({i, path});
         }
-    Flow result{std::vector<State>(bc, empty), std::vector<Data>(vc), std::vector<Owners>(vc)};
+    Flow result = certificate ? *certificate
+        : Flow{std::vector<State>(bc, empty), std::vector<Data>(vc), std::vector<Owners>(vc)};
     std::vector<State> outgoing(bc, empty);
     const auto control = analyze_control_flow(function);
-    bool changed;
-    do {
-        changed = false;
-        for (const auto block : control.order) {
-            auto state = block == function.entry ? entry : empty;
-            if (block != function.entry) for (const auto predecessor : control.predecessors[block.value])
-                for (std::size_t i = 0; i < pc; ++i) { merge(state.values[i], outgoing[predecessor.value].values[i]); merge(state.owners[i], outgoing[predecessor.value].owners[i]); }
-            result.incoming[block.value] = state;
+    bool changed = false;
+    enum class Mode { Infer, Replay, GroundOwners };
+    auto mode = certificate ? Mode::Replay : Mode::Infer;
+    auto transfer = [&](BlockId block, State state) {
             for (const auto& instruction : function.blocks[block.value].instructions) {
                 if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
                     state.values[assign->place.value] = result.values[assign->value.value];
@@ -251,12 +268,58 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                         data = result.values[load->pointer.value]; owners = result.owners[load->pointer.value];
                     } else for (const auto& [path, kind] : shapes.get(value.type)) data[path].insert({false, id->value, {}, {false, path}, kind});
                 }
-                changed |= merge(result.values[id->value], data);
-                changed |= merge(result.owners[id->value], owners);
+                if (mode == Mode::Replay) {
+                    check(included(data, result.values[id->value]) && included(owners, result.owners[id->value])
+                        && included(result.owners[id->value], owners));
+                } else {
+                    if (mode == Mode::Infer) changed |= merge(result.values[id->value], data);
+                    changed |= merge(result.owners[id->value], owners);
+                }
             }
-            changed |= state != outgoing[block.value]; outgoing[block.value] = std::move(state);
+            return state;
+    };
+    auto solve = [&] {
+        do {
+            changed = false;
+            for (const auto block : control.order) {
+                auto state = block == function.entry ? entry : empty;
+                if (block != function.entry) for (const auto predecessor : control.predecessors[block.value])
+                    for (std::size_t i = 0; i < pc; ++i) {
+                        merge(state.values[i], outgoing[predecessor.value].values[i]);
+                        merge(state.owners[i], outgoing[predecessor.value].owners[i]);
+                    }
+                result.incoming[block.value] = state;
+                state = transfer(block, std::move(state));
+                changed |= state != outgoing[block.value];
+                outgoing[block.value] = std::move(state);
+            }
+        } while (changed);
+    };
+    if (certificate) {
+        check(result.incoming.size() == bc && result.values.size() == vc && result.owners.size() == vc);
+        for (const auto& state : result.incoming) check(state.values.size() == pc && state.owners.size() == pc);
+        check(included(entry, result.incoming[function.entry.value]));
+        for (const auto block : control.order) {
+            const auto state = transfer(block, result.incoming[block.value]);
+            for (const auto successor : control.successors[block.value])
+                check(included(state, result.incoming[successor.value]));
         }
-    } while (changed);
+        // A singleton owner exempts the access's own carrier from conflict
+        // checking. A cyclic, self-supporting owner claim is not sufficient.
+        // Ground only these owner candidates from entry/read seeds, using the
+        // checked call summaries. Origin sets, alias and liveness fixed points
+        // are not recomputed.
+        auto supplied = std::move(result);
+        result = Flow{std::vector<State>(bc, empty), std::vector<Data>(vc), std::vector<Owners>(vc)};
+        mode = Mode::GroundOwners;
+        solve();
+        check(included(result.owners, supplied.owners) && included(supplied.owners, result.owners));
+        for (std::size_t i = 0; i < bc; ++i)
+            check(included(result.incoming[i].owners, supplied.incoming[i].owners)
+                && included(supplied.incoming[i].owners, result.incoming[i].owners));
+        return supplied;
+    }
+    solve();
     return result;
 }
 
@@ -271,7 +334,8 @@ Targets writes(const TirFunction& function, const TirValue& value, const std::ve
     return result;
 }
 
-Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries, Shapes& shapes) {
+Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
+                  Shapes& shapes, const std::vector<Live>* certificate = nullptr) {
     const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
     const Live empty{std::vector<Demand>(pc), std::vector<Demand>(vc)};
     Liveness result{std::vector<Live>(bc, empty), std::vector<std::vector<Live>>(bc)};
@@ -325,6 +389,20 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
         }
         return live;
     };
+    if (certificate) {
+        result.incoming = *certificate;
+        check(result.incoming.size() == bc);
+        for (const auto& live : result.incoming) check(live.places.size() == pc && live.values.size() == vc);
+        for (const auto block : control.order) {
+            auto live = empty;
+            for (const auto successor : control.successors[block.value]) {
+                for (std::size_t i = 0; i < pc; ++i) merge(live.places[i], result.incoming[successor.value].places[i]);
+                for (std::size_t i = 0; i < vc; ++i) merge(live.values[i], result.incoming[successor.value].values[i]);
+            }
+            check(included(backwards(block, std::move(live), true), result.incoming[block.value]));
+        }
+        return result;
+    }
     bool changed;
     do {
         changed = false;
@@ -353,63 +431,185 @@ std::map<Output, Origins> returned(const TirFunction& function, const Flow& flow
     return result;
 }
 bool mutable_origin(const Tir& tir, const Origin& origin) { return tir.types.has_mutable_resource(origin.kind); }
+
+bool add_outputs(Summary& summary, const TirFunction& function, const Flow& flow) {
+    const auto outputs = returned(function, flow);
+    // A finite output label preserves aliases between different returned
+    // fields and the updated receiver, including recursive calls.
+    std::map<Origin, Output> fresh;
+    for (const auto& [output, roots] : outputs)
+        for (const auto& root : roots) if (!root.input) fresh.try_emplace(root, output);
+    bool changed = false;
+    for (const auto& [output, roots] : outputs) for (const auto& root : roots)
+        changed |= summary.outputs[output].insert(root.input
+            ? Dependency{true, root.index, root.path, {}}
+            : Dependency{false, 0, {}, fresh.at(root)}).second;
+    return changed;
+}
+bool add_writes(Summary& summary, const TirFunction& function, const Flow& flow, const std::vector<Summary>& summaries) {
+    bool changed = false;
+    auto write = [&](ValueId value, const Path& path) {
+        for (const auto& root : at(flow.values[value.value], path))
+            if (root.input) changed |= summary.writes.at(root.index).insert(root.path).second;
+    };
+    for (const auto block : analyze_control_flow(function).order)
+        for (const auto& instruction : function.blocks[block.value].instructions) {
+            if (const auto* store = std::get_if<TirStore>(&instruction)) write(store->pointer, {});
+            else if (const auto* id = std::get_if<ValueId>(&instruction))
+                for (const auto& [value, path] : writes(function, function.values[id->value], summaries)) write(value, path);
+        }
+    return changed;
+}
+bool add_accesses(Summary& summary, const TirFunction& function, const Liveness& live) {
+    bool changed = false;
+    for (std::size_t i = 0; i < function.places.size(); ++i) if (const auto parameter = function.places[i].parameter)
+        changed |= merge(summary.accesses.at(*parameter), live.incoming[function.entry.value].places[i]);
+    return changed;
+}
+Summary empty_summary(const TirFunction& function) {
+    Summary result;
+    result.accesses.resize(function.parameters.size());
+    result.writes.resize(function.parameters.size());
+    return result;
+}
+bool active_function(const TirFunction& function, Shapes& shapes) {
+    if (function.foreign) return false;
+    if (!shapes.get(function.return_type).empty()) return true;
+    for (const auto parameter : function.parameters) if (!shapes.get(parameter).empty()) return true;
+    for (const auto& value : function.values) if (!shapes.get(value.type).empty()) return true;
+    return false;
+}
+Summary external_summary(const Tir& tir, const TirFunction& function) {
+    auto summary = empty_summary(function);
+    if (!function.foreign) return summary;
+    for (std::size_t i = 0; i < function.parameters.size(); ++i) if (tir.types.get(function.parameters[i]).kind == TypeKind::Pointer) {
+        const auto contract = function.foreign_contracts.empty() ? ForeignParameterContract{} : function.foreign_contracts.at(i);
+        summary.accesses[i].insert(Path{});
+        if (contract.access != ForeignAccess::Read) summary.writes[i].insert(Path{});
+        if (!contract.noescape && tir.types.get(function.return_type).kind == TypeKind::Pointer)
+            summary.outputs[{false, {}}].insert({true, i, {}, {}});
+    }
+    if (tir.types.get(function.return_type).kind == TypeKind::Pointer)
+        summary.outputs[{false, {}}].insert({false, 0, {}, {false, {}}});
+    return summary;
+}
+void validate_summary(const TirFunction& function, const Summary& summary, Shapes& shapes) {
+    check(summary.accesses.size() == function.parameters.size() && summary.writes.size() == function.parameters.size());
+    for (std::size_t i = 0; i < function.parameters.size(); ++i) {
+        const auto& leaves = shapes.get(function.parameters[i]);
+        for (const auto& path : summary.accesses[i]) check(leaves.contains(path));
+        for (const auto& path : summary.writes[i]) check(leaves.contains(path));
+    }
+    auto output_valid = [&](const Output& output) {
+        if (output.receiver && (!function.mutates_receiver || function.parameters.empty())) return false;
+        return shapes.get(output.receiver ? function.parameters.front() : function.return_type).contains(output.path);
+    };
+    for (const auto& [output, deps] : summary.outputs) {
+        check(output_valid(output));
+        for (const auto& dep : deps) {
+            if (dep.input)
+                check(dep.parameter < function.parameters.size() && shapes.get(function.parameters[dep.parameter]).contains(dep.path));
+            else check(output_valid(dep.fresh));
+        }
+    }
+}
+void validate_origins(const Tir& tir, const TirFunction& function, const Flow& flow, Shapes& shapes) {
+    const auto pc = function.places.size(), vc = function.values.size();
+    check(flow.values.size() == vc && flow.owners.size() == vc && flow.incoming.size() == function.blocks.size());
+    auto validate = [&](const Data& data, const Owners& owners) {
+        for (const auto& [path, roots] : data) { (void)path;
+            for (const auto& root : roots) {
+                check(root.kind.value < tir.types.size());
+                if (root.input)
+                    check(root.index < function.parameters.size()
+                        && shapes.get(function.parameters[root.index]).contains(root.path)
+                        && shapes.get(function.parameters[root.index]).at(root.path) == root.kind);
+                else {
+                    check(root.index < vc && root.path.empty());
+                    const auto& producer = function.values[root.index];
+                    auto type = producer.type;
+                    if (root.fresh.receiver) {
+                        const auto* call = std::get_if<TirCall>(&producer.kind);
+                        check(call && call->function.value < tir.functions.size());
+                        const auto& target = tir.functions[call->function.value];
+                        check(target.mutates_receiver && !target.parameters.empty());
+                        type = target.parameters.front();
+                    }
+                    check(shapes.get(type).contains(root.fresh.path));
+                }
+            }
+        }
+        for (const auto& [path, locations] : owners) { (void)path;
+            for (const auto& location : locations)
+                check(location.place < pc && shapes.get(function.places[location.place].type).contains(location.path));
+        }
+    };
+    for (std::size_t i = 0; i < vc; ++i) validate(flow.values[i], flow.owners[i]);
+    for (const auto& state : flow.incoming) {
+        check(state.values.size() == pc && state.owners.size() == pc);
+        for (std::size_t i = 0; i < pc; ++i) validate(state.values[i], state.owners[i]);
+    }
 }
 
-void analyze_aggregates(const Tir& tir, Analysis& analysis) {
+// Both modes share only the local transition/projection rules. The verifier
+// checks the supplied may facts with one replay of each block and grounds
+// owner candidates separately, without recomputing full inference.
+void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certificate) {
     Shapes shapes{tir.types, {}};
     std::vector<Summary> summaries(tir.functions.size());
     std::vector<bool> active(tir.functions.size());
     for (const auto& function : tir.functions) {
-        auto& summary = summaries[function.id.value];
-        summary.accesses.resize(function.parameters.size()); summary.writes.resize(function.parameters.size());
-        if (!function.foreign) {
-            active[function.id.value] = !shapes.get(function.return_type).empty();
-            for (const auto parameter : function.parameters) active[function.id.value] = active[function.id.value] || !shapes.get(parameter).empty();
-            for (const auto& value : function.values) active[function.id.value] = active[function.id.value] || !shapes.get(value.type).empty();
-            continue;
+        const auto id = function.id.value;
+        check(id < summaries.size() && &function == &tir.functions[id]);
+        active[id] = active_function(function, shapes);
+        auto& summary = summaries[id];
+        summary = external_summary(tir, function);
+        if (certificate) {
+            const auto& claimed = certificate->functions[id].managed_identity;
+            check(bool(claimed) == (active[id] || bool(function.foreign)));
+            if (function.foreign) {
+                check(claimed->summary == summary && claimed->flow.incoming.empty() && claimed->flow.values.empty()
+                    && claimed->flow.owners.empty() && claimed->alias_in.empty() && claimed->live_in.empty());
+            } else if (active[id]) {
+                validate_summary(function, claimed->summary, shapes);
+                validate_origins(tir, function, claimed->flow, shapes);
+                summary = claimed->summary;
+            }
+        } else if (function.foreign) {
+            auto foreign = std::make_shared<Certificate>();
+            foreign->summary = summary;
+            analysis.functions[id].managed_identity = std::move(foreign);
         }
-        for (std::size_t i = 0; i < function.parameters.size(); ++i) if (tir.types.get(function.parameters[i]).kind == TypeKind::Pointer) {
-            const auto contract = function.foreign_contracts.empty() ? ForeignParameterContract{} : function.foreign_contracts.at(i);
-            summary.accesses[i].insert(Path{});
-            if (contract.access != ForeignAccess::Read) summary.writes[i].insert(Path{});
-            if (!contract.noescape && tir.types.get(function.return_type).kind == TypeKind::Pointer) summary.outputs[{false, {}}].insert({true, i, {}, {}});
-        }
-        if (tir.types.get(function.return_type).kind == TypeKind::Pointer) summary.outputs[{false, {}}].insert({false, 0, {}, {false, {}}});
     }
-    bool changed;
-    do {
-        changed = false;
-        for (const auto& function : tir.functions) if (active[function.id.value]) {
-            auto& summary = summaries[function.id.value];
-            const auto flow = origins(tir, function, summaries, shapes);
-            const auto outputs = returned(function, flow);
-            // Canonical output positions preserve aliases shared by the primary
-            // result and changing receiver, without unbounded recursive identities.
-            std::map<Origin, Output> fresh;
-            for (const auto& [output, roots] : outputs) for (const auto& root : roots) if (!root.input) fresh.try_emplace(root, output);
-            for (const auto& [output, roots] : outputs) for (const auto& root : roots)
-                changed |= summary.outputs[output].insert(root.input ? Dependency{true, root.index, root.path, {}} : Dependency{false, 0, {}, fresh.at(root)}).second;
-            auto write = [&](ValueId value, const Path& path) {
-                for (const auto& root : at(flow.values[value.value], path)) if (root.input) changed |= summary.writes[root.index].insert(root.path).second;
-            };
-            for (const auto block : analyze_control_flow(function).order)
-                for (const auto& instruction : function.blocks[block.value].instructions) {
-                    if (const auto* store = std::get_if<TirStore>(&instruction)) write(store->pointer, {});
-                    else if (const auto* id = std::get_if<ValueId>(&instruction))
-                        for (const auto& [value, path] : writes(function, function.values[id->value], summaries)) write(value, path);
-                }
-            const auto live = liveness(tir, function, summaries, shapes);
-            for (std::size_t i = 0; i < function.places.size(); ++i) if (const auto parameter = function.places[i].parameter)
-                changed |= merge(summary.accesses[*parameter], live.incoming[function.entry.value].places[i]);
-        }
-    } while (changed);
+    if (!certificate) {
+        bool changed;
+        do {
+            changed = false;
+            for (const auto& function : tir.functions) if (active[function.id.value]) {
+                auto& summary = summaries[function.id.value];
+                const auto flow = origins(tir, function, summaries, shapes);
+                changed |= add_outputs(summary, function, flow);
+                changed |= add_writes(summary, function, flow, summaries);
+                const auto live = liveness(tir, function, summaries, shapes);
+                changed |= add_accesses(summary, function, live);
+            }
+        } while (changed);
+    }
 
     for (const auto& function : tir.functions) if (active[function.id.value]) {
         const auto& summary = summaries[function.id.value];
         auto& facts = analysis.functions[function.id.value];
-        const auto flow = origins(tir, function, summaries, shapes);
-        const auto live = liveness(tir, function, summaries, shapes);
-        const auto alias = aliases(tir, function, summaries, shapes);
+        const auto* claimed = certificate ? certificate->functions[function.id.value].managed_identity.get() : nullptr;
+        auto flow = origins(tir, function, summaries, shapes, claimed ? &claimed->flow : nullptr);
+        auto live = liveness(tir, function, summaries, shapes, claimed ? &claimed->live_in : nullptr);
+        auto alias = aliases(tir, function, summaries, shapes, claimed ? &claimed->alias_in : nullptr);
+        if (claimed) {
+            auto required = empty_summary(function);
+            (void)add_outputs(required, function, flow);
+            (void)add_writes(required, function, flow, summaries);
+            (void)add_accesses(required, function, live);
+            check(included(required, summary));
+        }
         for (const auto& [output, dependencies] : summary.outputs) {
             const auto type = output.receiver ? function.parameters.front() : function.return_type;
             const auto leaf = shapes.get(type).find(output.path);
@@ -418,7 +618,6 @@ void analyze_aggregates(const Tir& tir, Analysis& analysis) {
                 facts.resource_returns.push_back({output.receiver, output.path, dependency.parameter, dependency.path});
         }
         for (const auto block : analyze_control_flow(function).order) {
-            auto state = flow.incoming[block.value];
             auto relations = alias.incoming[block.value];
             const auto& instructions = function.blocks[block.value].instructions;
             for (std::size_t i = 0; i < instructions.size(); ++i) {
@@ -436,8 +635,9 @@ void analyze_aggregates(const Tir& tir, Analysis& analysis) {
                         return target_id && id && relations[*target_id].contains(*id);
                     };
                     auto conflict = [&] { throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live aggregate field or read reference", span); };
+                    bool overlap = false;
                     for (std::size_t j = 0; j < function.places.size(); ++j) for (const auto& needed : after.places[j])
-                        if ((!owner || *owner != Location{j, needed}) && overlaps(false, j, needed)) conflict();
+                        if ((!owner || *owner != Location{j, needed}) && overlaps(false, j, needed)) overlap = true;
                     for (std::size_t j = 0; j < function.values.size(); ++j) for (const auto& needed : after.values[j])
                         if (j != target.value || needed != path) {
                             // Values produced by this call observe its result, not
@@ -447,14 +647,16 @@ void analyze_aggregates(const Tir& tir, Analysis& analysis) {
                                 if (j == current->value) continue;
                                 if (const auto* result = std::get_if<TirReceiver>(&function.values[j].kind); result && result->call == *current) continue;
                             }
-                            if (overlaps(true, j, needed)) conflict();
+                            if (overlaps(true, j, needed)) overlap = true;
                         }
+                    // Primitive read-only/foreign permissions are checked by
+                    // their existing passes; this rule handles leaf overlap.
+                    if (!permission_rules::writes[false][overlap]) conflict();
                     if (owner) facts.places[owner->place].mutability = BindingMutability::Mutable;
                 };
                 const auto& instruction = instructions[i];
-                if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
-                    state.values[assign->place.value] = flow.values[assign->value.value];
-                    state.owners[assign->place.value] = flow.owners[assign->value.value];
+                if (std::holds_alternative<TirAssign>(instruction)) {
+                    // Binding changes are reflected in the checked alias transition.
                 } else if (const auto* store = std::get_if<TirStore>(&instruction)) {
                     mutate(store->pointer, {}, store->span);
                     for (const auto& [path, roots] : flow.values[store->value.value]) { (void)path;
@@ -490,6 +692,31 @@ void analyze_aggregates(const Tir& tir, Analysis& analysis) {
                     for (const auto& root : roots) if (mutable_origin(tir, root)) throw DiagnosticError(DiagnosticKind::Semantic, "managed aggregate pointer return awaits a lifetime dependency contract", function.values[result->value->value].span);
                 }
         }
+        if (!claimed) {
+            auto proved = std::make_shared<Certificate>();
+            proved->summary = summary;
+            proved->flow = std::move(flow);
+            proved->live_in = std::move(live.incoming);
+            proved->alias_in = std::move(alias.incoming);
+            facts.managed_identity = std::move(proved);
+        }
     }
+}
+}
+
+void analyze_aggregates(const Tir& tir, Analysis& analysis) {
+    run_aggregates(tir, analysis, nullptr);
+}
+
+bool verify_managed_identities(const Tir& tir, const MemoryPlan& plan) {
+    if (plan.functions.size() != tir.functions.size()) return false;
+    Analysis scratch;
+    scratch.functions.resize(tir.functions.size());
+    for (std::size_t i = 0; i < tir.functions.size(); ++i)
+        scratch.functions[i].places.resize(tir.functions[i].places.size());
+    try { run_aggregates(tir, scratch, &plan); }
+    catch (const DiagnosticError&) { return false; }
+    catch (const std::out_of_range&) { return false; }
+    return true;
 }
 }

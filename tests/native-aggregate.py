@@ -1,5 +1,6 @@
 """Verify composed resource lifetimes, snapshots, receivers and inferred returns."""
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
@@ -122,6 +123,34 @@ def owned_field() -> NativeBuffer:
     local: auto = make(31)
     return local.handle()
 
+struct Leaf:
+    data: Buffer
+    native: NativeBuffer
+
+struct Pair:
+    first: Leaf
+    second: Leaf
+
+def choose_pair(value: Leaf, keep: bool) -> Pair:
+    if keep:
+        return Pair(value, value)
+    return Pair(value, Leaf(Buffer(2), create_native(53)))
+
+def handoff(keep: bool) -> None:
+    source: auto = Leaf(Buffer(1), create_native(41))
+    pair: auto = choose_pair(source, keep)
+    source = Leaf(Buffer(3), create_native(67))
+    assert(pair.first.data.length() == 1)
+    assert(pair.first.native.read() == 41)
+    pair.first = source
+    assert(pair.first.native.read() == 67)
+    if keep:
+        assert(pair.second.data.length() == 1)
+        assert(pair.second.native.read() == 41)
+    else:
+        assert(pair.second.data.length() == 2)
+        assert(pair.second.native.read() == 53)
+
 struct Label:
     text: str
 
@@ -143,12 +172,18 @@ def managed_case() -> None:
     module = directory / "records.tp"
     module.write_text(definitions)
     main = directory / "main.tp"
-    main.write_text('''from records import scope, loops, labels, owned_field
+    main.write_text('''from records import scope, loops, labels, owned_field, handoff
 import c "native.h" as audit
 def one() -> None:
     handle: auto = owned_field()
     assert(handle.read() == 31)
 def main() -> None:
+    handoff(True)
+    handoff(False)
+    unsafe:
+        assert(audit.tp_resource_created() == 5)
+        assert(audit.tp_resource_destroyed() == 5)
+        assert(audit.tp_resource_live() == 0)
     scope()
     loops()
     labels()
@@ -166,6 +201,10 @@ def main() -> None:
     report = run(compiler, main, "--explain-memory", *arguments).stdout
     assert "managed struct; field-wise resource cleanup" in report
     assert "resource return field aliases parameter 0 field.1" in report
+    pair = re.search(r"(?m)^.*\bchoose_pair: scalar/aggregate.*(?:\n  .*)*", report)
+    assert pair, "missing choose_pair report"
+    assert "physical Buffer certificate: carriers=" in pair[0], pair[0]
+    assert re.search(r"ownership transfer:.*borrowed=[1-9]\d*.*fresh=[1-9]\d*", pair[0]), pair[0]
     run(compiler, main, "-o", binary, *arguments)
     assert run(binary).stdout == expected
     for mode, artifact in (("--emit-llvm", ir), ("--emit-object", obj)):

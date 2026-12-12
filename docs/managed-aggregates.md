@@ -49,6 +49,11 @@ access through separate formal paths may be rejected conservatively; execution
 order within the callee is not a general alias-disambiguation proof. Existing
 primitive Buffer restrictions remain conservative as well.
 
+The memory plan now carries the managed identity certificate with per-field
+origin, alias and liveness facts, and access/write/return summaries. The
+independent checker validates their transfer obligations before LLVM lowering.
+See [libmemprove.md](libmemprove.md) for the abstract proofs and trust limits.
+
 ## Inferred managed returns
 
 ```python
@@ -101,7 +106,10 @@ external release contracts retain the obligations described in
 
 `--explain-memory` reports managed struct cleanup and zero-based resource return
 paths. For example, a getter can report `resource return field aliases parameter
-0 field.1`. The source map continues to report the actual imported file on errors.
+0 field.1`. Physical certificates additionally show joint ownership outcomes
+for result and receiver fields. Repeated fresh labels in one row share one
+cleanup obligation. A replacement of one such field preserves the other
+aliases. String fields retain the existing runtime guard.
 
 ## Initial boundaries and verification
 

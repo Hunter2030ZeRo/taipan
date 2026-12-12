@@ -15,6 +15,9 @@ add_library(memprove STATIC
     src/analysis/slice.cpp
     src/analysis/array.cpp
     src/analysis/certificate.cpp
+    src/analysis/resource_carriers.cpp
+    src/analysis/execution.cpp
+    src/analysis/buffer_lifetime.cpp
 )
 add_library(taipan::memprove ALIAS memprove)
 target_compile_features(memprove PUBLIC cxx_std_23)
@@ -53,18 +56,38 @@ if(memprove_lean_available)
     set(proof_dir ${CMAKE_CURRENT_SOURCE_DIR}/proof)
     set(native_rules ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/initialization_rules.hpp)
     set(generated_rules ${CMAKE_CURRENT_BINARY_DIR}/initialization_rules.hpp)
+    set(native_permissions ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/permission_rules.hpp)
+    set(generated_permissions ${CMAKE_CURRENT_BINARY_DIR}/permission_rules.hpp)
+    set(native_execution ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/execution_rules.hpp)
+    set(generated_execution ${CMAKE_CURRENT_BINARY_DIR}/execution_rules.hpp)
+    set(native_release ${CMAKE_CURRENT_SOURCE_DIR}/include/analysis/release_rules.hpp)
+    set(generated_release ${CMAKE_CURRENT_BINARY_DIR}/release_rules.hpp)
+    set(native_buffer_lifetime ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/buffer_lifetime_rules.hpp)
+    set(generated_buffer_lifetime ${CMAKE_CURRENT_BINARY_DIR}/buffer_lifetime_rules.hpp)
     set(verified_stamp ${CMAKE_CURRENT_BINARY_DIR}/initialization_rules.verified)
     add_custom_command(OUTPUT ${verified_stamp}
-        BYPRODUCTS ${generated_rules}
+        BYPRODUCTS ${generated_rules} ${generated_permissions} ${generated_execution} ${generated_release} ${generated_buffer_lifetime}
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Initialization.lean ${generated_rules}
-        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Permissions.lean
+        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Permissions.lean ${generated_permissions}
+        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Execution.lean ${generated_execution}
+        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Release.lean ${generated_release}
+        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Identity.lean
+        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true ManagedIdentity.lean
+        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run BufferLifetime.lean ${generated_buffer_lifetime}
         COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_rules} ${native_rules}
+        COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_permissions} ${native_permissions}
+        COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_execution} ${native_execution}
+        COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_release} ${native_release}
+        COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_buffer_lifetime} ${native_buffer_lifetime}
         COMMAND ${CMAKE_COMMAND} -E touch ${verified_stamp}
-        DEPENDS ${proof_dir}/Initialization.lean ${proof_dir}/Permissions.lean ${native_rules}
+        DEPENDS ${proof_dir}/Initialization.lean ${proof_dir}/Permissions.lean ${proof_dir}/Execution.lean
+            ${proof_dir}/Release.lean ${proof_dir}/Identity.lean ${proof_dir}/ManagedIdentity.lean
+            ${native_rules} ${native_permissions} ${native_execution} ${native_release}
+            ${proof_dir}/BufferLifetime.lean ${native_buffer_lifetime}
             ${TAIPAN_LEAN_EXECUTABLE}
         WORKING_DIRECTORY ${proof_dir}
         VERBATIM
-        COMMENT "Checking Lean memory theorems and native initialization rules")
+        COMMENT "Checking Lean memory theorems and native certificate rules")
     add_custom_target(memprove_lean_verify DEPENDS ${verified_stamp})
     add_dependencies(memprove memprove_lean_verify)
     target_compile_definitions(memprove PRIVATE TAIPAN_MEMPROVE_VERIFIED_RULES=1)
@@ -92,7 +115,17 @@ if(BUILD_TESTING)
             COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Initialization.lean)
         add_test(NAME memprove_permission_theorem
             COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Permissions.lean)
-        set_tests_properties(memprove_initialization_theorem memprove_permission_theorem
+        add_test(NAME memprove_execution_theorem
+            COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Execution.lean)
+        add_test(NAME memprove_release_theorem
+            COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Release.lean)
+        add_test(NAME memprove_identity_theorem
+            COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Identity.lean)
+        add_test(NAME memprove_managed_identity_theorem
+            COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true ManagedIdentity.lean)
+        add_test(NAME memprove_buffer_lifetime_theorem
+            COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true BufferLifetime.lean)
+        set_tests_properties(memprove_initialization_theorem memprove_permission_theorem memprove_execution_theorem memprove_release_theorem memprove_identity_theorem memprove_managed_identity_theorem memprove_buffer_lifetime_theorem
             PROPERTIES WORKING_DIRECTORY ${proof_dir})
     endif()
 endif()

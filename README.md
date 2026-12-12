@@ -9,9 +9,13 @@ work. Optional ThinLTO adds summary bitcode and bounded parallel backend jobs;
 Hiss coordinates the total thread budget. See [parallel build and ThinLTO](docs/parallel-build.md).
 
 The compiler is split into the frontend, shared TIR, `libmemprove` middle-end,
-and LLVM backend. The native C++ checker uses initialization rules defined by
-Lean and verified in proof-enabled builds, without linking Lean; existing ownership/resource analyses
-remain in the middle-end. See [libmemprove architecture and proof limits](docs/libmemprove.md).
+and LLVM backend. The native C++ checker covers binding initialization,
+TIR value definitions, managed carriers, Buffer write permissions, structured
+execution lifetimes, Array backing identities, managed field/call summaries,
+last-alias release guards, and interprocedural lifetime certificates for
+Buffer and native `@resource` fields in ordinary and nested structs.
+Lean proofs are checked in proof-enabled builds without linking Lean.
+See [libmemprove architecture and proof limits](docs/libmemprove.md).
 
 For tagged enums, exhaustive `match/case` and `Optional[T]` with Python-style
 None checks, see [the runnable example](examples/enum.tp) and

@@ -5,6 +5,7 @@
 #include <llvm/Transforms/Utils/SplitModule.h>
 #include "backend/llvm/llvm.hpp"
 #include "backend/llvm/builtins.hpp"
+#include "analysis/release.hpp"
 
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LLVMContext.h>
@@ -15,11 +16,13 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/Target/TargetMachine.h>
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <functional>
 #include <map>
 #include <set>
+#include <span>
 #include <llvm/ADT/APFloat.h>
 #include <llvm/Support/Error.h>
 #include <llvm/Support/raw_ostream.h>
@@ -58,6 +61,18 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
     }
     if (!verify_initialization(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the initialization certificate in LLVM lowering", {});
+    if (!verify_value_definitions(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the value definition certificate in LLVM lowering", {});
+    if (!verify_resource_carriers(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the resource carrier certificate in LLVM lowering", {});
+    if (!verify_execution_lifetimes(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the execution lifetime certificate in LLVM lowering", {});
+    if (!verify_array_identities(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the array identity certificate in LLVM lowering", {});
+    if (!verify_managed_identities(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the managed identity certificate in LLVM lowering", {});
+    if (!verify_buffer_lifetimes(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the physical Buffer lifetime certificate in LLVM lowering", {});
     if (options.used_units) *options.used_units = 1;
     llvm::LLVMContext context;
     llvm::Module module("taipan", context);
@@ -289,7 +304,13 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 addressed[index] = builder.CreateAlloca(type(function.places[index].type), nullptr, "addressed.value");
                 if (parameters[index]) builder.CreateStore(parameters[index], addressed[index]);
             }
-        struct BufferSlot { llvm::AllocaInst* value; llvm::AllocaInst* active; llvm::Type* type; TypeId source_type; };
+        struct BufferSlot {
+            llvm::AllocaInst* value;
+            llvm::AllocaInst* active;
+            llvm::Type* type;
+            TypeId source_type;
+            std::size_t leaf_count;
+        };
         struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; };
         // Guards describe the active variant; inactive fields are initialized to zero.
         std::function<void(TypeId, llvm::Value*, llvm::Value*, std::vector<ResourceLeaf>&)> leaves;
@@ -322,10 +343,19 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         std::vector<BufferSlot> buffer_slots;
         std::vector<std::optional<std::size_t>> place_slots(function.places.size()), value_slots(function.values.size());
         std::vector<ResourceLeaf> borrowed_inputs;
+        const auto leaf_count = [&](auto&& self, TypeId id) -> std::size_t {
+            if (!tir.types.is_resource(id)) return 0;
+            const auto& source = tir.types.get(id);
+            if (id == tir.types.buffer() || id == tir.types.string() || source.resource) return 1;
+            std::size_t count = 0;
+            for (const auto field : source.parameters) count += self(self, field);
+            return count;
+        };
         auto add_slot = [&](TypeId id) {
             const auto index = buffer_slots.size();
             BufferSlot slot{builder.CreateAlloca(type(id), nullptr, "resource.handle"),
-                            builder.CreateAlloca(builder.getInt1Ty(), nullptr, "resource.active"), type(id), id};
+                            builder.CreateAlloca(builder.getInt1Ty(), nullptr, "resource.active"), type(id), id,
+                            memory.buffer_lifetime ? leaf_count(leaf_count, id) : 0};
             builder.CreateStore(llvm::Constant::getNullValue(slot.type), slot.value);
             builder.CreateStore(builder.getFalse(), slot.active);
             buffer_slots.push_back(slot);
@@ -343,23 +373,61 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             }
         for (std::size_t j = 0; j < function.values.size(); ++j)
             if (tir.types.is_resource(function.values[j].type)) value_slots[j] = add_slot(function.values[j].type);
-        auto discard_slot = [&](std::size_t index, const std::vector<ResourceLeaf>& retained) {
+        if (memory.buffer_lifetime && memory.buffer_lifetime->slots != buffer_slots.size())
+            throw DiagnosticError(DiagnosticKind::Internal, "physical resource carrier count changed in LLVM lowering", {});
+        const auto release_leaf = [&](const ResourceLeaf& leaf) {
+            if (leaf.native) {
+                builder.CreateCall(functions.at(tir.types.get(*leaf.native).releaser->value), {leaf.data});
+            } else {
+                const auto runtime = module.getOrInsertFunction(leaf.string ? "__taipan_str_free" : "__taipan_buffer_free",
+                    llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
+                builder.CreateCall(runtime, {leaf.data});
+            }
+        };
+        using Releases = std::span<const BufferDrop>;
+        auto discard_slot = [&](std::size_t index, const std::vector<ResourceLeaf>& retained, Releases actions,
+                                llvm::Value* replacement = nullptr) {
             const auto& slot = buffer_slots[index];
+            if (!actions.empty() && std::all_of(actions.begin(), actions.end(),
+                    [](const auto& drop) { return drop.action == BufferRelease::Skip; })) {
+                builder.CreateStore(builder.getFalse(), slot.active);
+                return;
+            }
+            const bool guarded = actions.empty() || std::any_of(actions.begin(), actions.end(),
+                [](const auto& drop) { return drop.action == BufferRelease::Guarded; });
+            const auto conjunction = [&](llvm::Value* a, llvm::Value* b) { return builder.CreateAnd(a, b); };
+            const auto negation = [&](llvm::Value* a) { return builder.CreateNot(a); };
             auto* old = builder.CreateLoad(slot.type, slot.value);
             std::vector<ResourceLeaf> owned;
-            leaves(slot.source_type, old, builder.CreateLoad(builder.getInt1Ty(), slot.active), owned);
+            llvm::Value* active = builder.getTrue();
+            if (guarded) active = builder.CreateLoad(builder.getInt1Ty(), slot.active);
+            leaves(slot.source_type, old, active, owned);
+            if (!actions.empty() && actions.size() != owned.size())
+                throw DiagnosticError(DiagnosticKind::Internal, "physical resource field count changed in LLVM lowering", {});
             builder.CreateStore(builder.getFalse(), slot.active);
-            std::vector<ResourceLeaf> others = borrowed_inputs;
-            others.insert(others.end(), retained.begin(), retained.end());
-            for (std::size_t j = 0; j < buffer_slots.size(); ++j) {
-                if (j == index) continue;
-                const auto& other = buffer_slots[j];
-                leaves(other.source_type, builder.CreateLoad(other.type, other.value),
-                    builder.CreateLoad(builder.getInt1Ty(), other.active), others);
+            std::vector<ResourceLeaf> others;
+            if (guarded) {
+                others = borrowed_inputs;
+                others.insert(others.end(), retained.begin(), retained.end());
+                if (replacement) leaves(slot.source_type, replacement, builder.getTrue(), others);
+                for (std::size_t j = 0; j < buffer_slots.size(); ++j) {
+                    if (j == index) continue;
+                    const auto& other = buffer_slots[j];
+                    leaves(other.source_type, builder.CreateLoad(other.type, other.value),
+                        builder.CreateLoad(builder.getInt1Ty(), other.active), others);
+                }
             }
             for (std::size_t i = 0; i < owned.size(); ++i) {
                 const auto& leaf = owned[i];
-                llvm::Value* release = builder.CreateAnd(leaf.active, leaf.heap);
+                const auto action = actions.empty() ? BufferRelease::Guarded : actions[i].action;
+                if (action == BufferRelease::Skip) continue;
+                if (action == BufferRelease::Direct) {
+                    if (leaf.string)
+                        throw DiagnosticError(DiagnosticKind::Internal, "unconditional string release in LLVM lowering", {});
+                    release_leaf(leaf);
+                    continue;
+                }
+                llvm::Value* release = taipan::release::candidate(leaf.active, leaf.heap, conjunction);
                 auto retain = [&](const ResourceLeaf& other) {
                     if (leaf.native != other.native) return;
                     llvm::Value* same = builder.getTrue();
@@ -375,29 +443,22 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                             same = builder.CreateAnd(same, builder.CreateICmpEQ(a, b));
                         }
                     } else same = builder.CreateICmpEQ(leaf.data, other.data);
-                    release = builder.CreateAnd(release, builder.CreateNot(builder.CreateAnd(other.active, same)));
+                    release = taipan::release::exclude_alias(release, other.active, same, conjunction, negation);
                 };
                 for (const auto& other : others) retain(other);
-                // A payload may store the same immutable string more than once.
+                // Later fields still retain aliases, even if their own release is static.
                 for (std::size_t j = i + 1; j < owned.size(); ++j) retain(owned[j]);
                 auto* drop = llvm::BasicBlock::Create(context, "resource.drop", target);
                 auto* next = llvm::BasicBlock::Create(context, "resource.next", target);
                 builder.CreateCondBr(release, drop, next);
                 builder.SetInsertPoint(drop);
-                if (leaf.native) builder.CreateCall(functions.at(tir.types.get(*leaf.native).releaser->value), {leaf.data});
-                else {
-                    const auto runtime = module.getOrInsertFunction(leaf.string ? "__taipan_str_free" : "__taipan_buffer_free",
-                        llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
-                    builder.CreateCall(runtime, {leaf.data});
-                }
+                release_leaf(leaf);
                 builder.CreateBr(next);
                 builder.SetInsertPoint(next);
             }
         };
-        auto store_slot = [&](std::size_t index, llvm::Value* value) {
-            std::vector<ResourceLeaf> retained;
-            leaves(buffer_slots[index].source_type, value, builder.getTrue(), retained);
-            discard_slot(index, retained);
+        auto store_slot = [&](std::size_t index, llvm::Value* value, Releases actions) {
+            discard_slot(index, {}, actions, value);
             builder.CreateStore(value, buffer_slots[index].value);
             builder.CreateStore(builder.getTrue(), buffer_slots[index].active);
         };
@@ -457,6 +518,20 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         std::vector<llvm::PHINode*> phis;
         for (const auto block_id : flow.order) {
             builder.SetInsertPoint(blocks[block_id.value]);
+            std::size_t next_release = 0;
+            const auto release_actions = [&](std::size_t slot) -> Releases {
+                if (!memory.buffer_lifetime) return {};
+                const Releases drops = memory.buffer_lifetime->drops.at(block_id.value);
+                const auto count = buffer_slots.at(slot).leaf_count;
+                if (!count || count > drops.size() - next_release)
+                    throw DiagnosticError(DiagnosticKind::Internal, "physical resource releases missing in LLVM lowering", {});
+                const auto actions = drops.subspan(next_release, count);
+                for (std::size_t i = 0; i < count; ++i)
+                    if (actions[i].slot != slot || actions[i].leaf != i)
+                        throw DiagnosticError(DiagnosticKind::Internal, "physical resource release order changed in LLVM lowering", {});
+                next_release += count;
+                return actions;
+            };
             auto places = parameters;
             if (block_id != function.entry) {
                 const auto& predecessors = flow.predecessors[block_id.value];
@@ -491,8 +566,14 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 while (next_cleanup < cleanups.size() && cleanups[next_cleanup].before_instruction == position) {
                     const auto& cleanup = cleanups[next_cleanup++];
                     for (const auto id : cleanup.tasks) release_execution(task_slots.at(id.value), true);
-                    for (const auto id : cleanup.values) discard_slot(*value_slots.at(id.value), retained);
-                    for (const auto id : cleanup.places) discard_slot(*place_slots.at(id.value), retained);
+                    for (const auto id : cleanup.values) {
+                        const auto slot = *value_slots.at(id.value);
+                        discard_slot(slot, retained, release_actions(slot));
+                    }
+                    for (const auto id : cleanup.places) {
+                        const auto slot = *place_slots.at(id.value);
+                        discard_slot(slot, retained, release_actions(slot));
+                    }
                     for (const auto id : cleanup.executors) release_execution(executor_slots.at(id.value), false);
                 }
             };
@@ -506,7 +587,10 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 }
                 if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
                     auto* value = definition(assign->value, function.places.at(assign->place.value).span);
-                    if (place_slots.at(assign->place.value)) store_slot(*place_slots[assign->place.value], value);
+                    if (place_slots.at(assign->place.value)) {
+                        const auto slot = *place_slots[assign->place.value];
+                        store_slot(slot, value, release_actions(slot));
+                    }
                     if (addressed.at(assign->place.value)) builder.CreateStore(value, addressed[assign->place.value]);
                     places.at(assign->place.value) = value;
                     continue;
@@ -1003,7 +1087,10 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         if (value.type != tir.types.void_type()) emitted = builder.CreateExtractValue(emitted, {1});
                     }
                 }
-                if (value_slots.at(id.value)) store_slot(*value_slots[id.value], emitted);
+                if (value_slots.at(id.value)) {
+                    const auto slot = *value_slots[id.value];
+                    store_slot(slot, emitted, release_actions(slot));
+                }
                 values.at(id.value) = emitted;
                 // A TIR read after a loop may forward a PHI defined inside it.
                 // Initialize shared snapshots at the TIR definition, not at
@@ -1024,7 +1111,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 // Also cover manually built TIR without source scope metadata.
                 // Source cleanup points have already discarded exited scopes.
                 for (std::size_t j = task_slots.size(); j > 0; --j) release_execution(task_slots[j - 1], true);
-                for (std::size_t j = buffer_slots.size(); j > 0; --j) discard_slot(j - 1, returned_data);
+                for (std::size_t j = buffer_slots.size(); j > 0; --j)
+                    discard_slot(j - 1, returned_data, release_actions(j - 1));
                 for (std::size_t j = executor_slots.size(); j > 0; --j) release_execution(executor_slots[j - 1], false);
                 if (returned->receiver) {
                     llvm::Value* result = llvm::PoisonValue::get(target->getReturnType());
@@ -1045,6 +1133,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 }
                 builder.CreateCondBr(condition, blocks[branch.yes.value], blocks[branch.no.value]);
             }
+            if (memory.buffer_lifetime && next_release != memory.buffer_lifetime->drops.at(block_id.value).size())
+                throw DiagnosticError(DiagnosticKind::Internal, "unused physical resource releases in LLVM lowering", {});
             exits[block_id.value] = builder.GetInsertBlock();
         }
         for (const auto& pending : pending_phis) {

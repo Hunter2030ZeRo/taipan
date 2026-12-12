@@ -85,7 +85,6 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         }
         std::vector<std::vector<bool>> definitions(function.blocks.size(),
             std::vector<bool>(function.values.size(), true));
-        auto definitions_in = definitions;
         std::vector<std::vector<bool>> generated(function.blocks.size(),
             std::vector<bool>(function.values.size()));
         std::vector<std::vector<bool>> assigned(function.blocks.size(),
@@ -129,7 +128,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                     }
                 }
                 analysis.blocks[index].initialized_in = initialized;
-                definitions_in[index] = defined;
+                analysis.blocks[index].defined_in = defined;
                 for (std::size_t j = 0; j < place_count; ++j)
                     initialized[j] = initialized[j] || assigned[index][j];
                 for (std::size_t j = 0; j < defined.size(); ++j)
@@ -146,7 +145,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         for (const auto block_id : flow.order) {
             const auto index = block_id.value;
             auto initialized = analysis.blocks[index].initialized_in;
-            auto defined = definitions_in[index];
+            auto defined = analysis.blocks[index].defined_in;
             auto use = [&](ValueId id, Span span) -> const TirValue& {
                 if (id.value >= defined.size() || !defined[id.value]) {
                     throw DiagnosticError(DiagnosticKind::Internal, "TIR value does not dominate use", span);
@@ -534,6 +533,8 @@ MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis) {
         }
         FunctionMemoryPlan memory;
         memory.array_backings = facts.array_backings;
+        memory.array_identity = facts.array_identity;
+        memory.managed_identity = facts.managed_identity;
         memory.cleanups.resize(function.blocks.size());
         for (const auto& block : function.blocks) {
             std::size_t previous = 0;
@@ -557,8 +558,10 @@ MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis) {
                 memory.cleanups[block.id.value].push_back(cleanup);
             }
         }
-        for (const auto& block : facts.blocks)
+        for (const auto& block : facts.blocks) {
             memory.initialized_in.push_back(block.initialized_in);
+            memory.defined_in.push_back(block.defined_in);
+        }
         for (std::size_t j = 0; j < function.places.size(); ++j) {
             const auto& info = facts.places.at(j);
             if (info.escapes || (!info.aliases.empty() && !tir.types.is_resource(function.places[j].type))) {
@@ -571,6 +574,21 @@ MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis) {
     }
     if (!verify_initialization(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the initialization certificate", {});
+    if (!verify_value_definitions(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the value definition certificate", {});
+    infer_resource_carriers(tir, plan);
+    if (!verify_resource_carriers(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the resource carrier certificate", {});
+    infer_execution_lifetimes(tir, plan);
+    if (!verify_execution_lifetimes(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the execution lifetime certificate", {});
+    if (!verify_array_identities(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the array identity certificate", {});
+    if (!verify_managed_identities(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the managed identity certificate", {});
+    infer_buffer_lifetimes(tir, plan);
+    if (!verify_buffer_lifetimes(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the physical Buffer lifetime certificate", {});
     return plan;
 }
 

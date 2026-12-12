@@ -31,7 +31,9 @@ void __wrap___taipan_buffer_free(void *data) {
 }
 
 __attribute__((destructor)) static void audit_buffers(void) {
-    if (count || allocations != releases || allocations < 40) {
+    // Exact source allocation count: the path-sensitive optimizations must
+    // neither duplicate payloads nor skip frees, including overlapping loop instances.
+    if (count || allocations != releases || allocations != 73) {
         fprintf(stderr, "Buffer imbalance: allocations=%zu releases=%zu live=%zu\n", allocations, releases, count);
         abort();
     }

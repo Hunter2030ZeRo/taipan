@@ -105,7 +105,14 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
   std::ostringstream report;
     report << "libmemprove binding initialization: "
            << (has_verified_initialization_rules() ? "native C++ certificate check (Lean-verified rules)" : "native C++ certificate check (Lean verification not run at build time)")
-           << "; heap ownership/lifetime proofs are not yet formalized\n";
+           << "; general physical heap ownership is not yet formalized\n";
+    report << "libmemprove resource carrier availability: checked across CFG edges and RAII cleanup points\n";
+    report << "libmemprove TIR value definition certificate: checked for every operand and CFG edge\n";
+    report << "libmemprove execution lifetime certificate: checked Task joins and Executor closure\n";
+    report << "libmemprove release guard: last-alias rule checked; allocation identity and lowering remain trusted\n";
+    report << "libmemprove array identity certificate: checked reaching versions and stable backing roots\n";
+    report << "libmemprove managed identity certificate: checked field origins, alias/liveness facts and call summaries\n";
+    report << "libmemprove physical Buffer lifetime: checked input, return, receiver and @resource field transfers where certified\n";
   for (std::size_t i = 0; i < tir.functions.size(); ++i) {
     const auto &function = tir.functions[i];
     const auto &facts = analysis.functions.at(i);
@@ -121,9 +128,59 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
       }
       continue;
     }
+    if (facts.buffer_writes_checked)
+      report << function.name << ": Buffer write permissions checked: " << facts.buffer_writes_checked << '\n';
     report << function.name << ": scalar/aggregate values and inferred Buffer/str/Slice lifetimes; "
            << (facts.effects.may_allocate ? "runtime allocation possible\n"
                                           : "heap allocations: 0\n");
+    if (const auto& certificate = plan.functions[i].managed_identity) {
+      std::size_t outputs = 0, reads = 0, writes = 0;
+      for (const auto& [output, dependencies] : certificate->summary.outputs) { (void)output; outputs += dependencies.size(); }
+      for (const auto& paths : certificate->summary.accesses) reads += paths.size();
+      for (const auto& paths : certificate->summary.writes) writes += paths.size();
+      report << "  managed summary: return dependencies=" << outputs << "; accessed parameter leaves=" << reads
+             << "; written parameter leaves=" << writes << '\n';
+    }
+    if (const auto& physical = plan.functions[i].buffer_lifetime) {
+      std::size_t states = 0, direct = 0, skip = 0, guarded = 0;
+      for (const auto& block : physical->incoming) states += block.size();
+      for (const auto& block : physical->drops)
+        for (const auto& drop : block) {
+          direct += drop.action == BufferRelease::Direct;
+          skip += drop.action == BufferRelease::Skip;
+          guarded += drop.action == BufferRelease::Guarded;
+        }
+      report << "  physical Buffer certificate: carriers=" << physical->slots << "; entry partitions=" << states
+             << "; direct releases=" << direct << "; skipped releases=" << skip << "; guarded releases=" << guarded << '\n';
+      std::size_t borrowed = 0, fresh = 0;
+      for (const auto& row : physical->returns) {
+        std::set<std::uint16_t> distinct(row.begin(), row.end());
+        for (auto label : distinct) {
+          if (label <= physical->inputs.size()) ++borrowed;
+          else ++fresh;
+        }
+      }
+      report << "  ownership transfer: borrowed=" << borrowed << "; fresh=" << fresh
+             << "; joint outcomes=" << physical->returns.size() << "; pinned inputs=" << physical->inputs.size() << '\n';
+      for (const auto& row : physical->returns) {
+        if (row.empty()) continue;
+        report << "    outcome:";
+        for (std::size_t j = 0; j < row.size(); ++j) {
+          const auto& output_field = physical->outputs[j];
+          report << (output_field.receiver ? " self" : " result");
+          for (auto field : output_field.path) report << '.' << field;
+          if (row[j] <= physical->inputs.size()) {
+            const auto& input = physical->inputs[row[j] - 1];
+            report << " <- parameter " << input.place;
+            for (auto field : input.path) report << '.' << field;
+          } else report << " <- fresh #" << row[j] - physical->inputs.size();
+        }
+        report << '\n';
+      }
+    } else if (std::any_of(function.places.begin(), function.places.end(), [&](const auto& place) { return tir.types.has_mutable_resource(place.type); })
+        || std::any_of(function.values.begin(), function.values.end(), [&](const auto& value) { return tir.types.has_mutable_resource(value.type); })) {
+      report << "  physical Buffer certificate: not certified (unsupported operation, dependency or analysis budget); guarded RAII\n";
+    }
     report << "  effects: allocate=" << facts.effects.may_allocate
            << " suspend=" << facts.effects.may_suspend
            << " spawn=" << facts.effects.may_spawn << '\n';

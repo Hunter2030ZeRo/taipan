@@ -12,14 +12,17 @@ taipanc (taipan_core driver) orchestrates the pipeline and links executables.
 
 The C++23 target `memprove` (alias `taipan::memprove`, artifact
 `libmemprove.a`) owns the existing inference and placement code. Its interface
-is `analyze_memory(Tir)`, `plan_memory(Tir, Analysis)` and
-`verify_initialization(Tir, MemoryPlan)` in `analysis/memory.hpp`. The TIR
+is `analyze_memory(Tir)`, `plan_memory(Tir, Analysis)`,
+`verify_initialization`, `verify_value_definitions`, `verify_resource_carriers`,
+`verify_execution_lifetimes`, `verify_array_identities`,
+`verify_managed_identities` and `verify_buffer_lifetimes` in `analysis/memory.hpp`.
+The TIR
 library is shared with frontends and backends; it does not introduce another IR.
 The middle-end depends on frontend type/diagnostic definitions, TIR and the
 host threading library; it does not depend on LLVM, LLD or generated-program
 runtime libraries. The backend and driver are separate CMake targets.
 
-## First machine-checked obligation
+## Binding initialization and TIR value definitions
 
 Lean 4.19.0 defines a pure functional certificate checker in
 `libmemprove/proof/Initialization.lean`. Each TIR binding is modeled by a
@@ -48,26 +51,267 @@ model for arbitrary trace lengths. Lean serializes that transition function and
 the implication truth table into `src/analysis/initialization_rules.hpp`. Proof
 builds regenerate the header and require an exact match before compiling the
 native checker. C++ evaluates those immutable tables directly: no Lean objects,
-language bridge, per-binding event buffers or Lean runtime are required.
+language bridge or Lean runtime is required.
 
-This is a proof of **TIR binding initialization**, not of initialization of every
-byte in an object. It does not yet prove SSA dominance, pointer validity,
-resource liveness, aliasing, array bounds, FFI, Task concurrency, generated
-cleanup, or semantic preservation by LLVM. The TIR-to-event adapter, CFG
-enumeration, C++ table indexing and scan, Lean rule serialization and backend
-are trusted in this initial implementation. Existing C++ analyses and checks
-remain active.
+This proves the abstract **TIR binding initialization** rules, not the
+initialization of every byte in an object.
 
-The independent permission prototype in `Permissions.lean` models a single
+The same read/define rules now check every TIR `ValueId`, including scalars
+and aggregate values. `MemoryPlan.defined_in` is the per-block must-definition
+certificate produced by the existing analysis. At entry no temporary is
+defined. Each operand, assignment, store and terminator must refer to an
+already-defined value; each static definition must occur at most once.
+The checker verifies facts on every CFG edge. Repeated execution of a
+definition in a loop remains legal. The abstract path theorem establishes
+definition-before-use, not the full type correctness of TIR.
+
+## Resource carrier availability
+
+Every resource-typed place or TIR value has a logical carrier in the existing
+backend (including Buffer, str and managed aggregate types). The model now
+adds a `drop` transition to the same proved availability automaton:
+
+| Operation | Unavailable | Available |
+| --- | --- | --- |
+| Read/use | reject | available |
+| Define/rebind | available | available |
+| Drop carrier | unavailable | unavailable |
+
+Dropping one carrier does **not** drop the storage of its surviving aliases.
+Cleanup of an inactive carrier is also allowed, corresponding to the existing
+active-slot guard. `drop_requires_redefinition`, `drop_idempotent` and the
+extended arbitrary-path theorem establish the abstract rules.
+
+`MemoryPlan.resource_live_in` contains definite availability facts in
+resource-place order followed by resource-value order, per CFG block. Only
+parameters have an available carrier at entry. The C++ planner computes
+the greatest must-dataflow fixed point with intersection at joins, then the
+independent checker validates the ordered events and every CFG edge. Resource
+operands must be available before the operation; assignment/definition makes
+the destination available. RAII cleanup invalidates just the listed carriers.
+At a return, return and updated-receiver operands are read before end-of-block
+cleanup, matching the backend's retained-return handling. The verifier also
+requires that the plan's cleanup schedule agrees exactly with the source TIR
+and that cleanup IDs and positions are valid. The planner and LLVM lowering both run
+the checker. No new executable IR, GC, hidden reference counting or runtime
+allocation is introduced.
+
+This covers direct uses of individual managed carriers, not arbitrary derived
+pointers or the correctness of physical storage release.
+
+## Exclusive write authorization
+
+The permission model in `Permissions.lean` models a single
 logical storage object as dead, idle, shared-read or exclusive-write. The
 machine-checked transition and trace theorems establish that writes and releases
 require idle storage, and obtaining another read permission preserves its
 logical storage count. The reader count is a symbolic proof fact, not a
-generated runtime reference count. This model is a starting point for formal
-ownership analysis; it is **not yet connected to resource TIR or the planner**.
-Extending it to identity sets, object fields, rebindings, CFG merges, foreign
-contracts and tasks is necessary. The storage-count lemma is an abstract cost
-property, not a proof of optimal native allocation or zero-copy code generation.
+generated runtime reference count. Buffer mutation now uses the generated
+`permission_rules.hpp` table to authorize a write exactly when the inferred
+target is not read-only and no other live overlapping carrier exists.
+`write_permission_sound` proves that accepted facts admit an exclusive write
+in the abstract permission model; `write_permission_complete` proves that
+unrestricted, non-overlapping access is accepted. The existing C++ inference of
+may-alias relations and liveness (including CFG merges and call arguments) is
+still trusted. This is authorization from inferred facts, not a proof of those
+facts or of general ownership and release. `hiss explain` reports the number
+of checked Buffer write operands, including inferred mutable call arguments.
+The storage-count lemma is an abstract cost property, not a proof of optimal
+native allocation or zero-copy code generation.
+
+## Structured execution lifetime certificates
+
+`Execution.lean` defines a transition model for each static creation site of
+an Executor or Task. The abstract state is a conservative mask of possible
+inactive/active states. Unlike definite initialization, this is a may-analysis:
+the planner unions predecessor masks, and the independent checker verifies
+that outgoing states are included in successor facts.
+
+| Operation | Inactive | Active | Either |
+| --- | --- | --- | --- |
+| Start | Active | Reject | Reject |
+| Use | Reject | Active | Reject |
+| Finish | Inactive | Inactive | Inactive |
+| Require quiet | Inactive | Reject | Reject |
+
+The native checker projects existing TIR creation sites and fresh handle
+bindings, resolves each Task to its Executor, requires the Executor to be
+active at submission, and requires all possibly active children to be joined
+before Executor cleanup. Creation slots cannot be reused while active and all
+sites must be inactive on a normal return. This covers nested scopes, early
+returns, branches and arbitrary loop iterations. `run_sound`,
+`included_sound` and `path_sound` prove the abstract mask transitions and
+path composition. The runtime's actual scheduling, join synchronization,
+thread progress, scalar capture ABI and generated LLVM are still trusted.
+This does not add async or managed Task captures.
+
+## Release guards and abstract last-alias cost
+
+`Release.lean` models the current backend decision for one logical heap
+identity. Start with `active && heap`, then exclude each other carrier if it
+is active and denotes that same identity. A finite fold is equivalent to
+requiring that no retained active alias exists. For a finite list of carriers
+of one identity, processed once in order, the formal `releases_exact` theorem
+gives zero releases if an external alias remains or the list is inactive,
+and exactly one release otherwise. It includes duplicate leaves.
+
+The backend uses the shared `analysis/release.hpp` Boolean combinators to
+emit the same LLVM Boolean operations. Compile-time assertions exhaustively
+compare their Boolean interpretation with Lean's generated truth tables.
+This formalizes the release guard, conditional on correct activity, heap flags,
+identity equality, carrier enumeration and runtime release behavior. It does
+not prove that physical allocation identities are correctly recovered, that
+all allocations are eventually released, or that LLVM implements all of the
+abstract lifetime semantics.
+
+## Array logical value identity and shared backing
+
+`Identity.lean` models reaching logical origin sets for bindings. Its
+theorems establish conservative set inclusion and joins, rebind preservation
+of other bindings, alias identity preservation, and equality of two covered
+origins when their fact is a singleton. The path theorem composes these checked
+steps and inclusions along finite paths. The C++ planner now retains its origin-set facts for each Array
+value and for each binding at block entry in `ArrayIdentityFacts`. The
+independent checker verifies entry origins, each read/rebind, all joins and
+edge inclusions, and the backing decision:
+
+- Sharing another root requires a singleton reaching origin of the same
+  Array type. A value root must be defined before the consuming value.
+- A read with multiple incoming origins may retain only its own stable
+  snapshot, not claim an arbitrary predecessor's backing.
+- A value root cannot be reused as a once-initialized backing if its
+  definition lies in a cyclic CFG component. Parameters are stable roots.
+- A missing backing claim keeps the existing conservative snapshot path.
+
+The model is for the present value-semantics Array storage optimization.
+The separate managed identity model below handles mutable resource leaves.
+Set operations, cyclic component
+classification, origin projection (including addresses), and lowering are
+trusted. It verifies correctness conditions of the optimization; the
+abstract singleton property does not prove globally minimal copies.
+
+## Managed field identity and interprocedural summaries
+
+`ManagedIdentity.lean` extends the abstract origin model to field carriers
+(`binding or value slot, field path`). Replacing a field changes only the
+destination subtree; sibling fields and other bindings retain their identities.
+The model proves field update coverage, reference-copy and fresh-identity alias
+rules, alias union at CFG merges, monotonic liveness, grounding of owner
+facts from source seeds, and substitution of a
+callee's parameter-field or fresh-output dependency into the caller's facts.
+The fresh rule assumes a new identity distinct from all other live objects.
+
+The existing C++ aggregate inference produces an immutable
+`managed::Certificate` shared by Analysis and MemoryPlan:
+
+- Per-value symbolic origins and owner candidates, and per-block incoming
+  field origins. Origin labels distinguish parameter leaves from local
+  production sites. A call substitutes the actual argument field origins.
+- Per-block may-alias relations, reconstructed in deterministic carrier order.
+  Relations are symmetric and reflexive, not necessarily transitive across
+  conditional paths.
+- Per-block backward liveness demands, with live fields tracked separately.
+- Per-function input-field access/write summaries and output dependencies,
+  including both normal return and an updated receiver. Fresh output labels
+  preserve sharing between the two results without growing indefinitely in
+  recursive functions.
+
+The inference still solves the existing local and interprocedural fixed
+points. The verifier validates summary shape and origin references, replays the
+local transitions from each supplied entry, checks each incoming/outgoing CFG
+inclusion, recomputes required liveness from successor facts, and verifies
+that the summary covers the return, read and write obligations. It also
+rechecks mutation conflicts using the certified alias and liveness facts.
+Owner candidates that exempt the current carrier are grounded from entry and
+read seeds with an owner-only fixed point; circular owner claims alone do not
+justify this exemption. The local C++ transfer rules are shared; the verifier
+does not rerun the full origin, alias, liveness or call-summary fixed points.
+A separately supplied plan must carry valid
+certificates before LLVM lowering. Foreign summaries are derived from the
+existing trusted external contracts.
+
+This applies to Buffer and native `@resource` leaves in ordinary/nested
+structs, including tracked derived pointers, function calls, recursive
+summaries, rebindings and changed receivers. Immutable string/sum-type
+carrier availability is still handled by the existing availability checker,
+not this mutable-resource identity model. The abstract origin labels may
+identify static sites that execute repeatedly: equality of those labels is
+not proof of equality of dynamic heap addresses.
+
+The Lean theorems characterize abstract transfer, inclusion and substitution.
+The TIR projection, correctness of the chosen fresh/borrow classification,
+owner exemptions, parameter alias assumptions, external contracts, C++ set
+operations, and the physical heap/backend remain trusted. This is not a
+machine-checked proof of the complete C++ alias inference algorithm or
+unconditional absence of all memory errors.
+
+## Physical lifetimes across calls and struct fields
+
+`BufferLifetime.lean` proves conservation of allocations and releases for
+one dynamic resource identity. A carrier replacement releases its old
+allocation only when neither another live carrier nor the replacement
+retains that identity. A copy of a live handle is not an allocation.
+For a complete normal trace starting and ending with no carrier, one
+allocation implies exactly one release. The generated release truth table
+is checked against the native table in proof-enabled builds.
+
+Each C++ certificate records which live Buffer or native `@resource` fields
+refer to the same identity at each block entry. Structs are traversed in
+field order, including nested structs. A native wrapper is one identity
+regardless of how many fields represent its handle. Allocating or adopting
+creates a distinct identity on each execution. Relabeling by first live
+occurrence makes loops converge without merging overlapping instances.
+
+The original input identities stay pinned throughout a call, even if their
+parameter bindings are reassigned. Each normal return records one joint row
+for all managed result fields and the updated receiver. Each column points
+to an original input field or a fresh group. The caller substitutes its
+actual argument identities, which may coincide, and introduces one new label
+per distinct fresh group. The worklist starts with empty return sets and
+revisits callers when new outcomes appear, including through recursion.
+
+For example, `Document.replace` in `examples/managed-structs.tp` returns
+the same new Buffer that it places in the receiver. Its report includes
+`result <- fresh #1 self.1 <- fresh #1`. The caller inherits one cleanup
+obligation. In `--explain-memory`, borrowed and fresh counts sum distinct
+groups within each alternative. These are static descriptions of possible
+returns. Group numbers are local to a row.
+
+The checker validates field types, labels, input pins, all CFG edges,
+callee certificates and return rows. Output identities are retained before
+terminal cleanup. Every normal return must drain all local carrier slots.
+The LLVM backend checks the slot and field order. It emits a direct free or
+typed releaser when all covered states require one, skips the release when
+all retain it or the slot is inactive, and emits the existing alias check
+for mixed decisions. String fields always retain their dynamic guards.
+
+Lean proves that pinned identities survive, a drain of duplicate fields
+releases an unretained identity once, unanimous decisions agree with each
+covered event, and a single fresh allocation handed through valid adjacent
+traces is released once when the final owner finishes. These results assume
+correct projection, actual path coverage, identity equality, valid unique
+native adoption, a matching releaser and normal execution. The C++ worklist,
+foreign libraries, allocator and LLVM lowering remain trusted.
+
+The checker limits each routine to 128 resource leaves across carrier slots,
+128 partitions per block or intermediate step, 128 return rows and 4096
+total entry partitions. Unsupported transfers, including indirect memory
+operations, scoped execution handles and tagged managed carriers, keep
+guarded RAII. The same applies to callers that require an unavailable
+summary and recursive calls with no established returning path. Raw handle
+projections and external calls still rely on the existing unsafe contracts.
+The certificate adds no runtime control block, payload copy, GC or hidden RC.
+
+## Trust boundary
+
+The C++ inference engines produce facts; the native certificate gates run
+both in `plan_memory` and immediately before LLVM lowering. The proofs
+formalize the abstract rules and path reasoning, not the compiler as a whole.
+TIR projection, complete type checking, physical heap identity, unsafe pointer
+validity, foreign contracts, general resource leak freedom, scheduling synchronization,
+the concrete alias/liveness abstraction and native code semantic preservation remain
+outside the proofs. Release and execution guards add no runtime language or
+reference counting.
 
 ## Build modes
 
@@ -104,24 +348,30 @@ are checked with warnings treated as errors (including sorry); the theorem
 dependency reports contain no sorryAx. The certificate tests also reject forged
 entry/join facts, malformed certificates and read/address before initialization,
 exercise concurrent native checking, and check the ELF's dynamic dependencies.
-When changing initialization rules, regenerate the committed header with:
+When changing finite rules, regenerate the corresponding
+committed header with:
 
 ```sh
 cd libmemprove
 lean -DwarningAsError=true --run proof/Initialization.lean src/analysis/initialization_rules.hpp
+lean -DwarningAsError=true --run proof/Permissions.lean src/analysis/permission_rules.hpp
+lean -DwarningAsError=true --run proof/Execution.lean src/analysis/execution_rules.hpp
+lean -DwarningAsError=true --run proof/Release.lean include/analysis/release_rules.hpp
+lean -DwarningAsError=true --run proof/BufferLifetime.lean src/analysis/buffer_lifetime_rules.hpp
 ```
 
 ## Formal model roadmap
 
-1. Give TIR's memory operations explicit operational semantics and prove a
-   sound abstraction for logical value identity and binding changes.
-2. Connect the permission model to borrow/alias inference and release
-   obligations; compose interprocedural summaries and control-flow joins.
-3. Extend the model to regions, storage placement/reuse, mutable aggregate
-   fields, resource contracts, and suspension/task boundaries.
-4. Check separate allocation/copy-cost claims against the chosen model.
-5. Reduce the trusted boundary with verified certificate extraction and
-   lowering or translation validation; expand the Hiss explain proof report.
+1. Extend managed identity to immutable strings, sum-type resource leaves,
+   general borrowed views and explicit transfer contracts.
+2. Prove completeness of the native return projection and worklist, including
+   recursive call summaries and concrete allocation identities.
+3. Extend the model to regions, storage placement/reuse, derived pointer
+   lifetimes, managed Task captures and suspension boundaries.
+4. Verify allocation/copy costs and resource-leak properties against
+   explicit operational semantics.
+5. Reduce the trusted boundary with verified projection and lowering or
+   translation validation.
 
 The formal foundations draw on
 [region inference](https://doi.org/10.1006/inco.1996.2613),

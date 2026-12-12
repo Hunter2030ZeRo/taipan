@@ -1,0 +1,48 @@
+#pragma once
+
+#include "ir/tir.hpp"
+#include <map>
+#include <set>
+
+namespace taipan::managed {
+using Path = std::vector<std::uint32_t>;
+struct Output { bool receiver{}; Path path; auto operator<=>(const Output&) const = default; };
+// A parameter leaf or a symbolic production site. A static site may have
+// several dynamic instances; these origins are not physical addresses.
+struct Origin {
+    bool input{};
+    std::size_t index{};
+    Path path;
+    Output fresh;
+    TypeId kind;
+    auto operator<=>(const Origin&) const = default;
+};
+struct Dependency {
+    bool input{};
+    std::size_t parameter{};
+    Path path;
+    Output fresh;
+    auto operator<=>(const Dependency&) const = default;
+};
+struct Location { std::size_t place; Path path; auto operator<=>(const Location&) const = default; };
+using Origins = std::set<Origin>;
+using Data = std::map<Path, Origins>;
+using Owners = std::map<Path, std::set<Location>>;
+using Demand = std::set<Path>;
+struct Summary {
+    std::map<Output, std::set<Dependency>> outputs;
+    std::vector<Demand> accesses, writes;
+    bool operator==(const Summary&) const = default;
+};
+struct State { std::vector<Data> values; std::vector<Owners> owners; bool operator==(const State&) const = default; };
+struct Flow { std::vector<State> incoming; std::vector<Data> values; std::vector<Owners> owners; };
+struct Live { std::vector<Demand> places, values; bool operator==(const Live&) const = default; };
+using Aliases = std::vector<std::set<std::size_t>>;
+struct Certificate {
+    Summary summary;
+    Flow flow;
+    std::vector<Live> live_in;
+    // Carrier order is reconstructed from place/value IDs and field paths.
+    std::vector<Aliases> alias_in;
+};
+}

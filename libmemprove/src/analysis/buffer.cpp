@@ -1,4 +1,5 @@
 #include "analysis/memory.hpp"
+#include "permission_rules.hpp"
 
 #include <algorithm>
 #include <set>
@@ -260,18 +261,25 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
             for (std::size_t i = 0; i < arguments.size(); ++i) {
                 if (!writes[i]) continue;
                 const auto target = arguments[i];
-                if (readonly.at(target.value))
-                    throw DiagnosticError(DiagnosticKind::Semantic, "cannot mutate a read-only Buffer binding", value.span);
+                const bool read_only = readonly.at(target.value);
                 const auto* root = std::get_if<TirRead>(&function.values[target.value].kind);
-                if (root) analysis.places.at(root->place.value).mutability = BindingMutability::Mutable;
-                auto conflict = [&] { throw DiagnosticError(DiagnosticKind::Semantic, "Buffer mutation conflicts with a live read reference", value.span); };
+                // The inferred alias/liveness facts are conservative. The
+                // Lean-derived permission table authorizes the write only if
+                // the target is writable and no other live carrier overlaps.
+                bool overlap = false;
                 for (std::size_t j = 0; j < arguments.size(); ++j)
-                    if (i != j && function.values[arguments[j].value].type == buffer && state.aliases[pc + target.value].contains(pc + arguments[j].value)) conflict();
+                    if (i != j && function.values[arguments[j].value].type == buffer && state.aliases[pc + target.value].contains(pc + arguments[j].value)) overlap = true;
                 const auto& live = after[block.value][index];
-                for (std::size_t j = 0; j < pc; ++j)
-                    if (live.places[j] && (!root || root->place.value != j) && state.aliases[pc + target.value].contains(j)) conflict();
-                for (std::size_t j = 0; j < vc; ++j)
-                    if (live.values[j] && j != target.value && function.values[j].type == buffer && state.aliases[pc + target.value].contains(pc + j)) conflict();
+                for (std::size_t j = 0; j < pc && !overlap; ++j)
+                    if (live.places[j] && (!root || root->place.value != j) && state.aliases[pc + target.value].contains(j)) overlap = true;
+                for (std::size_t j = 0; j < vc && !overlap; ++j)
+                    if (live.values[j] && j != target.value && function.values[j].type == buffer && state.aliases[pc + target.value].contains(pc + j)) overlap = true;
+                if (!permission_rules::writes[read_only][overlap])
+                    throw DiagnosticError(DiagnosticKind::Semantic, read_only
+                        ? "cannot mutate a read-only Buffer binding"
+                        : "Buffer mutation conflicts with a live read reference", value.span);
+                if (root) analysis.places.at(root->place.value).mutability = BindingMutability::Mutable;
+                ++analysis.buffer_writes_checked;
             }
         }
         // Managed return dependencies are solved across all aggregate fields.

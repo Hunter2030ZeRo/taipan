@@ -30,9 +30,26 @@ int main() {
         require(analysis.functions[0].places[0].ownership == Ownership::NonCopy
                 && analysis.functions[0].places[1].aliases == std::vector<PlaceId>{PlaceId{0}}
                 && plan.functions[0].places[0] == Placement::OwnedHeap, "Non-Copy plan missing");
+        require(analysis.functions[0].buffer_writes_checked == 2, "missing direct Buffer write permissions");
+        const auto report = compile(initial + "    print(b.read(0))\n    a.write(0, 7)\n", OutputKind::Memory);
+        require(report.find("Buffer write permissions checked: 2") != std::string::npos,
+                "Buffer permission check is not observable");
         require(llvm.find("__taipan_buffer_alloc") != std::string::npos && llvm.find("__taipan_buffer_free") != std::string::npos
                 && llvm.find("memcpy") == std::string::npos && llvm.find("refcount") == std::string::npos,
                 "Buffer has no release or introduced implicit copying/RC");
+        require(plan.functions[0].buffer_lifetime.has_value() && llvm.find("resource.drop") == std::string::npos,
+                "closed straight-line Buffer routine still uses dynamic alias guards");
+        require(report.find("physical Buffer certificate: carriers=") != std::string::npos,
+                "physical Buffer certificate not reported");
+        auto invalid_plan = plan;
+        auto& drop = invalid_plan.functions[0].buffer_lifetime->drops.front().front();
+        drop.action = drop.action == BufferRelease::Direct ? BufferRelease::Skip : BufferRelease::Direct;
+        try {
+            (void)emit_llvm(tir, invalid_plan);
+            throw std::runtime_error("incorrect physical release certificate reached LLVM lowering");
+        } catch (const DiagnosticError& error) {
+            require(std::string(error.what()).find("physical Buffer lifetime certificate") != std::string::npos, error.what());
+        }
         reject(initial + "    a.write(0, 7)\n    print(b.read(0))\n", "live read reference");
         reject(initial + "    b.write(0, 7)\n", "read-only Buffer");
         (void)compile(initial + "    print(b.read(0))\n    a.write(0, 7)\n", OutputKind::Check);

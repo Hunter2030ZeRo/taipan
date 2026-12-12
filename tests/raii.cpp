@@ -57,6 +57,8 @@ int main() {
         const auto report = compile(source, OutputKind::Memory);
         require(report.find("RAII cleanup: block") != std::string::npos
             && report.find("retained aliases excluded") != std::string::npos, "cleanup plan is not observable");
+        require(report.find("resource carrier availability: checked") != std::string::npos,
+                "resource carrier certificate is not observable");
         std::cout << "RAII scope plans, loop exits and invalid cleanup diagnostics passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

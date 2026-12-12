@@ -1,20 +1,10 @@
 #include "analysis/memory.hpp"
-#include "initialization_rules.hpp"
+#include "availability.hpp"
 #include "taipan/support/diagnostic.hpp"
 
 namespace taipan {
 namespace {
-enum class Op : unsigned { Read = 0, Write = 1 };
-
-constexpr bool implies(bool known, bool actual) {
-    return initialization_rules::implications[known][actual];
-}
-
-constexpr std::optional<bool> advance(bool initialized, Op op) {
-    const auto next = initialization_rules::transitions[initialized][static_cast<unsigned>(op)];
-    if (next > 1) return std::nullopt;
-    return next == 1;
-}
+using namespace availability;
 
 bool apply(std::vector<bool>& facts, PlaceId place, Op op) {
     if (place.value >= facts.size()) return false;
