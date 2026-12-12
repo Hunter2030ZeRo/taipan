@@ -1,5 +1,5 @@
 # Taipan Core Language Specification
-## Draft 0.1 · 2026-12-12
+## Draft 0.1 · 2026-12-13
 
 Taipan은 Python의 익숙한 문법으로 네이티브 시스템 프로그램을 작성하는 정적 타입 언어다.
 처음 쓰는 사람도 소유권 표기부터 배우지 않고 안전하게 시작할 수 있어야 한다.
@@ -22,8 +22,9 @@ Taipan은 Python의 익숙한 문법으로 네이티브 시스템 프로그램�
 | [객체와 공통 동작을 어떻게 정의하는가](#objects) | `struct`, `proto`, `@follows(P)`, 타입 제네릭 | `class`와 구현 상속은 두지 않는다. |
 | [짧은 함수를 어떻게 쓰는가](#closures) | `lambda x: x + offset`, 외부 값 읽기 캡처 | 선언 시점의 값을 보존한다. 호출 범위를 벗어나는 클로저는 미지원이다. |
 | [무엇을 import 없이 쓰는가](#builtins) | `print`, `len`, `sum`, `int` 등 내장 호출 | 범용 `comptime`은 방향이다. 사용자 매크로 문법은 없다. |
+| [수학 함수는 어디에 있는가](#math) | `std.math`의 함수와 상수 | 호스트는 필요할 때 `libm`을 링크한다. |
 | [대입하면 복사되는가](#bindings) | 이전 논리적 값 보존, 변경 추론, 충돌 검사, RAII | 표현에 필요한 저장 공간은 컴파일러가 선택한다. GC와 숨은 RC는 금지한다. |
-| [작업은 언제 끝나는가](#tasks) | `std.concurrent`, `job.join()`, 자동 합류 경고 | `try` 실패를 포함해 스코프를 나가기 전에 합류한다. |
+| [작업은 언제 끝나는가](#tasks) | `std.concurrent`, `job.join()`, 자동 합류 경고 | 스코프를 나가기 전에 합류한다. [채널](#channels)은 설계 단계다. |
 | [어디에서 실행할 수 있는가](#targets) | `--list-targets`, `--target`, Linux ELF | x86-64 호스트에서 AArch64·RISC-V 64용 정적 ELF를 만들 수 있다. 크로스 런타임은 제한적이다. |
 
 언어와 툴체인은 1–20절, 컴파일러 구조와 검증 범위는 21–34절, [미결정 사항](#open-decisions)은 35절에 모았다.
@@ -179,7 +180,7 @@ def main() -> None:
 `--module-path DIR`로 추가한 경로를 순서대로 검색한다. 한 파일은 여러 경로로
 불러와도 한 번만 분석한다. 가져온 모듈의 `main`은 일반 함수다.
 순환 import는 진단한다. 상대·와일드카드 import와 패키지 초기화 코드는 미지원이다.
-`std.concurrent`와 `std.timer`는 컴파일러가 제공하는 표준 모듈이다. 외부 헤더는 17절을 따른다.
+`std.concurrent`, `std.timer`, `std.math`는 컴파일러가 제공하는 표준 모듈이다. 외부 헤더는 17절을 따른다.
 
 ---
 
@@ -280,7 +281,7 @@ Debug/Release 또는 unsafe 여부에 따라 wrap으로 바꾸지 않는다.
 | `splitlines(keepends=False)` | 줄 경계를 따라 `Vec[str]`을 만든다. `\r\n`은 한 경계이며 맨 끝 줄바꿈은 별도의 빈 줄을 만들지 않는다. `keepends=True`는 줄바꿈을 보존한다. |
 | `sep.join(parts)` | `Vec[str]` 또는 `Slice[str]`의 각 원소 사이에 구분자를 넣어 연결한다. 빈 입력의 결과는 `""`다. |
 | `replace(old, new, count)` | 횟수 생략 또는 음수이면 모두 바꾼다. |
-| `removeprefix(prefix)`, `removesuffix(suffix)` | 일치하는 문자열 한 개만 지운다. 일치하지 않거나 인자가 비면 내용이 유지된다. |
+| `remove(sub)` | 왼쪽부터 겹치지 않는 모든 일치를 지운 새 문자열을 반환한다. `replace(sub, "")`와 같다. 빈 문자열을 넘기면 내용이 유지된다. |
 | `strip()`, `lstrip()`, `rstrip()` | 각각 양쪽·왼쪽·오른쪽 공백을 지운다. `chars`를 전달하면 그 안의 각 문자를 제거 대상으로 삼는다. |
 | `upper()`, `lower()` | 대문자·소문자로 변환한 새 값을 반환한다. |
 
@@ -292,15 +293,18 @@ Debug/Release 또는 unsafe 여부에 따라 wrap으로 바꾸지 않는다.
 def main() -> None:
     path: auto = "src/parser.test.tp"
     print(path.rsplit(".", maxsplit=1)[0])   # src/parser.test
-    print(path.removesuffix(".tp"))         # src/parser.test
+    if path.endswith(".tp"):
+        print(path[:-3])                    # src/parser.test
+    print("01-23-45".remove("-"))           # 012345
     fields: auto = "name,,city".split(",")
     print("|".join(fields[::-1]))           # city||name
 ```
 
 `find`는 첫 일치, `rfind`는 마지막 일치의 시작 인덱스를 돌려준다. 둘 다 실패하면 `-1`이다. `startswith`·`endswith`는 `bool`을 반환하고, `count`는
 겹치지 않는 일치 횟수를 `i64`로 돌려준다. `"aaa".count("aa")`는 1이고
-`"가나".count("")`는 3이다. `"abab".removeprefix("ab")`는 `"ab"`,
-`"abab".lstrip("ab")`는 `""`가 된다.
+`"가나".count("")`는 3이다. `"aabb".remove("ab")`는 `"ab"`다. 지운 뒤 새로 생긴 일치는 다시 지우지 않는다.
+앞이나 뒤의 한 번만 지울 때는 `startswith`나 `endswith`로 확인한 뒤 슬라이싱한다.
+기존 `removeprefix`와 `removesuffix`는 제거했다. `remove`는 Taipan에서 추가한 편의 메서드다.
 대소문자 변환은 ICU의 root locale을 사용하며, 기본 공백 판정도 Unicode를 따른다.
 문자열의 NUL은 내용으로 보존된다. 기존 큰따옴표·escape 문법을 유지한다.
 
@@ -832,6 +836,48 @@ C 헤더의 일부 정수 리터럴 매크로를 상수로 가져오는 기능�
 
 ---
 
+<a id="math"></a>
+
+## 9.2 수학 표준 모듈
+
+**구현** · `import std.math as math` 또는 `from std.math import sqrt`로 가져온다.
+상수는 `pi`, `tau`, `e`, `inf`, `nan`이다. 실수 리터럴과 마찬가지로 별도 문맥이 없으면
+`f64`이며 `f32` 문맥에서는 해당 정밀도를 사용한다.
+
+```taipan
+import std.math as math
+from std.math import hypot
+
+def main() -> None:
+    radius: auto = hypot(3, 4)
+    print(math.pi * radius * radius)
+    print(math.floor(-2.5))       # -3
+    print(math.isnan(math.sqrt(-1.0)))  # True
+```
+
+| 함수 | 결과 |
+| --- | --- |
+| `sqrt(x)`, `cbrt(x)`, `pow(x, y)`, `hypot(x, y)` | 제곱근, 세제곱근, 거듭제곱, 두 좌표의 유클리드 거리 |
+| `exp(x)`, `expm1(x)`, `log(x)`, `log(x, base)`, `log2(x)`, `log10(x)`, `log1p(x)` | 지수와 로그. `log`의 기본 밑은 e이며 `log1p(x)`는 1+x의 자연로그다. |
+| `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` | 삼각함수와 역삼각함수. 각도 단위는 라디안이다. |
+| `degrees(x)`, `radians(x)` | 라디안을 도로, 도를 라디안으로 바꾼다. |
+| `fabs(x)`, `copysign(x, y)` | 절댓값, y의 부호를 적용한 x의 크기 |
+| `fmod(x, y)`, `remainder(x, y)` | 몫을 0 방향으로 자르거나 가장 가까운 정수로 반올림해 구한 나머지. 후자는 동점일 때 짝수 몫을 택한다. |
+| `floor(x)`, `ceil(x)`, `trunc(x)` | 각각 내림, 올림, 0 방향 버림 후 `i64` |
+| `isfinite(x)`, `isinf(x)`, `isnan(x)` | 유한수, 무한대, NaN 여부를 `bool`로 반환한다. |
+
+- 정수와 `f32`·`f64`를 위치 인자로 받는다. 마지막 두 행을 제외한 결과는 `f64`다.
+  대부분의 연산은 `f64`로 변환하므로 큰 정수의 하위 비트가 반올림될 수 있다.
+  `floor`·`ceil`·`trunc`에 정수를 넘기면 정수 상태에서 범위를 검사해 정밀도를 보존한다.
+- 실수 연산은 기존 IEEE 754 규칙을 따른다. `sqrt(-1.0)`은 NaN, `log(0.0)`은 음의 무한대다.
+  `log(x, base)`는 `log(x) / log(base)`로 계산한다. 정수 결과로 변환할 때 비유한 값과
+  `i64` 범위 초과는 오류다. 수학 함수 호출 자체는 힙을 할당하지 않는다.
+- 호스트 ELF에서는 필요한 수학 연산에 시스템 `libm`을 사용한다. 일반 목적 파일을 직접
+  링크할 때는 필요에 따라 `-lm`을 붙인다. 크로스 타깃은 그 타깃의 제공 범위를 검사한다.
+  예를 들어 `sqrt`는 LLVM으로 내릴 수 있고 현재의 크로스 런타임에는 `sin`이 없다.
+
+---
+
 # 10. 선언 속성 · attributes
 
 **구현** · `@`는 선언의 의미와 제약을 지정한다. 함수 객체를 받아 대체하는
@@ -1182,6 +1228,74 @@ def main() -> None:
 해당 OS 스레드를 사용한다. `async def`와 `await`는 추가하지 않았다.
 현재 Linux hosted 구현은 시작한 `local` 작업마다 보호 페이지를 둔 1 MiB 가상 스택을
 예약하고 완료 시 해제한다. 실행기 코드는 사용하는 프로그램에만 링크한다.
+
+<a id="channels"></a>
+
+### 작업 간 메시지와 채널
+
+**방향** · 독립적인 작업은 메시지로 통신한다. 같은 데이터를 여러 작업이 읽기만 할 때는
+`libmemprove`가 합류 시점까지 수명을 보장하고 충돌하는 쓰기를 거부한다. 쓰기 권한은 한 번에
+한 작업만 갖는다. 공유 변경이 필요하면 명시적인 동기화 계약을 사용한다. 작업마다 힙 전체를
+분리하거나 모든 읽기 인자를 복사할 필요는 없다. 단일 결과는 기존 `job.join()`으로 받는다.
+
+**검토** · 아래는 여러 번 값을 주고받는 채널의 첫 설계안이다. 아직 컴파일되지 않는다.
+`Task`에 숨은 수신함을 만들지 않고 `std.concurrent`에 타입이 있는 채널을 둔다.
+
+```text
+from std.concurrent import Channel, Executor, Task
+
+def produce(out: Channel[i32]) -> None:
+    for i in range(10):
+        if not out.send(i32(i)):
+            return
+    out.close()
+
+def main() -> None:
+    local: auto = Executor(mode="local")
+    numbers: auto = Channel[i32](capacity=2)
+    producer: auto = Task(produce, numbers, executor=local)
+    while True:
+        value: auto = numbers.receive()
+        if value is None:
+            break
+        print(value)
+    producer.join()
+```
+
+| 연산 | 열려 있을 때 | 닫힌 뒤 |
+| --- | --- | --- |
+| `q.send(value) -> bool` | 빈 칸이 생길 때까지 기다린다. 큐가 값을 인수하면 `True`다. | 새 값을 받지 않는다. 대기하던 송신도 `False`로 끝난다. |
+| `q.receive() -> Optional[T]` | 메시지가 없으면 기다린다. 있으면 가장 먼저 들어온 값 하나를 꺼낸다. | 남은 값을 모두 꺼낸 뒤에만 `None`이다. |
+| `q.close() -> None` | 추가 송신을 차단하고 대기 중인 송수신자를 깨운다. | 다시 닫아도 결과가 같다. |
+
+- **용량과 순서**. 첫 구현은 양의 정수 용량을 명시하는 유한 FIFO다. 여러 작업이 송수신할 수
+  있고 각 메시지는 한 수신자만 받는다. 동시 송신 순서는 큐가 인수한 순서로 정한다.
+  송신 성공은 수신자의 처리 완료를 보장하지 않는다. 용량 0의 직접 전달, 무제한 큐,
+  `select`와 시간 제한은 별도로 검토한다.
+- **소유권**. 채널은 생성 스코프가 소유하고 자식은 합류까지 송수신 권한을 빌린다.
+  채널 핸들의 반환·전역 저장·메시지 안에 넣기는 허용하지 않는다. 첫 대상은 수, `bool`,
+  `char`와 이들만 담은 값 구조체다. 성공 시 큐에 독립적인 값을 저장하고 수신 시 꺼낸다.
+  `None`·`Optional`·포인터·빌린 뷰는 첫 대상에서 제외한다. `Buffer`, `Vec`, `str`,
+  `@resource`는 전송 성공 시 소유권 이전과 실패 시 원래 값 보존을 표현한 뒤 확대한다.
+  숨은 참조 카운팅이나 GC를 추가하지 않는다.
+- **닫기와 합류**. 송신자가 하나면 마지막 송신 뒤 닫는다. 여러 송신자가 있다면 조정자가
+  수신과 병행해 송신자 완료를 확인한 다음 닫는다. 큐가 찬 상태에서 유일한 수신자가
+  생산자에게 먼저 `join()`하면 진행이 멈출 수 있다. 소비자는 닫힌 큐까지 비운 후 합류한다.
+- **스코프 종료**. 정상 경로에서 전달할 메시지는 명시적으로 끝까지 처리한다. 채널 소유
+  스코프를 빠져나갈 때 아직 열린 채널이 있으면 그 스코프 소유의 채널을 모두 닫아
+  대기를 해제한 뒤 자식에 합류한다. 합류와 대기 등록 해제가 끝나면 미수신 값과 큐를
+  해제한다. `return`·`try` 실패·`break`·`continue`도 빠져나가는 스코프에 같은 순서를
+  적용한다. 빌린 바깥 채널은 자동으로 닫지 않는다. 자동 합류 경고는 유지한다.
+  채널을 닫는 것과 작업을 취소하는 것은 별개다.
+- **실행기**. `local`은 작업의 송수신 대기 중 해당 작업을 중단하고, 부모의 채널 대기
+  중에도 준비된 작업을 실행해야 한다. 다른 스레드가 보낸 메시지는 이벤트 대기도 깨워야
+  한다. `pool`은 작업자 하나에서도 대기 작업을 중단하고 다음 작업을 실행할 수 있어야 한다.
+  `thread`에서는 해당 OS 스레드가 대기할 수 있다. 큐 조건 확인과 대기 등록을 동기화하고
+  깨어난 뒤 조건을 다시 확인한다. 메시지 저장은 해당 값을 읽는 수신보다 먼저 완료된다.
+- **검증 기준**. `libmemprove`는 송신·수신·닫기 효과와 채널의 수명을 추적한다. 일반 공유
+  값의 쓰기 규칙은 완화하지 않는다. 용량 1에서 송신자·수신자를 각각 먼저 실행하는 경우,
+  복수 생산자에서 중복·누락 없는 전달, 가득 찼거나 비어 있을 때의 닫기, 조기 반환,
+  대기 등록과 닫기가 겹치는 경우를 검증한다. 이 규칙은 임의의 순환 대기까지 막아주지는 않는다.
 
 ### 이후 설계 범위
 

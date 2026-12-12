@@ -77,7 +77,6 @@ void *__taipan_str_join(const char *sep, int64_t nsep, const void *handle);
 void *__taipan_str_join_slice(const char *sep, int64_t nsep, const void *data, int64_t length, int64_t stride);
 int64_t __taipan_str_count(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop);
 uint32_t __taipan_str_affix(const char *data, int64_t bytes, const char *affix, int64_t size, int64_t start, int64_t stop, uint32_t suffix);
-void *__taipan_str_remove_affix(const char *data, int64_t bytes, const char *affix, int64_t size, uint32_t suffix);
 void *__taipan_str_replace(const char *data, int64_t bytes, const char *old, int64_t nold, const char *next, int64_t nnext, int64_t count);
 void *__taipan_str_strip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);
 void *__taipan_str_lstrip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);

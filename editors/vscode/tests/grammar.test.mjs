@@ -97,13 +97,16 @@ test("Result, prefix try and lambda use complete keyword tokens", () => {
 });
 
 test("string methods highlight only in member calls", () => {
-  for (const name of ["find", "rfind", "split", "rsplit", "splitlines", "join", "count", "startswith", "endswith", "removeprefix", "removesuffix",
+  for (const name of ["find", "rfind", "split", "rsplit", "splitlines", "join", "count", "startswith", "endswith", "remove",
     "strip", "lstrip", "rstrip", "replace", "upper", "lower"]) {
     expectScope("text." + name + "()", name, "support.function.builtin.taipan");
     expectScope(name + "(text)", name, "entity.name.function.call.taipan");
     assert.deepEqual(scopesAt("text." + name, name), ["source.taipan"]);
   }
-  expectScope('"가".removeprefix("가").rstrip()', "rstrip", "support.function.builtin.taipan");
+  expectScope('"가".remove("가").rstrip()', "rstrip", "support.function.builtin.taipan");
+  for (const name of ["removeprefix", "removesuffix"]) {
+    assert.ok(!scopesAt("text." + name + "()", name).includes("support.function.builtin.taipan"));
+  }
 });
 
 test("generic declarations and unsafe pointer expressions tokenize", () => {

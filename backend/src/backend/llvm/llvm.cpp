@@ -232,8 +232,11 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
     };
     std::vector<llvm::Function*> functions;
     std::vector<bool> called(tir.functions.size());
+    std::set<std::string_view> math_symbols;
     for (const auto& function : tir.functions) for (const auto& value : function.values) {
         if (const auto* call = std::get_if<TirCall>(&value.kind)) called.at(call->function.value) = true;
+        if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind))
+            if (const auto* math = math_function(call->builtin)) math_symbols.insert(math->name());
         if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) called.at(task->function.value) = true;
     }
     for (const auto& function : tir.functions) {
@@ -258,7 +261,10 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             if (function.return_type != tir.types.void_type()) results.push_back(result_type);
             result_type = llvm::StructType::get(context, results);
         }
-        const auto symbol = function.foreign ? function.foreign->symbol : function.name;
+        // A source function named e.g. sin may coexist with a qualified
+        // math.sin call. Do not let the linker bind the libm call to it.
+        auto symbol = function.foreign ? function.foreign->symbol : function.name;
+        if (!function.foreign && math_symbols.contains(symbol)) symbol = "__taipan.local." + symbol;
         if (auto* existing = module.getFunction(symbol); existing && function.foreign) {
             bool compatible = false;
             for (std::size_t j = 0; j < functions.size(); ++j) if (functions[j] == existing && tir.functions[j].foreign) {
@@ -274,7 +280,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         functions.push_back(llvm::Function::Create(
             llvm::FunctionType::get(result_type, parameters, false),
             llvm::Function::ExternalLinkage, symbol, module));
-        if (functions.back()->getName() != (function.foreign ? function.foreign->symbol : function.name))
+        if (functions.back()->getName() != symbol)
             throw DiagnosticError(DiagnosticKind::Semantic, "conflicting external symbol", {});
         if (function.foreign && !function.foreign->bridge) {
             auto extension = [&](TypeId id) -> std::optional<llvm::Attribute::AttrKind> {
@@ -1083,11 +1089,6 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                                 name = "__taipan_str_affix";
                                 arguments.push_back(builder.getInt32(builtin->builtin == BuiltinId::StringEndsWith));
                             }
-                            break;
-                        case BuiltinId::StringRemovePrefix:
-                        case BuiltinId::StringRemoveSuffix:
-                            name = "__taipan_str_remove_affix";
-                            arguments.push_back(builder.getInt32(builtin->builtin == BuiltinId::StringRemoveSuffix));
                             break;
                         case BuiltinId::StringReplace:
                             name = "__taipan_str_replace";

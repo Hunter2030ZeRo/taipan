@@ -353,7 +353,13 @@ ElfLinkConfig native_elf_link_config() {
       {TAIPAN_HOST_SCRT1, TAIPAN_HOST_CRTI, TAIPAN_HOST_CRTBEGIN},
       {std::filesystem::path(TAIPAN_HOST_LIBGCC).parent_path(),
        std::filesystem::path(TAIPAN_HOST_LIBC).parent_path()},
-      {TAIPAN_RUNTIME_LIB, "--as-needed", "-lpthread", TAIPAN_ICU_UC_LIB, TAIPAN_ICU_DATA_LIB, "--no-as-needed",
+      {TAIPAN_RUNTIME_LIB, "--as-needed", "-lpthread", TAIPAN_ICU_UC_LIB, TAIPAN_ICU_DATA_LIB,
+#ifdef TAIPAN_HOST_LIBM
+       TAIPAN_HOST_LIBM,
+#else
+       "-lm",
+#endif
+       "--no-as-needed",
        "-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed",
        "-lc"},
       {TAIPAN_HOST_CRTEND, TAIPAN_HOST_CRTN},
@@ -390,10 +396,13 @@ std::string native_build_inputs(std::string_view source, const CompileOptions& o
     // Thin archives and linker scripts can refer to additional, unreported files.
     if (!bytes.starts_with("\x7f" "ELF") && bytes != "!<arch>\n" && !bytes.starts_with("BC\xc0\xde")) cacheable = false;
   }
+#if !defined(TAIPAN_HOST_LIBM)
+  // The fallback -lm search cannot record an exact library path for Hiss.
+  if (target.triple.empty()) cacheable = false;
+#endif
 #if defined(TAIPAN_HOST_LIBSTDCXX) && defined(TAIPAN_HOST_LIBM)
   if (target.triple.empty()) {
     files.push_back(TAIPAN_HOST_LIBSTDCXX);
-    files.push_back(TAIPAN_HOST_LIBM);
   }
 #endif
   for (const auto &path : config.startup_objs) files.push_back(path.string());
@@ -492,7 +501,6 @@ LinkResult build_executable(std::string_view source,
   if (uses_cpp) {
 #if defined(TAIPAN_HOST_LIBSTDCXX) && defined(TAIPAN_HOST_LIBM)
     arguments.push_back(TAIPAN_HOST_LIBSTDCXX);
-    arguments.push_back(TAIPAN_HOST_LIBM);
 #else
     throw std::runtime_error("C++ runtime linking is not configured for this host");
 #endif

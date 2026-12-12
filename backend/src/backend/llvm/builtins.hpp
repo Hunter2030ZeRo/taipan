@@ -5,6 +5,7 @@
 #include <llvm/IR/Module.h>
 
 #include "ir/tir.hpp"
+#include "backend/llvm/math.hpp"
 #include "taipan/support/diagnostic.hpp"
 
 namespace taipan {
@@ -26,8 +27,6 @@ inline bool is_string_builtin(BuiltinId builtin) {
     case BuiltinId::StringCount:
     case BuiltinId::StringStartsWith:
     case BuiltinId::StringEndsWith:
-    case BuiltinId::StringRemovePrefix:
-    case BuiltinId::StringRemoveSuffix:
     case BuiltinId::StringReplace:
     case BuiltinId::StringStrip:
     case BuiltinId::StringLStrip:
@@ -74,9 +73,16 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         const TypeStore& types, const TirFunction& function, const TirBuiltinCall& call,
         const TirValue& value, Type&& type, Definition&& definition,
         ArrayStorage&& array_storage, CheckedInteger&& checked_integer) {
-    const auto builtin = call.builtin;
+    auto builtin = call.builtin;
     auto argument_type = [&](std::size_t index) { return function.values.at(call.arguments.at(index).value).type; };
     auto argument = [&](std::size_t index) { return definition(call.arguments.at(index), value.span); };
+    if (const auto* math = math_function(builtin)) {
+        // floor/ceil/trunc of an integer must preserve all 64 bits before
+        // the checked conversion, even beyond f64's exact integer range.
+        if (math->result == MathResult::Integer && types.is_integer(argument_type(0)))
+            builtin = BuiltinId::IntConvert;
+        else return lower_math(builder, module, types, *math, call.arguments.size(), argument, argument_type, value.span);
+    }
     auto integer64 = [&](llvm::Value* operand, TypeId source) {
         return types.integer_signed(source) ? builder.CreateSExtOrTrunc(operand, builder.getInt64Ty())
                                            : builder.CreateZExtOrTrunc(operand, builder.getInt64Ty());

@@ -5,6 +5,10 @@ Builtins are available without importing a module. Calls use Python's familiar
 require a Python interpreter or a dynamic object runtime. A user function or
 struct with the same name retains the existing precedence over a builtin.
 
+[`std.math`](specification.md#math) is an explicit import. For example,
+`from std.math import sqrt` makes `sqrt(9)` available and returns an `f64`.
+See the [math example](../examples/math.tp).
+
 ## Numeric and sequence operations
 
 | Call | Accepted values | Result |
@@ -104,6 +108,15 @@ bytes or grapheme clusters; an empty or multi-scalar string fails.
 - `sep.join(parts)` accepts a `Vec[str]` or a strided `Slice[str]`.
 - `rfind(sub, start, stop)` returns the last matching scalar index, or −1.
   Both bounds are optional. The search itself requires no allocation.
+
+## Removing text
+
+Taipan's `s.remove(sub)` returns a new string with every non-overlapping match
+removed, just like `s.replace(sub, "")`. An empty pattern leaves the contents
+unchanged. Use `replace(sub, "", 1)` for the first match anywhere. The former
+`removeprefix` and `removesuffix` methods have been retired. For one boundary
+match, check `startswith` or `endswith` and slice the string. Guard an empty
+suffix before using `s[:-len(suffix)]` because `-0` is zero.
 
 ## Parsing numeric strings
 

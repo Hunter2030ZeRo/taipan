@@ -4,6 +4,7 @@
 #include "taipan/semantic/symbols.hpp"
 #include "concurrent.hpp"
 #include "timer.hpp"
+#include "math.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -192,6 +193,7 @@ struct Composer {
         std::span<const ModuleExport> exports;
         if (item.module == concurrent::module) exports = concurrent::exports;
         if (item.module == timer::module) exports = timer::exports;
+        if (item.module == math::module) exports = math::exports;
         if (!exports.empty()) {
             auto& space = standard_spaces[item.module];
             if (!space) {
@@ -396,7 +398,10 @@ struct Composer {
         }
         if (path) if (const auto found = resolve(unit, *path, scope.locals, result.span)) {
             if (found->binding.space) throw DiagnosticError(DiagnosticKind::Semantic, "module namespace cannot be used as a value", result.span);
-            auto value = output.add_expr({found->binding.constant ? AstExprKind{AstIntegerExpr{*found->binding.constant}} : AstExprKind{AstNameExpr{found->binding.symbol}}, result.span});
+            AstExprKind kind = AstNameExpr{found->binding.symbol};
+            if (found->binding.constant) kind = AstIntegerExpr{*found->binding.constant};
+            else if (const auto* literal = math::literal(found->binding.symbol)) kind = AstFloatExpr{literal};
+            auto value = output.add_expr({std::move(kind), result.span});
             for (const auto& member : found->members) value = output.add_expr({AstMemberExpr{value, member}, result.span});
             return value;
         }

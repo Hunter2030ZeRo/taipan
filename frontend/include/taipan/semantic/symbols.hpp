@@ -23,10 +23,17 @@ enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, Buffe
   VecCreate, VecAppend, VecPop, VecRead, VecWrite, VecLength,
   Float32, Float64, IntegerConvert, CharConvert, StringFromChar, Length, StringConcat, StringRepeat, StringIndex, StringSlice,
   StringSplit, StringRSplit, StringSplitLines, StringJoin,
-  StringFind, StringRFind, StringCount, StringStartsWith, StringEndsWith, StringRemovePrefix, StringRemoveSuffix,
+  StringFind, StringRFind, StringCount, StringStartsWith, StringEndsWith,
   StringReplace, StringStrip, StringLStrip, StringRStrip, StringUpper, StringLower,
   TaskYield, SleepMs, TaskWaitReadable, TaskWaitWritable, TaskReadByte, TaskWriteByte,
-  Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr };
+  Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr,
+  MathSqrt, MathCbrt, MathExp, MathExpm1, MathLog, MathLog2,
+  MathLog10, MathLog1p, MathPow, MathFabs, MathHypot, MathCopysign,
+  MathFmod, MathRemainder, MathSin, MathCos, MathTan, MathAsin,
+  MathAcos, MathAtan, MathAtan2, MathDegrees, MathRadians, MathFloor,
+  MathCeil, MathTrunc, MathIsfinite, MathIsinf, MathIsnan };
+
+std::optional<BuiltinId> find_math_builtin(std::string_view symbol);
 
 inline bool writes_storage(BuiltinId op) {
   return op == BuiltinId::BufferWrite || op == BuiltinId::VecAppend
@@ -38,6 +45,7 @@ inline std::optional<BuiltinId> find_builtin(std::string_view name) {
     return BuiltinId::Print;
   if (name == "assert") return BuiltinId::Assert;
   if (name == "std.concurrent::yield_now") return BuiltinId::TaskYield;
+  if (name.starts_with("std.math::")) return find_math_builtin(name);
   if (name == "std.timer::sleep_ms") return BuiltinId::SleepMs;
   if (name == "std.concurrent::wait_readable") return BuiltinId::TaskWaitReadable;
   if (name == "std.concurrent::wait_writable") return BuiltinId::TaskWaitWritable;

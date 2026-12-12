@@ -34,13 +34,19 @@ def count_matches() -> None:
     assert("a\0b\0".count("\0") == 2)
     assert("ab".count("b", -9223372036854775808, 9223372036854775807) == 1)
 
-def remove_affixes() -> None:
-    assert("가가x".removeprefix("가") == "가x")
+def remove_matches() -> None:
+    assert("가가x가".remove("가") == "x")
     assert("가가x".lstrip("가") == "x")
-    assert("x\0🙂\0🙂".removesuffix("\0🙂") == "x\0🙂")
+    assert("x\0🙂\0🙂".remove("\0🙂") == "x")
     assert("x\0🙂\0🙂".rstrip("\0🙂") == "x")
-    assert("x".removeprefix("xx").removesuffix("") == "x")
-    assert("x".removesuffix("x").removeprefix("") == "")
+    assert("x".remove("xx").remove("") == "x")
+    assert("x".remove("x").remove("") == "")
+    assert("aaaaa".remove("aa") == "a")
+    assert("aabb".remove("ab") == "ab")
+    needle: auto = "가" + "🙂"
+    text: auto = needle + "abc" + needle
+    assert(text.remove(needle) == text.replace(needle, ""))
+    assert(text == "가🙂abc가🙂")
 
 def trim_sides() -> None:
     assert("　🙂 \n".lstrip() == "🙂 \n")
@@ -50,7 +56,7 @@ def trim_sides() -> None:
 
 def transform(kept: str) -> None:
     original: auto = (" " + kept).lower()
-    modified: auto = original.lstrip().removeprefix("a").removesuffix("c")
+    modified: auto = original.lstrip().remove("a").remove("c")
     assert(modified == "b" and original == " abc")
 
 def audit() -> i64:
@@ -76,7 +82,7 @@ def audit() -> i64:
     assert("A\0B".find("\0") == 1)
     search()
     count_matches()
-    remove_affixes()
+    remove_matches()
     trim_sides()
     transform(kept)
     assert("ab".replace("", "X") == "XaXbX")

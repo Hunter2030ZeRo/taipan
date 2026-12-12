@@ -65,7 +65,9 @@ conversions. See [numbers.tp](examples/numbers.tp) for u64 limits and conversion
 Python-style builtin calls include `abs`, `min`, `max`, `sum`, `all`, `any`,
 `bool`, `int`, `float`, `ord` and `chr`, with checked static types and no Python
 runtime. See [builtins.tp](examples/builtins.tp) and [supported overloads and
-differences from Python](docs/builtins.md). The [minimal runtime and Task/async
+differences from Python](docs/builtins.md). Import [`std.math`](examples/math.tp)
+for floating-point functions, checked integer rounding and constants such as
+`math.pi`. The [minimal runtime and Task/async
 design](docs/runtime-and-tasks.md) separates current support from proposed
 freestanding execution. The [private Task executor core](docs/task-executor.md)
 is available. Import [`Task` and `Executor`](docs/executors.md) with
@@ -84,7 +86,8 @@ within checked `i64`; float text parsing uses the hosted C numeric locale.
 [`Vec[T]`](examples/vectors.tp) supports checked indexing, element replacement,
 iteration, `append`, `pop`, nested vectors and borrowed `Slice[T]` views.
 [Python-style string methods](examples/strings.tp) include `split`, `rsplit`,
-`splitlines`, `join` and `rfind`. `usize` and `isize` are distinct pointer-width
+`splitlines`, `join` and `rfind`. Taipan's `remove(sub)` is shorthand for
+`replace(sub, "")`. `usize` and `isize` are distinct pointer-width
 integers on the supported 64-bit targets. `len` still returns `i64`.
 
 Fixed-length `Array[T, N]` values support literals, checked negative indices,

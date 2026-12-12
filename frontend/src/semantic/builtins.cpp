@@ -1,4 +1,5 @@
 #include "taipan/semantic/semantic.hpp"
+#include "taipan/semantic/math.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/support/integer.h"
 #include "taipan/support/numeric_parse.h"
@@ -6,7 +7,14 @@
 
 namespace taipan {
 
+std::optional<BuiltinId> find_math_builtin(std::string_view symbol) {
+    for (const auto& function : math_functions)
+        if (symbol == function.symbol) return function.builtin;
+    return {};
+}
+
 std::optional<TypeId> Semantic::builtin_type(BuiltinId builtin, std::string_view name, const AstCallExpr& call) {
+    if (const auto* math = math_function(builtin)) return math->return_type(model_.types);
     switch (builtin) {
     case BuiltinId::TaskReadByte: return model_.types.i32();
     case BuiltinId::TaskYield: case BuiltinId::SleepMs:
@@ -58,6 +66,19 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         if (model_.types.is_integer(type)) validate_integer_constant(id);
         return type;
     };
+    if (const auto* math = math_function(builtin)) {
+        if (!math->accepts(call.arguments.size()))
+            fail(std::string("incorrect argument count for std.math.") + math->name());
+        std::vector<TypeId> parameters;
+        for (const auto argument : call.arguments) {
+            const auto type = source_type(argument);
+            if (!model_.types.is_numeric(type)) fail(std::string(math->name()) + " requires numeric arguments");
+            expression(argument, type);
+            parameters.push_back(type);
+        }
+        if (math->result == MathResult::Integer) check_runtime_symbols(expr.span);
+        return finish(math->return_type(model_.types), parameters, builtin);
+    }
     auto scalar_truth = [&](TypeId type) {
         return model_.types.is_numeric(type) || type == model_.types.boolean() || type == model_.types.character();
     };

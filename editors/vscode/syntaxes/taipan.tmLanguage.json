@@ -184,7 +184,7 @@
         },
         {
           "name": "support.function.builtin.taipan",
-          "match": "(?<=\\.)(?:find|rfind|split|rsplit|splitlines|join|count|startswith|endswith|removeprefix|removesuffix|strip|lstrip|rstrip|replace|upper|lower)(?=[ \\t]*\\()"
+          "match": "(?<=\\.)(?:find|rfind|split|rsplit|splitlines|join|count|startswith|endswith|remove|strip|lstrip|rstrip|replace|upper|lower)(?=[ \\t]*\\()"
         }
       ]
     },

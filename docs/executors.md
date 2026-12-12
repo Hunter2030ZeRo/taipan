@@ -63,6 +63,12 @@ runtime error. There is no implicit global pool, automatic worker growth or
 fallback to another mode. `Task(..., mode=...)` is not supported in this stage;
 pass `executor=` explicitly.
 
+## Communicating between tasks
+
+Use `join()` for one scalar result. Shared read-only inputs stay borrowed
+until the relevant task joins. The [channel design](specification.md#channels)
+covers multiple messages, bounded queues and shutdown. Channels are a proposal.
+
 ## Cooperative local I/O
 
 The owner thread drives the ready queue while joining work. A local callback

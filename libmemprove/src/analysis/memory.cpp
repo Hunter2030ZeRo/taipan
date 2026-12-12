@@ -1,4 +1,5 @@
 #include "analysis/memory.hpp"
+#include "taipan/semantic/math.hpp"
 #include "task.hpp"
 
 #include <algorithm>
@@ -387,8 +388,6 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::StringSplitLines:
                         case BuiltinId::StringJoin:
                         case BuiltinId::StringReplace:
-                        case BuiltinId::StringRemovePrefix:
-                        case BuiltinId::StringRemoveSuffix:
                         case BuiltinId::StringStrip:
                         case BuiltinId::StringLStrip:
                         case BuiltinId::StringRStrip:
@@ -438,6 +437,15 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             break;
                         case BuiltinId::Range:
                             throw DiagnosticError(DiagnosticKind::Internal, "range iterable reached value analysis", value.span);
+                        default: {
+                            const auto* math = math_function(call->builtin);
+                            if (!math || !math->accepts(call->arguments.size()) || value.type != math->return_type(tir.types))
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR builtin signature", value.span);
+                            for (const auto arg : call->arguments)
+                                if (!tir.types.is_numeric(function.values.at(arg.value).type))
+                                    throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR math operand", value.span);
+                            break;
+                        }
                         }
                     }
                     defined[id.value] = true;

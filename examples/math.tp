@@ -1,0 +1,9 @@
+import std.math as math
+from std.math import hypot
+
+def main() -> None:
+    radius: auto = hypot(3, 4)
+    area: auto = math.pi * radius * radius
+    print(radius)
+    print(area)
+    print(math.degrees(math.atan2(1, 1)))

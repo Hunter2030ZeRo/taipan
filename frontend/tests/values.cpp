@@ -32,7 +32,7 @@ int main() {
             "    cleaned: auto = text.strip(\"가\")\n    print(a + 1)\n"
             "    starts: auto = text.startswith(\"가\", -3)\n    ends: auto = text.endswith(\"🙂\", 0, -1)\n"
             "    occurrences: auto = text.count(\"가\")\n"
-            "    trimmed: auto = text.lstrip().rstrip(\"\\0\").removeprefix(\"가\").removesuffix(\"🙂\")\n"
+            "    trimmed: auto = text.lstrip().rstrip(\"\\0\").remove(\"가\").remove(\"🙂\")\n"
             "def borrow(text: str) -> str:\n    return text\n");
         const auto& model = result.semantics;
         for (const auto& [id, info] : model.variables) {
@@ -70,8 +70,12 @@ int main() {
         reject("def f() -> None:\n    print(\"a\".startswith('a'))\n", "expected str");
         reject("def f() -> None:\n    print(\"a\".endswith(\"a\", False))\n", "expected i64");
         reject("def f() -> None:\n    print(\"a\".count(\"a\", start=0))\n", "positional");
-        reject("def f() -> None:\n    print(\"a\".removeprefix())\n", "one argument");
-        reject("def f() -> None:\n    print(\"a\".removesuffix(\"a\", 1))\n", "one argument");
+        reject("def f() -> None:\n    print(\"a\".remove())\n", "one argument");
+        reject("def f() -> None:\n    print(\"a\".remove(\"a\", 1))\n", "one argument");
+        reject("def f() -> None:\n    print(\"a\".remove('a'))\n", "expected str");
+        reject("def f() -> None:\n    print(\"a\".remove(sub=\"a\"))\n", "positional");
+        reject("def f() -> None:\n    print(\"a\".removeprefix(\"a\"))\n", "startswith");
+        reject("def f() -> None:\n    print(\"a\".removesuffix(\"a\"))\n", "endswith");
         reject("def f() -> None:\n    print(\"a\".lstrip(False))\n", "expected str");
         reject("def f() -> None:\n    print(\"a\".rstrip(\"a\", \"b\"))\n", "zero or one");
         reject("def f() -> None:\n    print(\"a\".replace(\"a\"))\n", "two or three");

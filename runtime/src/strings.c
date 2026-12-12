@@ -179,13 +179,6 @@ uint32_t __taipan_str_affix(const char *data, int64_t bytes, const char *affix, 
     return !memcmp(data + offset, affix, (size_t)size);
 }
 
-void *__taipan_str_remove_affix(const char *data, int64_t bytes, const char *affix, int64_t size, uint32_t suffix) {
-    if (!__taipan_str_affix(data, bytes, affix, size, 0, INT64_MAX, suffix)) size = 0;
-    char *result = __taipan_str_alloc(bytes - size);
-    memcpy(result, data + (suffix ? 0 : size), (size_t)(bytes - size));
-    return result;
-}
-
 /* Non-overlapping matches. For an empty needle, advance by one scalar
  * after each match and include the boundary just past the last scalar. */
 static int64_t count_matches(const char *data, int64_t bytes, const char *old, int64_t nold, int64_t maximum) {

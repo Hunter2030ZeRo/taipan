@@ -411,6 +411,9 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         if (callee.builtin == BuiltinId::VecLength) arguments = vector_path(value->arguments.at(0));
         else for (const auto argument : value->arguments)
           arguments.push_back(expression(argument));
+        // Normalize s.remove(sub) to s.replace(sub, "") before memory analysis.
+        if (callee.builtin == BuiltinId::StringReplace && arguments.size() == 2)
+          arguments.push_back(emit_value(TirStringLiteral{""}, tir.types.string(), expr.span));
         if (callee.constructor)
           kind = TirConstruct{std::move(arguments), semantics.constructors.at(id).fields};
         else if (callee.builtin)

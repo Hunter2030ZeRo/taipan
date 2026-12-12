@@ -62,6 +62,22 @@ def submit() -> i32:
         reject(jobs, "import jobs\ndef f() -> None:\n    pool: auto = Executor(mode=\"local\")\n", "std.concurrent");
         reject(jobs, "import std.concurrent as jobs\nimport jobs.extra\n", "cannot extend standard module");
         reject(jobs, "import std.timer as jobs\nimport jobs.extra\n", "cannot extend standard module");
+        reject(jobs, "import std.math as jobs\nimport jobs.extra\n", "cannot extend standard module");
+        // Embedded math declarations work without a module resolver or LLVM.
+        (void)analyze_source(R"(import std.math
+import std.timer
+from std.math import pi as angle, floor
+
+def compute(n: u16) -> i64:
+    std.timer.sleep_ms(0)
+    x: f32 = angle
+    result: f64 = std.math.sqrt(n) + std.math.sin(x)
+    assert(std.math.isfinite(result))
+    return floor(result)
+)");
+        reject(files, "from std.math import missing\n", "has no member");
+        reject(files, "import std.math as m\ndef f() -> f64:\n    return m.sin(False)\n", "numeric");
+        reject(files, "import std.math as m\ndef f() -> i64:\n    return m.sqrt(2)\n", "expected i64");
         jobs.text["jobs"] = "def f() -> None:\n    pool: auto = Executor(mode=\"local\")\n";
         reject(jobs, "from std.concurrent import Executor\nimport jobs\n", "std.concurrent", "/memory/jobs.tp");
         Files cycle{{{"a", "import b\n"}, {"b", "import a\n"}}};

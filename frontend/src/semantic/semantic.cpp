@@ -169,14 +169,12 @@ std::optional<StringMethod> string_method(std::string_view name, TypeStore& type
   if (name == "count") return StringMethod{BuiltinId::StringCount, types.i64()};
   if (name == "startswith") return StringMethod{BuiltinId::StringStartsWith, types.boolean()};
   if (name == "endswith") return StringMethod{BuiltinId::StringEndsWith, types.boolean()};
-  if (name == "removeprefix") return StringMethod{BuiltinId::StringRemovePrefix, types.string()};
-  if (name == "removesuffix") return StringMethod{BuiltinId::StringRemoveSuffix, types.string()};
   if (name == "upper") return StringMethod{BuiltinId::StringUpper, types.string()};
   if (name == "lower") return StringMethod{BuiltinId::StringLower, types.string()};
   if (name == "strip") return StringMethod{BuiltinId::StringStrip, types.string()};
   if (name == "lstrip") return StringMethod{BuiltinId::StringLStrip, types.string()};
   if (name == "rstrip") return StringMethod{BuiltinId::StringRStrip, types.string()};
-  if (name == "replace") return StringMethod{BuiltinId::StringReplace, types.string()};
+  if (name == "replace" || name == "remove") return StringMethod{BuiltinId::StringReplace, types.string()};
   return {};
 }
 }
@@ -609,6 +607,10 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
       }
       if (owner == model_.types.string() || owner == model_.types.string_literal()) {
         const auto method = string_method(member->name, model_.types);
+        if (member->name == "removeprefix" || member->name == "removesuffix")
+          throw DiagnosticError(DiagnosticKind::Semantic, "unknown str method: " + member->name
+              + "; use " + (member->name == "removeprefix" ? "startswith" : "endswith")
+              + " and slicing for a single boundary match, or remove for all matches", expr.span);
         if (!method) throw DiagnosticError(DiagnosticKind::Semantic, "unknown str method: " + member->name, expr.span);
         const auto builtin = method->builtin;
         type = method->result;
@@ -624,11 +626,6 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         case BuiltinId::StringRStrip:
           if (count > 1) throw DiagnosticError(DiagnosticKind::Semantic, member->name + " takes zero or one argument", expr.span);
           if (count) parameters.push_back(model_.types.string());
-          break;
-        case BuiltinId::StringRemovePrefix:
-        case BuiltinId::StringRemoveSuffix:
-          if (count != 1) throw DiagnosticError(DiagnosticKind::Semantic, member->name + " takes one argument", expr.span);
-          parameters.push_back(model_.types.string());
           break;
         case BuiltinId::StringSplit:
         case BuiltinId::StringRSplit: {
@@ -672,6 +669,11 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
           for (std::size_t i = 1; i < count; ++i) parameters.push_back(model_.types.i64());
           break;
         case BuiltinId::StringReplace:
+          if (member->name == "remove") {
+            if (count != 1) throw DiagnosticError(DiagnosticKind::Semantic, "remove takes one argument", expr.span);
+            parameters.push_back(model_.types.string());
+            break;
+          }
           if (count < 2 || count > 3) throw DiagnosticError(DiagnosticKind::Semantic, "replace takes two or three arguments", expr.span);
           parameters.insert(parameters.end(), {model_.types.string(), model_.types.string()});
           if (count == 3) parameters.push_back(model_.types.i64());
