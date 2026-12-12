@@ -94,17 +94,37 @@ def combine() -> i64:
         require(names.semantics.task_joins.size() == 3, "qualified or aliased Task join missing");
         (void)analyze_source(R"(import std.concurrent as io
 from std.concurrent import yield_now as pause
+import std.timer as clock
 def echo(fd: i32) -> i32:
     pause()
     io.wait_readable(fd)
     value: auto = io.read_byte(fd)
-    io.sleep_ms(1)
+    clock.sleep_ms(1)
     io.wait_writable(fd)
     io.write_byte(fd, u8(value))
     return value
 )");
         reject_program("def f() -> None:\n    yield_now()\n", "unknown function");
-        reject_program("from std.concurrent import sleep_ms\ndef f() -> None:\n    sleep_ms(-1)\n", "must not be negative");
+        const auto timers = analyze_source(R"(import std.timer, std.concurrent
+import std.timer
+from std.timer import sleep_ms as wait
+def sleep_ms(value: i64) -> i64:
+    return value
+def f() -> None:
+    std.timer.sleep_ms(sleep_ms(1))
+    std.concurrent.yield_now()
+    wait(0)
+)", {}, modules);
+        require(timers.sources.files.size() == 1, "timer required the host resolver");
+        reject_program("from std.timer import sleep_ms\ndef f() -> None:\n    sleep_ms(-1)\n", "must not be negative");
+        reject_program("from std.timer import sleep_ms\ndef f() -> None:\n    sleep_ms()\n", "incorrect argument count for sleep_ms");
+        reject_program("import std.timer\ndef f() -> None:\n    std.timer.sleep_ms(True)\n", "expected i64");
+        reject_program("def f() -> None:\n    sleep_ms(1)\n", "import it from std.timer");
+        reject_program("from std.concurrent import sleep_ms\n", "import it from std.timer");
+        reject_program("import std.concurrent as io\ndef f() -> None:\n    io.sleep_ms(1)\n", "import it from std.timer");
+        reject_program("from std.timer import Task\n", "has no member");
+        reject_program("import std.timer as io\nimport std.concurrent as io\n", "conflicting module/import binding");
+        reject_program("from std.timer import sleep_ms\ndef sleep_ms() -> None:\n    return\n", "conflicting module/import binding");
         reject_program("from std.concurrent import wait_readable\ndef f() -> None:\n    wait_readable(-1)\n", "file descriptor");
         reject_program("from std.concurrent import read_byte\ndef f() -> None:\n    read_byte()\n", "incorrect argument count");
         reject_program("from std.concurrent import yield_now\ndef f() -> None:\n    yield_now(1)\n", "incorrect argument count");

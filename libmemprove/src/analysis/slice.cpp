@@ -88,7 +88,7 @@ void analyze_slices(const Tir& tir, Analysis& analysis) {
                 for (const auto origin : values[result->value->value]) {
                     if (origin < local_origins) {
                         if (validate) throw DiagnosticError(DiagnosticKind::Semantic,
-                            "cannot return a Slice borrowing a function-local array value; return the Array or borrow a Slice parameter", function.values[result->value->value].span);
+                            "cannot return a Slice borrowing a function-local array value or Vec; return owned storage or borrow a Slice parameter", function.values[result->value->value].span);
                     } else returned.insert(origin - local_origins);
                 }
         if (!validate) return returned;

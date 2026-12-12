@@ -141,12 +141,6 @@ struct local_loop {
 };
 static _Thread_local struct local_loop *loops;
 
-static uint64_t monotonic_ns(uint64_t offset) {
-    struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now)) executor_error("Executor clock query failed", offset);
-    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
-}
-
 static void park_local(int fd, short events, uint64_t deadline_ns, uint64_t offset) {
     struct local_frame *frame = active_frame();
     frame->descriptor = fd;
@@ -190,14 +184,14 @@ static int drive_local(int may_sleep) {
     if (!ready && may_sleep) {
         timeout = -1;
         if (deadline != UINT64_MAX) {
-            const uint64_t now = monotonic_ns(offset);
+            const uint64_t now = __taipan_monotonic_ns(offset);
             const uint64_t ms = now >= deadline ? 0 : 1 + (deadline - now - 1) / 1000000;
             timeout = ms > INT_MAX ? INT_MAX : (int)ms;
         }
     }
     const int result = poll(fds, count, timeout);
     if (result < 0 && errno != EINTR) executor_error("Executor poll failed", offset);
-    const uint64_t now = deadline == UINT64_MAX ? 0 : monotonic_ns(offset);
+    const uint64_t now = deadline == UINT64_MAX ? 0 : __taipan_monotonic_ns(offset);
     index = 0;
     for (struct local_loop *loop = loops; loop; loop = loop->outer) {
         struct local_frame **link = &loop->executor->waiting;

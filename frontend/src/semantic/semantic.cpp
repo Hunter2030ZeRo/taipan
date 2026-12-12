@@ -1,5 +1,6 @@
 #include "taipan/semantic/semantic.hpp"
 #include "concurrent.hpp"
+#include "timer.hpp"
 
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/syntax/ast.hpp"
@@ -54,11 +55,11 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
     if (type.arguments.size() != 1)
       throw DiagnosticError(DiagnosticKind::Semantic, "Vec requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
-    if (element != model_.types.string()) {
+    if (element != model_.types.string() && !model_.types.is_vec(element)) {
       const auto kind = model_.types.get(element).kind;
       if (!model_.types.is_numeric(element) && element != model_.types.boolean() && element != model_.types.character()
           && kind != TypeKind::Array && kind != TypeKind::Struct)
-        throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements require numbers, bool, char, str or plain values", type.span);
+        throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements require numbers, bool, char, str, Vec or plain values", type.span);
       if (!model_.types.is_copy_value(element))
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", type.span);
     }
@@ -74,7 +75,7 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
   if (type.name == "Slice") {
     if (type.arguments.size() != 1) throw DiagnosticError(DiagnosticKind::Semantic, "Slice requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
-    array_element_type(element, type.span);
+    if (element != model_.types.string() && !model_.types.is_vec(element)) array_element_type(element, type.span);
     return model_.types.slice_type(element);
   }
   if (type.name == "Optional") {
@@ -158,7 +159,12 @@ struct StringMethod {
   TypeId result;
 };
 
-std::optional<StringMethod> string_method(std::string_view name, const TypeStore& types) {
+std::optional<StringMethod> string_method(std::string_view name, TypeStore& types) {
+  if (name == "split") return StringMethod{BuiltinId::StringSplit, types.vec_type(types.string())};
+  if (name == "rsplit") return StringMethod{BuiltinId::StringRSplit, types.vec_type(types.string())};
+  if (name == "splitlines") return StringMethod{BuiltinId::StringSplitLines, types.vec_type(types.string())};
+  if (name == "join") return StringMethod{BuiltinId::StringJoin, types.string()};
+  if (name == "rfind") return StringMethod{BuiltinId::StringRFind, types.i64()};
   if (name == "find") return StringMethod{BuiltinId::StringFind, types.i64()};
   if (name == "count") return StringMethod{BuiltinId::StringCount, types.i64()};
   if (name == "startswith") return StringMethod{BuiltinId::StringStartsWith, types.boolean()};
@@ -222,7 +228,7 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
   }
   if (const auto* slice = std::get_if<AstSliceExpr>(&expr.kind)) {
     const auto owner = known_type(slice->object);
-    if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice)) {
+    if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice || model_.types.is_vec(*owner))) {
       const auto element = model_.types.get(*owner).parameters.front();
       return model_.types.slice_type(element);
     }
@@ -397,7 +403,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     const auto* slice = std::get_if<AstSliceExpr>(&expr.kind);
     if (slice) {
       const auto owner = known_type(slice->object);
-      if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice)) {
+      if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice || model_.types.is_vec(*owner))) {
         expression(slice->object, owner);
         for (const auto item : {slice->start, slice->stop, slice->step}) if (item) expression(*item, model_.types.i64());
         if (slice->step) if (const auto constant = constant_integer(*slice->step); constant && constant->bits == 0)
@@ -624,6 +630,39 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
           if (count != 1) throw DiagnosticError(DiagnosticKind::Semantic, member->name + " takes one argument", expr.span);
           parameters.push_back(model_.types.string());
           break;
+        case BuiltinId::StringSplit:
+        case BuiltinId::StringRSplit: {
+          if (count > 2) throw DiagnosticError(DiagnosticKind::Semantic, member->name + " takes up to two arguments", expr.span);
+          bool named = false, separator = false, limit = false;
+          for (std::size_t i = 0; i < count; ++i) {
+            const auto& name = call.argument_names.at(i);
+            if (named && name.empty())
+              throw DiagnosticError(DiagnosticKind::Semantic, "positional argument follows named argument", expr.span);
+            named |= !name.empty();
+            const auto& arg = ast_.expr(call.arguments[i]);
+            if (!separator && (name == "sep" || (name.empty() && i == 0))) {
+              if (const auto* text = std::get_if<AstStringExpr>(&arg.kind); text && text->value.empty())
+                throw DiagnosticError(DiagnosticKind::Semantic, "empty separator", arg.span);
+              parameters.push_back(known_type(call.arguments[i]) == model_.types.none() ? model_.types.none() : model_.types.string());
+              separator = true;
+            } else if (!limit && (name == "maxsplit" || (name.empty() && i == 1))) {
+              parameters.push_back(model_.types.i64());
+              limit = true;
+            } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown or repeated " + member->name + " argument: " + name, arg.span);
+          }
+          break;
+        }
+        case BuiltinId::StringSplitLines:
+          if (count > 1) throw DiagnosticError(DiagnosticKind::Semantic, "splitlines takes zero or one argument", expr.span);
+          if (count) parameters.push_back(model_.types.boolean());
+          break;
+        case BuiltinId::StringJoin:
+          if (count != 1) throw DiagnosticError(DiagnosticKind::Semantic, "join takes one argument", expr.span);
+          if (known_type(call.arguments[0]) == model_.types.slice_type(model_.types.string()))
+            parameters.push_back(model_.types.slice_type(model_.types.string()));
+          else parameters.push_back(model_.types.vec_type(model_.types.string()));
+          break;
+        case BuiltinId::StringRFind:
         case BuiltinId::StringFind:
         case BuiltinId::StringCount:
         case BuiltinId::StringStartsWith:
@@ -640,7 +679,9 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         default: throw DiagnosticError(DiagnosticKind::Internal, "invalid str method", expr.span);
         }
         for (const auto& name : call.argument_names)
-          if (!name.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "str methods require positional arguments", expr.span);
+          if (!name.empty() && builtin != BuiltinId::StringSplit && builtin != BuiltinId::StringRSplit
+              && !(builtin == BuiltinId::StringSplitLines && name == "keepends"))
+            throw DiagnosticError(DiagnosticKind::Semantic, "str methods require positional arguments", expr.span);
         expression(member->object, parameters.front());
         for (std::size_t i = 0; i < count; ++i) expression(call.arguments[i], parameters[i + 1]);
         check_runtime_symbols(expr.span);
@@ -720,6 +761,8 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
       return task_expression(id, name->name, expected);
     if (found == functions_.end() && (name->name == concurrent::task.name || name->name == concurrent::executor.name))
       throw DiagnosticError(DiagnosticKind::Semantic, "unknown function: " + name->name + " (import it from std.concurrent)", ast_.expr(call.callee).span);
+    if (found == functions_.end() && name->name == timer::sleep_ms.name)
+      throw DiagnosticError(DiagnosticKind::Semantic, "unknown function: sleep_ms (import it from std.timer)", ast_.expr(call.callee).span);
     const auto builtin = find_builtin(name->name);
     for (std::size_t i = 0; i < call.argument_names.size(); ++i)
       if (!call.argument_names[i].empty()

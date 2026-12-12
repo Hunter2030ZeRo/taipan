@@ -30,7 +30,7 @@ bool reads(const TirValueKind& kind, Value use, Place read) {
             return use(v.object) && use(v.index);
         else if constexpr (std::is_same_v<T, TirArrayUpdate>) return use(v.object) && use(v.index) && use(v.value);
         else if constexpr (std::is_same_v<T, TirSlice>)
-            return use(v.object) && (!v.start || use(*v.start)) && (!v.stop || use(*v.stop)) && (!v.step || use(*v.step));
+            return use(v.object) && all(v.indices) && (!v.start || use(*v.start)) && (!v.stop || use(*v.stop)) && (!v.step || use(*v.step));
         else {
             static_assert(std::is_same_v<T, TirInteger> || std::is_same_v<T, TirChar>
                 || std::is_same_v<T, TirStringLiteral> || std::is_same_v<T, TirFloat>

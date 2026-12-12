@@ -71,7 +71,8 @@ Timers use a monotonic clock. The executor polls for readiness between runnable
 tasks and sleeps in `poll` when all remaining work is waiting. See the
 [example](../examples/local-io.tp) and [two-pipe test](../tests/native-executor.py).
 
-Import these functions from `std.concurrent`.
+Import `sleep_ms` from `std.timer` and the other functions from `std.concurrent`.
+A timer-only program can sleep without creating an executor or linking the local scheduler.
 
 | Call | Behavior |
 | --- | --- |

@@ -3,6 +3,7 @@
 #include "taipan/syntax/parser.hpp"
 #include "taipan/semantic/symbols.hpp"
 #include "concurrent.hpp"
+#include "timer.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <sstream>
 
 namespace taipan {
@@ -120,6 +122,16 @@ struct Namespace {
     bool virtual_space{};
     std::map<std::string, Binding> members;
     bool sealed{};
+
+    const Binding& member(const std::string& name, Span span, std::string_view module = {}) const {
+        if (const auto found = members.find(name); found != members.end()) return found->second;
+        if (sealed) module = label;
+        auto message = module.empty() ? "module namespace" : "module '" + std::string(module) + "'";
+        message += " has no member '" + name + "'";
+        if (sealed && label == concurrent::module && name == timer::sleep_ms.name)
+            message += " (import it from std.timer)";
+        throw DiagnosticError(DiagnosticKind::Semantic, message, span);
+    }
 };
 struct Unit {
     Ast ast;
@@ -174,16 +186,20 @@ struct Composer {
     std::map<std::string, std::size_t> identities;
     std::vector<std::string> stack;
     Ast output;
-    std::shared_ptr<Namespace> concurrent_space{};
+    std::map<std::string, std::shared_ptr<Namespace>> standard_spaces{};
 
     std::shared_ptr<Namespace> imported_space(const AstModuleImport& item, const Unit& current) {
-        if (item.module == concurrent::module) {
-            if (!concurrent_space) {
-                concurrent_space = std::make_shared<Namespace>(Namespace{item.module, false, {}, true});
-                for (const auto& constructor : concurrent::exports)
-                    concurrent_space->members.emplace(constructor.name, Binding{constructor.symbol, {}, {}});
+        std::span<const ModuleExport> exports;
+        if (item.module == concurrent::module) exports = concurrent::exports;
+        if (item.module == timer::module) exports = timer::exports;
+        if (!exports.empty()) {
+            auto& space = standard_spaces[item.module];
+            if (!space) {
+                space = std::make_shared<Namespace>(Namespace{item.module, false, {}, true});
+                for (const auto& member : exports)
+                    space->members.emplace(member.name, Binding{member.symbol, {}, {}});
             }
-            return concurrent_space;
+            return space;
         }
         if (!options.resolver) throw DiagnosticError(DiagnosticKind::Semantic, "module import requires a host-provided source resolver", item.span);
         const auto target = load(options.resolver({item.module, current.identity, item.span}), item.span);
@@ -220,11 +236,8 @@ struct Composer {
         for (const auto& item : current.ast.module_imports) {
             const auto target = imported_space(item, current);
             if (!item.names.empty()) {
-                for (const auto& name : item.names) {
-                    const auto found = target->members.find(name.name);
-                    if (found == target->members.end()) throw DiagnosticError(DiagnosticKind::Semantic, "module '" + item.module + "' has no member '" + name.name + "'", name.span);
-                    bind_import(*current.space, name.alias, found->second, name.span);
-                }
+                for (const auto& name : item.names)
+                    bind_import(*current.space, name.alias, target->member(name.name, name.span, item.module), name.span);
             } else if (!item.alias.empty()) bind_import(*current.space, item.alias, {{}, target, {}}, item.span);
             else {
                 auto names = components(item.module);
@@ -311,9 +324,7 @@ struct Composer {
         auto binding = first->second;
         std::size_t i = 1;
         while (i < names.size() && binding.space) {
-            const auto found = binding.space->members.find(names[i]);
-            if (found == binding.space->members.end()) throw DiagnosticError(DiagnosticKind::Semantic, "module namespace has no member '" + names[i] + "'", span);
-            binding = found->second; ++i;
+            binding = binding.space->member(names[i++], span);
         }
         return Resolved{std::move(binding), {names.begin() + i, names.end()}};
     }

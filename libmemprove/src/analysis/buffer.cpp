@@ -35,6 +35,7 @@ std::vector<ValueId> operands(const TirValue& value) {
     if (const auto* update = std::get_if<TirArrayUpdate>(&value.kind)) return {update->object, update->index, update->value};
     if (const auto* slice = std::get_if<TirSlice>(&value.kind)) {
         std::vector<ValueId> result{slice->object};
+        result.insert(result.end(), slice->indices.begin(), slice->indices.end());
         for (const auto part : {slice->start, slice->stop, slice->step}) if (part) result.push_back(*part);
         return result;
     }
@@ -86,7 +87,7 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
     if (!tir.types.is_storage(function.return_type)
         && std::none_of(function.values.begin(), function.values.end(), [&](const auto& v) {
             const auto* call = std::get_if<TirBuiltinCall>(&v.kind);
-            return tir.types.is_storage(v.type) || (call && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BufferRead
+            return tir.types.is_storage(v.type) || (call && (call->builtin == BuiltinId::StringJoin || call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BufferRead
                 || call->builtin == BuiltinId::BufferWrite || call->builtin == BuiltinId::BufferLength));
         })
         && std::none_of(function.places.begin(), function.places.end(), [&](const auto& p) { return tir.types.is_storage(p.type); })) return;
@@ -133,7 +134,8 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 if (const auto* read = std::get_if<TirRead>(&value.kind)) {
                     origin = state.places.at(read->place.value);
                     borrowed = state.readonly.at(read->place.value);
-                } else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::VecCreate)) origin.insert(id.value);
+                } else if (acquires_vector(tir.types, value)) origin.insert(id.value);
+                else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && call->builtin == BuiltinId::BufferCreate) origin.insert(id.value);
                 else if (std::holds_alternative<TirCall>(value.kind)) origin.insert(id.value);
                 else if (std::holds_alternative<TirField>(value.kind)) origin.insert(id.value);
                 else throw DiagnosticError(DiagnosticKind::Internal, "invalid Buffer value producer", value.span);
@@ -229,6 +231,33 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 arguments = call->arguments;
                 writes.resize(arguments.size());
                 switch (call->builtin) {
+                case BuiltinId::StringJoin:
+                case BuiltinId::StringSplit:
+                case BuiltinId::StringRSplit:
+                case BuiltinId::StringSplitLines: {
+                    const auto arg = [&](std::size_t i) { return function.values.at(arguments.at(i).value).type; };
+                    const auto text_sequence = [&](TypeId type, bool allow_slice = false) {
+                        const auto& shape = tir.types.get(type);
+                        return (tir.types.is_vec(type) || (allow_slice && shape.kind == TypeKind::Slice))
+                            && shape.parameters.front() == tir.types.string();
+                    };
+                    const bool join = call->builtin == BuiltinId::StringJoin;
+                    bool valid = !arguments.empty() && arg(0) == tir.types.string();
+                    if (join) valid &= arguments.size() == 2 && text_sequence(arg(1), true) && value.type == tir.types.string();
+                    else if (call->builtin == BuiltinId::StringSplitLines)
+                        valid &= text_sequence(value.type) && (arguments.size() == 1 || (arguments.size() == 2 && arg(1) == tir.types.boolean()));
+                    else {
+                        valid &= text_sequence(value.type) && arguments.size() <= 3;
+                        bool separator = false, limit = false;
+                        for (std::size_t i = 1; i < arguments.size(); ++i) {
+                            if (!separator && (arg(i) == tir.types.string() || arg(i) == tir.types.none())) separator = true;
+                            else if (!limit && arg(i) == tir.types.i64()) limit = true;
+                            else valid = false;
+                        }
+                    }
+                    if (!valid) throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR string vector operation", value.span);
+                    break;
+                }
                 case BuiltinId::VecCreate:
                     if (!arguments.empty() || !tir.types.is_vec(value.type))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec construction", value.span);
@@ -242,12 +271,20 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     const bool indexed = op == BuiltinId::VecRead || op == BuiltinId::VecWrite;
                     const bool input = op == BuiltinId::VecAppend || op == BuiltinId::VecWrite;
                     const auto arg = [&](std::size_t i) { return function.values.at(arguments.at(i).value).type; };
-                    if (arguments.size() != 1u + indexed + input || !tir.types.is_vec(arg(0)))
+                    if (arguments.size() < 1u + indexed + input || !tir.types.is_vec(arg(0)))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec operation", value.span);
-                    const auto element = tir.types.get(arg(0)).parameters.front();
+                    const auto end = arguments.size() - input;
+                    auto element = tir.types.get(arg(0)).parameters.front();
+                    for (std::size_t i = 1; i < end; ++i) {
+                        if (!tir.types.is_integer(arg(i)))
+                            throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec index", value.span);
+                        if (indexed && i + 1 == end) break;
+                        if (!tir.types.is_vec(element))
+                            throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec path", value.span);
+                        element = tir.types.get(element).parameters.front();
+                    }
                     const auto result = input ? tir.types.void_type() : op == BuiltinId::VecLength ? tir.types.i64() : element;
-                    if (value.type != result || (indexed && !tir.types.is_integer(arg(1)))
-                        || (input && arg(1u + indexed) != element))
+                    if (value.type != result || (input && arg(end) != element))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec element or index", value.span);
                     writes[0] = writes_storage(op);
                     break;

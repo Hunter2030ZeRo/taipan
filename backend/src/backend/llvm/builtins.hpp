@@ -17,6 +17,11 @@ inline bool is_string_builtin(BuiltinId builtin) {
     case BuiltinId::StringRepeat:
     case BuiltinId::StringIndex:
     case BuiltinId::StringSlice:
+    case BuiltinId::StringSplit:
+    case BuiltinId::StringRSplit:
+    case BuiltinId::StringSplitLines:
+    case BuiltinId::StringJoin:
+    case BuiltinId::StringRFind:
     case BuiltinId::StringFind:
     case BuiltinId::StringCount:
     case BuiltinId::StringStartsWith:
@@ -31,6 +36,34 @@ inline bool is_string_builtin(BuiltinId builtin) {
     case BuiltinId::StringLower: return true;
     default: return false;
     }
+}
+
+inline llvm::Value* vector_slot(llvm::IRBuilder<>& builder, llvm::Module& module,
+        const TypeStore& types, llvm::Value* handle, TypeId index, llvm::Value* bits) {
+    const auto callee = module.getOrInsertFunction("__taipan_vec_at", llvm::FunctionType::get(builder.getPtrTy(),
+        {builder.getPtrTy(), builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt32Ty()}, false));
+    return builder.CreateCall(callee, {handle, bits, builder.getInt32(types.integer_width(index)),
+        builder.getInt32(types.integer_signed(index))});
+}
+
+// Vector rows and strings own their storage. Pop detaches the stored
+// value; a read through either a Vec or a Slice yields an independent value.
+inline llvm::Value* load_vector_element(llvm::IRBuilder<>& builder, llvm::Module& module,
+        const TypeStore& types, TypeId element, llvm::Type* result_type, llvm::Value* slot, bool take) {
+    if (types.is_vec(element) && !take) {
+        const auto clone = module.getOrInsertFunction("__taipan_vec_clone",
+            llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));
+        return builder.CreateCall(clone, {builder.CreateLoad(builder.getPtrTy(), slot)});
+    }
+    if (element != types.string()) return builder.CreateLoad(result_type, slot);
+    const auto load = module.getOrInsertFunction("__taipan_vec_load_text", llvm::FunctionType::get(
+        builder.getPtrTy(), {builder.getPtrTy(), builder.getInt32Ty()}, false));
+    auto* data = builder.CreateCall(load, {slot, builder.getInt32(take)});
+    const auto bytes = module.getOrInsertFunction("__taipan_str_bytes",
+        llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
+    auto* result = builder.CreateInsertValue(llvm::PoisonValue::get(result_type), data, {0});
+    result = builder.CreateInsertValue(result, builder.CreateCall(bytes, {data}), {1});
+    return builder.CreateInsertValue(result, builder.getTrue(), {2});
 }
 
 // Scalar operations and reductions generate ordinary LLVM code. Only checked
@@ -58,43 +91,47 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         const auto stride = module.getDataLayout().getTypeAllocSize(type(element)).getFixedValue();
         const auto create = module.getOrInsertFunction("__taipan_vec_create",
             llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty(), builder.getInt32Ty()}, false));
-        return builder.CreateCall(create, {builder.getInt64(stride), builder.getInt32(element == types.string())});
+        return builder.CreateCall(create, {builder.getInt64(stride), builder.getInt32(types.is_vec(element) ? 2 : element == types.string())});
     }
-    if (builtin == BuiltinId::VecLength) return vec_length(argument(0));
-    if (builtin == BuiltinId::VecAppend || builtin == BuiltinId::VecPop
+    if (builtin == BuiltinId::VecLength || builtin == BuiltinId::VecAppend || builtin == BuiltinId::VecPop
         || builtin == BuiltinId::VecRead || builtin == BuiltinId::VecWrite) {
         // All operands have already been evaluated. No element address is
         // retained across a call that can resize the backing allocation.
-        const auto element = types.get(argument_type(0)).parameters.front();
+        const bool indexed = builtin == BuiltinId::VecRead || builtin == BuiltinId::VecWrite;
+        const bool input = builtin == BuiltinId::VecAppend || builtin == BuiltinId::VecWrite;
+        const auto position = call.arguments.size() - input - indexed;
+        llvm::Value* handle = argument(0);
+        auto at = [&](std::size_t i) {
+            const auto index = argument_type(i);
+            return vector_slot(builder, module, types, handle, index, integer64(argument(i), index));
+        };
+        auto element = types.get(argument_type(0)).parameters.front();
+        for (std::size_t i = 1; i < position; ++i) {
+            handle = builder.CreateLoad(builder.getPtrTy(), at(i));
+            element = types.get(element).parameters.front();
+        }
+        if (builtin == BuiltinId::VecLength) return vec_length(handle);
         llvm::Value* slot;
-        if (builtin == BuiltinId::VecRead || builtin == BuiltinId::VecWrite) {
-            const auto index = argument_type(1);
-            const auto at = module.getOrInsertFunction("__taipan_vec_at", llvm::FunctionType::get(builder.getPtrTy(),
-                {builder.getPtrTy(), builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt32Ty()}, false));
-            slot = builder.CreateCall(at, {argument(0), integer64(argument(1), index),
-                builder.getInt32(types.integer_width(index)), builder.getInt32(types.integer_signed(index))});
-        } else {
+        if (indexed) slot = at(position);
+        else {
             const auto operation = module.getOrInsertFunction(
                 builtin == BuiltinId::VecAppend ? "__taipan_vec_append" : "__taipan_vec_pop",
                 llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));
-            slot = builder.CreateCall(operation, {argument(0)});
+            slot = builder.CreateCall(operation, {handle});
         }
-        if (builtin == BuiltinId::VecAppend || builtin == BuiltinId::VecWrite) {
+        if (input) {
             auto* item = argument(call.arguments.size() - 1);
+            if (types.is_vec(element)) {
+                const auto store = module.getOrInsertFunction("__taipan_vec_store_vec", llvm::FunctionType::get(
+                    builder.getVoidTy(), {builder.getPtrTy(), builder.getPtrTy()}, false));
+                return builder.CreateCall(store, {slot, item});
+            }
             if (element != types.string()) return builder.CreateStore(item, slot);
             const auto store = module.getOrInsertFunction("__taipan_vec_store_text", llvm::FunctionType::get(
                 builder.getVoidTy(), {builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()}, false));
             return builder.CreateCall(store, {slot, builder.CreateExtractValue(item, 0), builder.CreateExtractValue(item, 1)});
         }
-        if (element != types.string()) return builder.CreateLoad(type(element), slot);
-        const auto load = module.getOrInsertFunction("__taipan_vec_load_text", llvm::FunctionType::get(
-            builder.getPtrTy(), {builder.getPtrTy(), builder.getInt32Ty()}, false));
-        auto* data = builder.CreateCall(load, {slot, builder.getInt32(builtin == BuiltinId::VecPop)});
-        const auto bytes = module.getOrInsertFunction("__taipan_str_bytes",
-            llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
-        auto* result = builder.CreateInsertValue(llvm::PoisonValue::get(type(element)), data, {0});
-        result = builder.CreateInsertValue(result, builder.CreateCall(bytes, {data}), {1});
-        return builder.CreateInsertValue(result, builder.getTrue(), {2});
+        return load_vector_element(builder, module, types, element, type(element), slot, builtin == BuiltinId::VecPop);
     }
     auto truth = [&](llvm::Value* operand, TypeId source) -> llvm::Value* {
         if (types.is_integer(source)) return builder.CreateICmpNE(operand, llvm::ConstantInt::get(operand->getType(), 0));
@@ -135,18 +172,18 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         builder.SetInsertPoint(success);
     };
     switch (builtin) {
-    case BuiltinId::TaskYield: case BuiltinId::TaskSleep:
+    case BuiltinId::TaskYield: case BuiltinId::SleepMs:
     case BuiltinId::TaskWaitReadable: case BuiltinId::TaskWaitWritable:
     case BuiltinId::TaskReadByte: case BuiltinId::TaskWriteByte: {
         const char* name = nullptr;
         switch (builtin) {
         case BuiltinId::TaskYield: name = "__taipan_task_yield"; break;
-        case BuiltinId::TaskSleep: name = "__taipan_task_sleep_ms"; break;
+        case BuiltinId::SleepMs: name = "__taipan_sleep_ms"; break;
         case BuiltinId::TaskWaitReadable: name = "__taipan_task_wait_readable"; break;
         case BuiltinId::TaskWaitWritable: name = "__taipan_task_wait_writable"; break;
         case BuiltinId::TaskReadByte: name = "__taipan_task_read_byte"; break;
         case BuiltinId::TaskWriteByte: name = "__taipan_task_write_byte"; break;
-        default: llvm_unreachable("invalid task operation");
+        default: llvm_unreachable("invalid timer or task operation");
         }
         std::vector<llvm::Type*> parameters;
         std::vector<llvm::Value*> arguments;

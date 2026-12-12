@@ -14,3 +14,14 @@ def main() -> None:
     greet: auto = lambda name: words[0] + " " + name
     words = Vec[str]()
     print(greet("user"))
+
+    rows: auto = Vec[Vec[i32]]()
+    rows.append(Vec[i32]())
+    rows[0].append(10)
+    saved: auto = rows[0]
+    rows[0][0] = 20
+    rows[0].append(30)
+    view: Slice[i32] = rows[0][::-1]
+    print(view[0])
+    print(saved[0])
+    rows[0].append(40)

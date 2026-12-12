@@ -145,17 +145,30 @@ static int64_t search_window(const char *data, int64_t bytes, int64_t start, int
     return start;
 }
 
-int64_t __taipan_str_find(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop) {
+static int64_t find_text(const char *data, int64_t bytes, const char *needle, int64_t size,
+                         int64_t start, int64_t stop, int reverse) {
     size_t offset, end;
     const int64_t first = search_window(data, bytes, start, stop, &offset, &end);
     if (first < 0) return -1;
-    for (int64_t index = first;; ++index) {
-        if ((uint64_t)size <= end - offset && !memcmp(data + offset, needle, (size_t)size)) return index;
+    int64_t match = -1;
+    for (int64_t index = first; (uint64_t)size <= end - offset; ++index) {
+        if (!memcmp(data + offset, needle, (size_t)size)) {
+            if (!reverse) return index;
+            match = index;
+        }
         if (offset == end) break;
         uint32_t point;
         offset = __taipan_str_next(data, bytes, offset, &point);
     }
-    return -1;
+    return match;
+}
+
+int64_t __taipan_str_find(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop) {
+    return find_text(data, bytes, needle, size, start, stop, 0);
+}
+
+int64_t __taipan_str_rfind(const char *data, int64_t bytes, const char *needle, int64_t size, int64_t start, int64_t stop) {
+    return find_text(data, bytes, needle, size, start, stop, 1);
 }
 
 uint32_t __taipan_str_affix(const char *data, int64_t bytes, const char *affix, int64_t size,

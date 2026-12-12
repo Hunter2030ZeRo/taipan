@@ -249,6 +249,7 @@ CONCURRENT = 'from std.concurrent import Task, Executor\n\n'
 
 PROGRAM = CONCURRENT + '''import std.concurrent as io
 from std.concurrent import read_byte, write_byte
+import std.timer as clock
 @extern("C")
 def open_streams() -> None
 @extern("C")
@@ -291,7 +292,7 @@ def reader(incoming: i32, outgoing: i32, data: Buffer) -> None:
         write_byte(outgoing, u8(data.read(0)))
 
 def writer(incoming: i32, outgoing: i32) -> None:
-    io.sleep_ms(1)
+    clock.sleep_ms(1)
     for n in range(32):
         io.yield_now()
         io.wait_writable(outgoing)
@@ -838,11 +839,62 @@ def main() -> None:
     result = run(compiler, source, "--check", failure=True)
     assert b"internal compiler error" not in result.stderr, result.stderr
 
-    # Importing the module alone must not link its hosted provider.
-    source.write_text(CONCURRENT + 'def main() -> None:\n    return\n')
+    # Both zero-delay yield and timed suspension must run the other ready
+    # callback before resuming. This also exercises mixed std namespaces.
+    source.write_text('''import std.concurrent, std.timer
+from std.concurrent import Task, Executor
+
+def pause(delay: i64) -> None:
+    print(1)
+    std.timer.sleep_ms(delay)
+    print(3)
+
+def mark() -> None:
+    print(2)
+
+def main() -> None:
+    local: auto = Executor(mode="local")
+    for delay in range(2):
+        first: auto = Task(pause, delay, executor=local)
+        second: auto = Task(mark, executor=local)
+        first.join()
+        second.join()
+''')
+    for lto in ("off", "thin"):
+        run(compiler, source, "--lto", lto, "-o", binary)
+        assert run(binary).stdout == b"1\n2\n3\n" * 2
+
+    # A timer on its own must not pull in the hosted executor or its stacks.
+    source.write_text('''from std.timer import sleep_ms as wait
+def main() -> None:
+    wait(0)
+    wait(1)
+''')
+    for lto in ("off", "thin"):
+        run(compiler, source, "--lto", lto, "-o", binary)
+        run(binary)
+        symbols = run("nm", binary).stdout
+        assert b"__taipan_sleep_ms" in symbols and b"clock_nanosleep" in symbols, symbols
+        for unused in (b"__taipan_task_", b"__taipan_executor_", b"swapcontext", b"pthread_create"):
+            assert unused not in symbols, symbols
+
+    for delay, message in ((-1, "negative sleep_ms duration"), (9223372036854775807, "duration is too large")):
+        source.write_text(f'''from std.timer import sleep_ms
+def pause(delay: i64) -> None:
+    sleep_ms(delay)
+
+def main() -> None:
+    pause({delay})
+''')
+        run(compiler, source, "-o", binary)
+        run(binary, failure=True, contains=message, timeout=5)
+
+    # Importing the modules alone must not link their hosted providers.
+    source.write_text(CONCURRENT + 'import std.timer\ndef main() -> None:\n    return\n')
     run(compiler, source, "-o", binary)
     symbols = run("nm", binary).stdout
     assert b"__taipan_task_" not in symbols and b"__taipan_executor_" not in symbols, symbols
+    assert b"__taipan_sleep_ms" not in symbols, symbols
     dependencies = run("readelf", "-d", binary).stdout
     assert b"libpthread" not in dependencies and b"libicu" not in dependencies, dependencies
 

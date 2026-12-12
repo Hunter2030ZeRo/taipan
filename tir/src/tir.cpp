@@ -216,7 +216,21 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         receiver = emit_value(TirRead{places.at(info.parameters.front().symbol)}, info.parameters.front().type, span);
       function.blocks.at(current->value).terminator = TirReturn{value, receiver};
     };
-    std::function<ValueId(AstExprId)> expression = [&](AstExprId id) {
+    std::function<ValueId(AstExprId)> expression;
+    // Keep a single managed root and the indices, never an interior pointer
+    // across argument evaluation. A row escaping this path is a value read.
+    auto vector_path = [&](AstExprId object) {
+      std::vector<AstExprId> indices;
+      while (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(object).kind)) {
+        if (!tir.types.is_vec(semantics.expressions.at(index->object).type)) break;
+        indices.push_back(index->index);
+        object = index->object;
+      }
+      std::vector<ValueId> path{expression(object)};
+      for (auto it = indices.rbegin(); it != indices.rend(); ++it) path.push_back(expression(*it));
+      return path;
+    };
+    expression = [&](AstExprId id) {
       const auto &expr = ast.expr(id);
       const auto &resolved = semantics.expressions.at(id);
       auto finish = [&](ValueId result) {
@@ -296,19 +310,35 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         for (const auto value : array->elements) elements.push_back(expression(value));
         kind = TirArray{std::move(elements)};
       } else if (const auto* value = std::get_if<AstIndexExpr>(&expr.kind)) {
-        const auto object = expression(value->object), index = expression(value->index);
-        if (tir.types.get(function.values.at(object.value).type).kind == TypeKind::Slice) kind = TirSliceIndex{object, index};
-        else if (tir.types.get(function.values.at(object.value).type).kind == TypeKind::Array) kind = TirArrayIndex{object, index};
-        else if (tir.types.is_vec(function.values.at(object.value).type)) kind = TirBuiltinCall{BuiltinId::VecRead, {object, index}};
-        else kind = TirBuiltinCall{BuiltinId::StringIndex, {object, index}};
+        const auto source_type = semantics.expressions.at(value->object).type;
+        if (tir.types.is_vec(source_type)) kind = TirBuiltinCall{BuiltinId::VecRead, vector_path(id)};
+        else {
+          const auto object = expression(value->object), index = expression(value->index);
+          if (tir.types.get(source_type).kind == TypeKind::Slice) kind = TirSliceIndex{object, index};
+          else if (tir.types.get(source_type).kind == TypeKind::Array) kind = TirArrayIndex{object, index};
+          else kind = TirBuiltinCall{BuiltinId::StringIndex, {object, index}};
+        }
       }
       else if (const auto* value = std::get_if<AstSliceExpr>(&expr.kind)) {
         if (tir.types.get(resolved.type).kind == TypeKind::Slice) {
-          const auto object = expression(value->object);
+          auto path = tir.types.is_vec(semantics.expressions.at(value->object).type)
+              ? vector_path(value->object) : std::vector<ValueId>{expression(value->object)};
+          const auto object = path.front();
+          path.erase(path.begin());
           const auto start = value->start ? std::optional{expression(*value->start)} : std::nullopt;
           const auto stop = value->stop ? std::optional{expression(*value->stop)} : std::nullopt;
           const auto step = value->step ? std::optional{expression(*value->step)} : std::nullopt;
-          kind = TirSlice{object, start, stop, step};
+          const auto source_type = function.values.at(object.value).type;
+          if (tir.types.is_vec(source_type)) {
+            // A view can survive rebinding or a temporary owner's cleanup.
+            // Retain the handle only after evaluating all bounds: in a loop a
+            // bound can still read the previous view backed by this slot.
+            const PlaceId slot{static_cast<std::uint32_t>(function.places.size())};
+            function.places.push_back({SymbolId{next_symbol++}, source_type, {}, expr.span});
+            scopes.front().places.push_back(slot);
+            function.blocks.at(current->value).instructions.push_back(TirAssign{slot, object, expr.span});
+          }
+          kind = TirSlice{object, start, stop, step, std::move(path)};
         } else {
           std::vector<ValueId> arguments{expression(value->object)};
           std::int64_t flags = 0;
@@ -372,9 +402,14 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       } else if (const auto *value = std::get_if<AstCallExpr>(&expr.kind)) {
         const auto &callee = semantics.expressions.at(value->callee);
         std::vector<ValueId> arguments;
-        if (callee.receiver_call)
-          arguments.push_back(expression(std::get<AstMemberExpr>(ast.expr(value->callee).kind).object));
-        for (const auto argument : value->arguments)
+        if (callee.receiver_call) {
+          const auto object = std::get<AstMemberExpr>(ast.expr(value->callee).kind).object;
+          if (callee.builtin == BuiltinId::VecAppend || callee.builtin == BuiltinId::VecPop)
+            arguments = vector_path(object);
+          else arguments.push_back(expression(object));
+        }
+        if (callee.builtin == BuiltinId::VecLength) arguments = vector_path(value->arguments.at(0));
+        else for (const auto argument : value->arguments)
           arguments.push_back(expression(argument));
         if (callee.constructor)
           kind = TirConstruct{std::move(arguments), semantics.constructors.at(id).fields};
@@ -438,8 +473,9 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
           auto value = expression(assign->value);
           if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(assign->target).kind);
               index && tir.types.is_vec(semantics.expressions.at(index->object).type)) {
-            const auto vec = expression(index->object), position = expression(index->index);
-            emit_value(TirBuiltinCall{BuiltinId::VecWrite, {vec, position, value}}, tir.types.void_type(), stmt.span);
+            auto path = vector_path(assign->target);
+            path.push_back(value);
+            emit_value(TirBuiltinCall{BuiltinId::VecWrite, std::move(path)}, tir.types.void_type(), stmt.span);
             end_scope();
             continue;
           }
@@ -700,6 +736,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
                               "non-None function falls through in TIR lowering",
                               source.span);
       return_value({}, source.span);
+      cleanup_to(0);
     }
     tir.functions.push_back(std::move(function));
   }

@@ -72,8 +72,107 @@ def audit() -> None:
     text = Vec[str]()
     assert(old == "가\0b")
 
+def head_slice(xs: Slice[i32]) -> Slice[i32]:
+    return xs[::2]
+
+@no_alloc
+def width(rows: Vec[Vec[i32]]) -> i64:
+    return len(rows[0]) + len(rows[0][::-1])
+
+def rewrite(rows: Vec[Vec[i32]]) -> None:
+    rows[-1].append(8)
+    rows[0][0] = 71
+
+def matrix() -> None:
+    v: auto = Vec[i32]()
+    v.append(3)
+    rows: Vec[Vec[i32]] = Vec[Vec[i32]]()
+    rows.append(v)
+    v.append(4)
+    rows.append(v)
+    executor: auto = Executor(mode="local")
+    check: auto = Task(width, rows, executor=executor)
+    assert(check.join() == 2)
+    rewrite(rows)
+    selected: auto = rows[1][::-1]
+    assert(len(selected) == 3 and selected[0] == 8)
+    assert(rows[0][0] == 71)
+    assert(len(rows[0]) == 1)
+    assert(rows[-1].pop() == 8)
+    assert(rows[1][1] == 4)
+    old: auto = rows[0]
+    rows[0] = rows[1]
+    assert(old[0] == 71)
+    rows[0].append(9)
+    assert(len(rows[1]) == 2)
+    back: Slice[Vec[i32]] = rows[::-1]
+    rows = Vec[Vec[i32]]()
+    assert(back[1][-1] == 9)
+    count: i32 = 0
+    for row in back:
+        count = count + row[-1]
+    assert(count == 13)
+    rows.append(back[0])
+    taken: auto = rows.pop()
+    assert(len(rows) == 0)
+    taken.append(5)
+    assert(taken[2] == 5)
+    assert(len(back[0]) == 2)
+    assert(sum(back[1][::-1]) == 16)
+    cube: auto = Vec[Vec[Vec[i32]]]()
+    cube.append(Vec[Vec[i32]]())
+    cube[0].append(taken)
+    cube[0][0][1] = 60
+    assert(cube[0][0].pop() == 5)
+    assert(cube.pop()[0][-1] == 60)
+    assert(taken[1] == 4)
+
+def views() -> None:
+    source: auto = make()
+    view: Slice[i32] = head_slice(source[-2:1:-3])
+    assert(len(view) == 50)
+    assert(view[0] == 298 and view[-1] == 4)
+    source.append(999)
+    assert(len(source[1:0]) == 0)
+    temporary: auto = make()[10:20:3]
+    assert(sum(temporary) == 58)
+    other: auto = source[:]
+    if len(source) > 1:
+        inner: auto = make()
+        other = inner[3:10]
+    assert(sum(other) == 42)
+    assert(len(Vec[i32]()[::-1]) == 0)
+    pieces: Vec[str] = "가\0나,다,라".split(",")
+    words: Slice[str] = pieces[::-1]
+    pieces = Vec[str]()
+    assert("|".join(words) == "라|다|가\0나")
+    assert(",".join(words[::-2]) == "가\0나,라")
+    assert("".join(words[:0]) == "")
+    assert(words[0] == "라" and words[-1] == "가\0나")
+    grid: auto = Vec[Vec[str]]()
+    grid.append("one two".split())
+    grid[0][0] = words[-1]
+    grid[0].append("three")
+    snapshot: auto = grid[0]
+    grid[0][0] = "x"
+    assert("-".join(snapshot) == "가\0나-two-three")
+    assert("".join(grid.pop()) == "xtwothree")
+    for i in range(15):
+        line: auto = make()[i:i + 2]
+        assert(line[0] == i32(i))
+
+def bounds() -> None:
+    view: auto = "ab c".split()
+    s: auto = view[:]
+    for i in range(4):
+        s = "ab c".split()[len(s[0]) - 2:]
+        assert(s[1] == "c")
+
 def main() -> None:
     for n in range(10):
         audit()
+        matrix()
+        views()
     capture()
+    bounds()
     print("ok")

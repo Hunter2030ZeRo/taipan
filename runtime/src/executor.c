@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "taipan/executor.h"
 #include "taipan/task.h"
+#include "timer_internal.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -299,18 +300,11 @@ void __taipan_task_yield(uint64_t offset) {
     leave_local(frame);
 }
 
-void __taipan_task_sleep_ms(int64_t delay, uint64_t offset) {
-    if (delay < 0) executor_error("negative sleep_ms duration", offset);
-    if (!delay) { __taipan_task_yield(offset); return; }
-    const uint64_t now = monotonic_ns(offset);
-    if ((uint64_t)delay > (UINT64_MAX - now - 1) / 1000000)
-        executor_error("sleep_ms duration is too large", offset);
-    const uint64_t deadline = now + (uint64_t)delay * 1000000;
-    if (active_frame()) { park_local(-1, 0, deadline, offset); return; }
-    const struct timespec until = {(time_t)(deadline / 1000000000), (long)(deadline % 1000000000)};
-    int status;
-    do { status = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL); } while (status == EINTR);
-    if (status) executor_error("sleep_ms failed", offset);
+int __taipan_try_local_sleep_until(uint64_t deadline, uint64_t offset) {
+    if (!active_frame()) return 0;
+    if (!deadline) __taipan_task_yield(offset);
+    else park_local(-1, 0, deadline, offset);
+    return 1;
 }
 
 static void wait_descriptor(int fd, short events, uint64_t offset) {

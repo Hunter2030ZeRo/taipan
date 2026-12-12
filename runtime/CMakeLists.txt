@@ -1,5 +1,6 @@
 add_library(taipan_runtime STATIC
     src/executor.c
+    src/timer.c
     src/task.c
     src/builtins.c
     src/parse_numbers.c
@@ -11,6 +12,7 @@ add_library(taipan_runtime STATIC
     src/test.c
     src/strings.c
     src/strings_unicode.c
+    src/strings_split.c
     src/integer.c
     src/array.c
     src/slice.c

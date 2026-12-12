@@ -42,14 +42,14 @@ namespaces for `.tp` files, rather than a package runtime.
 
 ## Standard modules
 
-`std.concurrent` exports `Task` and `Executor`. Its declarations live in
-[`std/concurrent.hpp`](../std/concurrent.hpp) and are compiled into the
-Stage 0 frontend. The resolver binds this exact namespace before searching
-for source files. Importing it needs no module search path or runtime
-provider. Creating an executor or task still requires a supported provider.
+[`std.concurrent`](../std/concurrent.hpp) exports `Task`, `Executor`, yield and I/O helpers.
+[`std.timer`](../std/timer.hpp) exports `sleep_ms`. The Stage 0 frontend binds
+both namespaces before searching for source files. Importing them needs no
+module search path. Execution requires the corresponding runtime support.
 
 ```python
 from std.concurrent import Task, Executor
+from std.timer import sleep_ms
 ```
 
 Module aliases, qualified imports and renamed members use the same resolution

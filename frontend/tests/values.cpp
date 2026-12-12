@@ -44,6 +44,11 @@ int main() {
             require(info.type == expected, "wrong str or float inference");
         }
         require(model.functions.back().parameters.front().access == AccessMode::Let, "str parameter is not read-only");
+        (void)analyze_source(
+            "def parts(s: str) -> Vec[str]:\n    return s.split(maxsplit=1, sep=\":\")\n"
+            "def last(s: str) -> i64:\n    return s.rfind(\"x\", -5)\n"
+            "def join(s: str) -> str:\n    return \" \".join(s.rsplit(None, 1))\n"
+            "def lines(s: str) -> Vec[str]:\n    return s.splitlines(keepends=True)\n");
         const auto formatted = format_source("def f()->None:\n  x:f32=.5e-2\n  s:auto=\"가\"\n  print(s[-1::-2])\n");
         require(formatted.find("s[-1::-2]") != std::string::npos && format_source(formatted) == formatted, "slice formatting changed meaning");
         (void)analyze_source("def f() -> f32:\n    return 1.\n");
@@ -70,6 +75,15 @@ int main() {
         reject("def f() -> None:\n    print(\"a\".lstrip(False))\n", "expected str");
         reject("def f() -> None:\n    print(\"a\".rstrip(\"a\", \"b\"))\n", "zero or one");
         reject("def f() -> None:\n    print(\"a\".replace(\"a\"))\n", "two or three");
+        reject("def f() -> None:\n    print(\"a\".rfind())\n", "one to three");
+        reject("def f() -> None:\n    x: auto = \"a\".split(\"\")\n", "empty separator");
+        reject("def f() -> None:\n    x: auto = \"a\".split(\" \", 1, 2)\n", "up to two");
+        reject("def f() -> None:\n    x: auto = \"a\".split(False)\n", "expected str");
+        reject("def f() -> None:\n    x: auto = \"a\".rsplit(None, True)\n", "expected i64");
+        reject("def f() -> None:\n    x: auto = \"a\".split(\"x\", sep=\"y\")\n", "repeated");
+        reject("def f() -> None:\n    x: auto = \"a\".split(maxsplit=2, \"x\")\n", "positional");
+        reject("def f() -> None:\n    x: auto = \"a\".splitlines(\"x\")\n", "expected bool");
+        reject("def f() -> None:\n    x: auto = \"a\".join(Vec[i32]())\n", "expected Vec[str]");
         reject("def f() -> None:\n    print(\"a\".unknown())\n", "unknown str method");
         reject("def __taipan_str_free(x: i64) -> None:\n    return\ndef f() -> str:\n    return \"a\"\n", "runtime symbol conflicts");
         reject(std::string("def f() -> None:\n    s: str = \"") + char(0xff) + "\"\n", "valid UTF-8");

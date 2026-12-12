@@ -22,9 +22,10 @@ enum class SymbolKind {
 enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, BufferRead, BufferWrite, BufferLength,
   VecCreate, VecAppend, VecPop, VecRead, VecWrite, VecLength,
   Float32, Float64, IntegerConvert, CharConvert, StringFromChar, Length, StringConcat, StringRepeat, StringIndex, StringSlice,
-  StringFind, StringCount, StringStartsWith, StringEndsWith, StringRemovePrefix, StringRemoveSuffix,
+  StringSplit, StringRSplit, StringSplitLines, StringJoin,
+  StringFind, StringRFind, StringCount, StringStartsWith, StringEndsWith, StringRemovePrefix, StringRemoveSuffix,
   StringReplace, StringStrip, StringLStrip, StringRStrip, StringUpper, StringLower,
-  TaskYield, TaskSleep, TaskWaitReadable, TaskWaitWritable, TaskReadByte, TaskWriteByte,
+  TaskYield, SleepMs, TaskWaitReadable, TaskWaitWritable, TaskReadByte, TaskWriteByte,
   Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr };
 
 inline bool writes_storage(BuiltinId op) {
@@ -37,7 +38,7 @@ inline std::optional<BuiltinId> find_builtin(std::string_view name) {
     return BuiltinId::Print;
   if (name == "assert") return BuiltinId::Assert;
   if (name == "std.concurrent::yield_now") return BuiltinId::TaskYield;
-  if (name == "std.concurrent::sleep_ms") return BuiltinId::TaskSleep;
+  if (name == "std.timer::sleep_ms") return BuiltinId::SleepMs;
   if (name == "std.concurrent::wait_readable") return BuiltinId::TaskWaitReadable;
   if (name == "std.concurrent::wait_writable") return BuiltinId::TaskWaitWritable;
   if (name == "std.concurrent::read_byte") return BuiltinId::TaskReadByte;

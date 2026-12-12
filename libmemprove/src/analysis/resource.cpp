@@ -35,6 +35,7 @@ std::vector<ValueId> operands(const TirValue& value) {
         else if constexpr (std::is_same_v<T, TirArrayUpdate>) return {node.object, node.index, node.value};
         else if constexpr (std::is_same_v<T, TirSlice>) {
             std::vector<ValueId> result{node.object};
+            result.insert(result.end(), node.indices.begin(), node.indices.end());
             for (const auto part : {node.start, node.stop, node.step}) if (part) result.push_back(*part);
             return result;
         }

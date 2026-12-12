@@ -75,14 +75,16 @@ dedicated-thread executors can share
 Buffer, Vec and str payloads in read-only arguments, including nested plain structs.
 The [local executor](docs/executors.md#cooperative-local-io) switches tasks on
 explicit yields, timers and supported descriptor waits on one OS thread.
-See [local-io.tp](examples/local-io.tp).
+Import `sleep_ms` from `std.timer` with or without an executor. See [local-io.tp](examples/local-io.tp).
 
 `int(text, base=...)` and `float(text)` parse numeric strings with Python-style
 signs, whitespace, separators and Unicode decimal digits. Integer parsing stays
 within checked `i64`; float text parsing uses the hosted C numeric locale.
 
 [`Vec[T]`](examples/vectors.tp) supports checked indexing, element replacement,
-iteration, `append` and `pop`. `usize` and `isize` are distinct pointer-width
+iteration, `append`, `pop`, nested vectors and borrowed `Slice[T]` views.
+[Python-style string methods](examples/strings.tp) include `split`, `rsplit`,
+`splitlines`, `join` and `rfind`. `usize` and `isize` are distinct pointer-width
 integers on the supported 64-bit targets. `len` still returns `i64`.
 
 Fixed-length `Array[T, N]` values support literals, checked negative indices,

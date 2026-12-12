@@ -80,7 +80,12 @@ struct TirLoad { ValueId pointer; };
 struct TirArray { std::vector<ValueId> elements; };
 struct TirArrayIndex { ValueId object, index; };
 struct TirArrayUpdate { ValueId object, index, value; };
-struct TirSlice { ValueId object; std::optional<ValueId> start, stop, step; };
+struct TirSlice {
+  ValueId object;
+  std::optional<ValueId> start, stop, step;
+  // Keep the outer Vec as the lifetime root when slicing a nested row.
+  std::vector<ValueId> indices{};
+};
 struct TirSliceIndex { ValueId object, index; };
 using TirValueKind = std::variant<TirInteger, TirChar, TirStringLiteral, TirFloat, TirNegate, TirBitNot, TirBool,
                                   TirRead, TirBinary, TirCall, TirExecutorCreate, TirTaskCreate, TirTaskJoin, TirBuiltinCall,
@@ -92,6 +97,17 @@ struct TirValue {
   TypeId type;
   Span span;
 };
+// Indexed reads detach a child vector and pop transfers it. Neither result
+// borrows the container. Only operations returning Vec acquire a new root.
+inline bool acquires_vector(const TypeStore& types, const TirValue& value) {
+  if (!types.is_vec(value.type)) return false;
+  if (std::holds_alternative<TirSliceIndex>(value.kind)) return true;
+  const auto* call = std::get_if<TirBuiltinCall>(&value.kind);
+  if (!call) return false;
+  const auto op = call->builtin;
+  return op == BuiltinId::VecCreate || op == BuiltinId::VecRead || op == BuiltinId::VecPop
+      || op == BuiltinId::StringSplit || op == BuiltinId::StringRSplit || op == BuiltinId::StringSplitLines;
+}
 struct TirPlace {
   SymbolId symbol;
   TypeId type;

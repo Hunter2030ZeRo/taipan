@@ -1,0 +1,11 @@
+def main() -> None:
+    words: Vec[str] = "  Taipan  makes\ttools  ".split()
+    words.append("simple")
+    print(" ".join(words))
+
+    path: auto = "src/lexer.test.tp"
+    print(path.rsplit(".", maxsplit=1)[0])
+    print(path.rfind("/"))
+
+    for line in "first\r\nsecond\n".splitlines():
+        print(line)

@@ -61,6 +61,7 @@ def submit() -> i32:
         if (queued.semantics.task_joins.size() != 1) throw std::runtime_error("lost imported module's Task.join()");
         reject(jobs, "import jobs\ndef f() -> None:\n    pool: auto = Executor(mode=\"local\")\n", "std.concurrent");
         reject(jobs, "import std.concurrent as jobs\nimport jobs.extra\n", "cannot extend standard module");
+        reject(jobs, "import std.timer as jobs\nimport jobs.extra\n", "cannot extend standard module");
         jobs.text["jobs"] = "def f() -> None:\n    pool: auto = Executor(mode=\"local\")\n";
         reject(jobs, "from std.concurrent import Executor\nimport jobs\n", "std.concurrent", "/memory/jobs.tp");
         Files cycle{{{"a", "import b\n"}, {"b", "import a\n"}}};

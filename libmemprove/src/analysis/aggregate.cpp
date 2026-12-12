@@ -68,7 +68,7 @@ struct Shapes {
         if (const auto found = cache.find(id); found != cache.end()) return found->second;
         auto& result = cache[id];
         const auto& type = types.get(id);
-        if (types.is_storage(id) || type.resource || type.kind == TypeKind::Pointer) result.emplace(Path{}, id);
+        if (types.is_storage(id) || type.resource || type.kind == TypeKind::Pointer || type.kind == TypeKind::Slice) result.emplace(Path{}, id);
         else if (type.kind == TypeKind::Struct)
             for (std::uint32_t i = 0; i < type.parameters.size(); ++i)
                 for (const auto& [path, kind] : get(type.parameters[i])) result.emplace(prepend(i, path), kind);
@@ -168,7 +168,9 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
         std::vector<std::size_t> roots;
         if (const auto* read = std::get_if<TirRead>(&value.kind)) {
             if (const auto found = carrier(flow, false, read->place.value, path)) roots.push_back(*found);
-        } else if (const auto* projection = std::get_if<TirField>(&value.kind))
+        } else if (const auto* slice = std::get_if<TirSlice>(&value.kind))
+            roots = source(slice->object, {});
+        else if (const auto* projection = std::get_if<TirField>(&value.kind))
             roots = source(projection->object, tir.types.get(function.values[projection->object.value].type).resource ? Path{} : prepend(projection->index, path));
         else if (const auto* update = std::get_if<TirUpdateField>(&value.kind))
             roots = prefix(path, update->index) ? source(update->value, Path(path.begin() + 1, path.end())) : source(update->object, path);
@@ -277,6 +279,9 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                     data = state.values[read->place.value];
                     if (tir.types.get(value.type).kind == TypeKind::Pointer) owners = state.owners[read->place.value];
                     else for (const auto& [path, kind] : shapes.get(value.type)) { (void)kind; owners[path].insert({read->place.value, path}); }
+                } else if (const auto* view = std::get_if<TirSlice>(&value.kind)) {
+                    data = result.values[view->object.value];
+                    owners = result.owners[view->object.value];
                 } else if (const auto* projection = std::get_if<TirField>(&value.kind)) {
                     if (tir.types.get(function.values[projection->object.value].type).resource) {
                         if (tir.types.get(value.type).kind == TypeKind::Pointer) { data = result.values[projection->object.value]; owners = result.owners[projection->object.value]; }
@@ -406,6 +411,8 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
             const auto& value = function.values[id.value];
             auto needed = std::move(live.values[id.value]); live.values[id.value].clear();
             if (const auto* read = std::get_if<TirRead>(&value.kind)) merge(live.places[read->place.value], needed);
+            else if (const auto* view = std::get_if<TirSlice>(&value.kind)) all(view->object);
+            else if (const auto* index = std::get_if<TirSliceIndex>(&value.kind)) all(index->object);
             else if (const auto* projection = std::get_if<TirField>(&value.kind)) {
                 if (tir.types.get(function.values[projection->object.value].type).resource) live.values[projection->object.value].insert(Path{});
                 else for (const auto& path : needed) live.values[projection->object.value].insert(prepend(projection->index, path));

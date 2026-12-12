@@ -6,6 +6,18 @@
 namespace taipan {
 
 void Semantic::buffer_access() {
+    // Direct indexed mutations belong to the outer handle. A row read as a
+    // standalone value, in contrast, is independent of its source.
+    auto vector_root = [&](AstExprId object) {
+        while (const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(object).kind)) {
+            const auto source = model_.expressions.at(index->object).type;
+            if (model_.types.get(source).kind == TypeKind::Slice)
+                throw DiagnosticError(DiagnosticKind::Semantic, "Slice is read-only; cannot mutate a nested element", ast_.expr(object).span);
+            if (!model_.types.is_vec(source)) break;
+            object = index->object;
+        }
+        return field_place(object);
+    };
     std::vector<std::vector<AstExprId>> calls(model_.functions.size());
     for (auto& function : model_.functions) {
         for (auto& parameter : function.parameters)
@@ -45,7 +57,7 @@ void Semantic::buffer_access() {
                     expression(assign->value);
                     const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(assign->target).kind);
                     if (index && model_.types.is_vec(model_.expressions.at(index->object).type)) {
-                        if (const auto place = field_place(index->object))
+                        if (const auto place = vector_root(index->object))
                             for (auto& parameter : function.parameters)
                                 if (parameter.symbol == place->root) parameter.access = AccessMode::InOut;
                     }
@@ -80,7 +92,13 @@ void Semantic::buffer_access() {
                 const bool writes = callee.builtin && writes_storage(*callee.builtin) ? i == 0
                     : callee.function && model_.functions.at(callee.function->value).parameters.at(i).access == AccessMode::InOut;
                 if (!writes) continue;
-                const auto place = field_place(arguments[i]);
+                if (callee.function && model_.types.is_vec(model_.expressions.at(arguments[i]).type)
+                    && std::holds_alternative<AstIndexExpr>(ast_.expr(arguments[i]).kind))
+                    throw DiagnosticError(DiagnosticKind::Semantic,
+                        "mutating a detached row argument would discard the change; bind the row and store it back explicitly",
+                        ast_.expr(arguments[i]).span);
+                const auto place = callee.builtin && model_.types.is_vec(model_.expressions.at(arguments[i]).type)
+                    ? vector_root(arguments[i]) : field_place(arguments[i]);
                 if (!place) continue;
                 for (auto& parameter : function.parameters)
                     if (model_.types.is_resource(parameter.type) && parameter.symbol == place->root && parameter.access != AccessMode::InOut) {

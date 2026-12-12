@@ -15,7 +15,7 @@ struct with the same name retains the existing precedence over a builtin.
 | `sum(values)` | Numeric `Array` or `Slice` | Element type, starting at zero |
 | `sum(values, start)` / `sum(values, start=...)` | Same sequence, `start` of its element type | Element type |
 | `all(values)`, `any(values)` | Numeric/bool/char `Array` or `Slice` | `bool` |
-| `len(value)` | `str`, `Array`, `Slice`, `Buffer` | `i64` |
+| `len(value)` | `str`, `Array`, `Slice`, `Vec`, `Buffer` | `i64` |
 
 ```taipan
 def main() -> None:
@@ -55,7 +55,7 @@ empty extrema and heterogeneous comparisons are not implemented.
 | Call | Accepted values | Result |
 | --- | --- | --- |
 | `bool()` | No argument | `False` |
-| `bool(x)` | Number, bool, char, `None`, str, Array, Slice, Buffer | Truth value |
+| `bool(x)` | Number, bool, char, `None`, str, Array, Slice, Vec, Buffer | Truth value |
 | `int()` | No argument | `i64` zero |
 | `int(x)` | Number, bool, char, str | Checked `i64` conversion |
 | `int(text, base)` / `int(text, base=...)` | str and integer radix | Checked `i64` parsing |
@@ -91,6 +91,19 @@ type. The valid range is 0 through 1114111, excluding surrogate code points
 Python can represent isolated surrogates, so this is an intentional difference.
 NUL is allowed and remains length-delimited. `ord` counts Unicode scalars, not
 bytes or grapheme clusters; an empty or multi-scalar string fails.
+
+## Splitting, joining and searching strings
+
+[Example](../examples/strings.tp) and [native tests](../tests/native-string-methods.py).
+
+- `split(sep=None, maxsplit=-1)` and `rsplit` return a `Vec[str]`. With an
+  explicit separator, consecutive matches preserve empty fields. With no
+  separator, runs of Unicode whitespace separate words. Right splitting
+  chooses matches from the end and preserves the order of the fields.
+- `splitlines(keepends=False)` recognizes Unicode line boundaries and CRLF.
+- `sep.join(parts)` accepts a `Vec[str]` or a strided `Slice[str]`.
+- `rfind(sub, start, stop)` returns the last matching scalar index, or −1.
+  Both bounds are optional. The search itself requires no allocation.
 
 ## Parsing numeric strings
 

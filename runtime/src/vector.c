@@ -5,12 +5,13 @@
 #include <string.h>
 #include <unistd.h>
 
-// The handle is stable even when the backing allocation moves. Element
-// addresses are consumed by the lowering immediately and never escape.
+// The handle is stable even when the backing allocation moves. A borrowed
+// data pointer is valid only while changes to the vector are excluded.
+enum { VEC_PLAIN, VEC_TEXT, VEC_NESTED };
 typedef struct {
     unsigned char *data;
     size_t length, capacity, stride;
-    int text;
+    int kind;
 } Vec;
 
 static _Noreturn void vec_error(const char *message) {
@@ -18,19 +19,22 @@ static _Noreturn void vec_error(const char *message) {
     _Exit(1);
 }
 
-void *__taipan_vec_create(uint64_t stride, int32_t text) {
+void *__taipan_vec_create(uint64_t stride, int32_t kind) {
     Vec *v = calloc(1, sizeof(*v));
     if (!v || stride > SIZE_MAX) vec_error("Taipan runtime error: Vec allocation failed\n");
-    v->stride = text ? sizeof(char *) : stride ? (size_t)stride : 1;
-    v->text = text;
+    v->stride = kind == VEC_PLAIN ? (stride ? (size_t)stride : 1) : sizeof(void *);
+    v->kind = kind;
     return v;
 }
 
 void __taipan_vec_free(void *handle) {
     Vec *v = handle;
-    if (v->text) {
+    if (v->kind == VEC_TEXT) {
         char **items = (char **)v->data;
         for (size_t i = 0; i < v->length; ++i) __taipan_str_free(items[i]);
+    } else if (v->kind == VEC_NESTED) {
+        void **items = (void **)v->data;
+        for (size_t i = 0; i < v->length; ++i) __taipan_vec_free(items[i]);
     }
     free(v->data);
     free(v);
@@ -38,6 +42,10 @@ void __taipan_vec_free(void *handle) {
 
 int64_t __taipan_vec_length(const void *handle) {
     return (int64_t)((const Vec *)handle)->length;
+}
+
+void *__taipan_vec_data(void *handle) {
+    return ((Vec *)handle)->data;
 }
 
 void *__taipan_vec_append(void *handle) {
@@ -53,7 +61,8 @@ void *__taipan_vec_append(void *handle) {
         v->capacity = next;
     }
     void *slot = v->data + v->length++ * v->stride;
-    if (v->text) *(char **)slot = NULL;
+    if (v->kind == VEC_TEXT) *(char **)slot = NULL;
+    if (v->kind == VEC_NESTED) *(void **)slot = NULL;
     return slot;
 }
 
@@ -77,6 +86,36 @@ static char *copy_text(const char *data, int64_t size) {
     return copy;
 }
 
+void *__taipan_vec_clone(const void *handle) {
+    const Vec *v = handle;
+    Vec *copy = __taipan_vec_create(v->stride, v->kind);
+    if (!v->length) return copy;
+    // The source allocation already covers length * stride bytes.
+    const size_t bytes = v->length * v->stride;
+    copy->data = malloc(bytes);
+    if (!copy->data) vec_error("Taipan runtime error: Vec allocation failed\n");
+    copy->capacity = copy->length = v->length;
+    if (v->kind == VEC_TEXT) {
+        char **src = (char **)v->data, **dst = (char **)copy->data;
+        for (size_t i = 0; i < v->length; ++i)
+            dst[i] = copy_text(src[i], __taipan_str_bytes(src[i]));
+    } else if (v->kind == VEC_NESTED) {
+        void **src = (void **)v->data, **dst = (void **)copy->data;
+        for (size_t i = 0; i < v->length; ++i) dst[i] = __taipan_vec_clone(src[i]);
+    } else {
+        memcpy(copy->data, v->data, bytes);
+    }
+    return copy;
+}
+
+void __taipan_vec_store_vec(void *slot, const void *child) {
+    void **item = slot;
+    // The replacement may be borrowed from the old element.
+    void *copy = __taipan_vec_clone(child);
+    if (*item) __taipan_vec_free(*item);
+    *item = copy;
+}
+
 void __taipan_vec_store_text(void *slot, const char *data, int64_t bytes) {
     char **item = slot;
     char *copy = copy_text(data, bytes);
@@ -88,4 +127,45 @@ char *__taipan_vec_load_text(void *slot, int32_t take) {
     char *item = *(char **)slot;
     // Pop transfers ownership. Indexed reads can outlive the vector.
     return take ? item : copy_text(item, __taipan_str_bytes(item));
+}
+
+void __taipan_vec_reverse_text(void *handle) {
+    Vec *v = handle;
+    char **items = (char **)v->data;
+    for (size_t i = 0; i < v->length / 2; ++i) {
+        const size_t j = v->length - i - 1;
+        char *tmp = items[i];
+        items[i] = items[j];
+        items[j] = tmp;
+    }
+}
+
+// Borrow the vector only for this call. Allocate once, without cloning items.
+void *__taipan_str_join(const char *sep, int64_t nsep, const void *handle) {
+    const Vec *v = handle;
+    return __taipan_str_join_slice(sep, nsep, v->data, (int64_t)v->length, 1);
+}
+
+void *__taipan_str_join_slice(const char *sep, int64_t nsep, const void *data, int64_t length, int64_t stride) {
+    char *const *items = data;
+    int64_t total = 0;
+    for (int64_t i = 0; i < length; ++i) {
+        const int64_t bytes = __taipan_str_bytes(items[i * stride]);
+        if (bytes > INT64_MAX - total || (i && nsep > INT64_MAX - total - bytes))
+            vec_error("Taipan runtime error: str size overflow\n");
+        total += bytes + (i ? nsep : 0);
+    }
+    char *result = __taipan_str_alloc(total);
+    size_t written = 0;
+    for (int64_t i = 0; i < length; ++i) {
+        if (i && nsep) {
+            memcpy(result + written, sep, (size_t)nsep);
+            written += (size_t)nsep;
+        }
+        const char *item = items[i * stride];
+        const size_t bytes = (size_t)__taipan_str_bytes(item);
+        memcpy(result + written, item, bytes);
+        written += bytes;
+    }
+    return result;
 }

@@ -4,8 +4,12 @@
 #include <unicode/uchar.h>
 #include <unicode/ustring.h>
 
+int __taipan_str_space(uint32_t point) {
+    return u_isUWhiteSpace((UChar32)point) || (point >= 0x1c && point <= 0x1f);
+}
+
 static int strip_point(uint32_t point, const char *chars, int64_t bytes, uint32_t explicit_chars) {
-    if (!explicit_chars) return u_isUWhiteSpace((UChar32)point) || (point >= 0x1c && point <= 0x1f);
+    if (!explicit_chars) return __taipan_str_space(point);
     size_t offset = 0;
     while (offset < (size_t)bytes) {
         uint32_t candidate;

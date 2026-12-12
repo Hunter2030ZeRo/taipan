@@ -16,7 +16,7 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
     if (kind == TypeKind::Vec) {
         const auto element = model_.types.get(type).parameters.front();
         enum_layout(element, state, layout_struct);
-        if (element != model_.types.string() && !model_.types.is_copy_value(element))
+        if (element != model_.types.string() && !model_.types.is_vec(element) && !model_.types.is_copy_value(element))
             throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", {});
         return;
     }

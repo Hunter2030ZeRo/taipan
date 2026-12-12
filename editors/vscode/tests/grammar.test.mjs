@@ -97,7 +97,7 @@ test("Result, prefix try and lambda use complete keyword tokens", () => {
 });
 
 test("string methods highlight only in member calls", () => {
-  for (const name of ["find", "count", "startswith", "endswith", "removeprefix", "removesuffix",
+  for (const name of ["find", "rfind", "split", "rsplit", "splitlines", "join", "count", "startswith", "endswith", "removeprefix", "removesuffix",
     "strip", "lstrip", "rstrip", "replace", "upper", "lower"]) {
     expectScope("text." + name + "()", name, "support.function.builtin.taipan");
     expectScope(name + "(text)", name, "entity.name.function.call.taipan");

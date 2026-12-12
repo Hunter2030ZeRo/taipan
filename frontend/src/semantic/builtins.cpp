@@ -9,7 +9,7 @@ namespace taipan {
 std::optional<TypeId> Semantic::builtin_type(BuiltinId builtin, std::string_view name, const AstCallExpr& call) {
     switch (builtin) {
     case BuiltinId::TaskReadByte: return model_.types.i32();
-    case BuiltinId::TaskYield: case BuiltinId::TaskSleep:
+    case BuiltinId::TaskYield: case BuiltinId::SleepMs:
     case BuiltinId::TaskWaitReadable: case BuiltinId::TaskWaitWritable: case BuiltinId::TaskWriteByte:
     case BuiltinId::Print: case BuiltinId::Assert: return model_.types.void_type();
     case BuiltinId::BufferCreate: return model_.types.buffer();
@@ -209,7 +209,7 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         return finish(type, {source}, builtin);
     }
     case BuiltinId::TaskYield:
-    case BuiltinId::TaskSleep:
+    case BuiltinId::SleepMs:
     case BuiltinId::TaskWaitReadable:
     case BuiltinId::TaskWaitWritable:
     case BuiltinId::TaskReadByte:
@@ -217,14 +217,18 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         check_runtime_symbols(expr.span);
         std::vector<TypeId> parameters;
         if (builtin != BuiltinId::TaskYield)
-            parameters.push_back(builtin == BuiltinId::TaskSleep ? model_.types.i64() : model_.types.i32());
+            parameters.push_back(builtin == BuiltinId::SleepMs ? model_.types.i64() : model_.types.i32());
         if (builtin == BuiltinId::TaskWriteByte) parameters.push_back(model_.types.u8());
-        if (call.arguments.size() != parameters.size()) fail("incorrect argument count for " + std::string(name));
+        if (call.arguments.size() != parameters.size()) {
+            const auto separator = name.rfind("::");
+            const auto member = separator == std::string_view::npos ? name : name.substr(separator + 2);
+            fail("incorrect argument count for " + std::string(member));
+        }
         for (std::size_t i = 0; i < parameters.size(); ++i) expression(call.arguments[i], parameters[i]);
         if (!parameters.empty()) {
             if (const auto amount = constant_integer(call.arguments.front()))
                 if (taipan_integer_negative(amount->bits, model_.types.integer_width(parameters.front()), 1))
-                    fail(builtin == BuiltinId::TaskSleep ? "sleep_ms duration must not be negative" : "file descriptor must not be negative");
+                    fail(builtin == BuiltinId::SleepMs ? "sleep_ms duration must not be negative" : "file descriptor must not be negative");
         }
         return finish(builtin == BuiltinId::TaskReadByte ? model_.types.i32() : model_.types.void_type(), parameters, builtin);
     }

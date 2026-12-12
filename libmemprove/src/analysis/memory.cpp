@@ -264,8 +264,16 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR array update", value.span);
                     }
                     if (const auto* slice = std::get_if<TirSlice>(&value.kind)) {
-                        const auto& source = tir.types.get(use(slice->object, value.span).type);
-                        if ((source.kind != TypeKind::Array && source.kind != TypeKind::Slice)
+                        auto container = use(slice->object, value.span).type;
+                        for (const auto index : slice->indices) {
+                            if (!tir.types.is_vec(container) || !tir.types.is_integer(use(index, value.span).type))
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec slice path", value.span);
+                            container = tir.types.get(container).parameters.front();
+                            if (!tir.types.is_vec(container))
+                                throw DiagnosticError(DiagnosticKind::Internal, "expected a nested Vec", value.span);
+                        }
+                        const auto& source = tir.types.get(container);
+                        if ((source.kind != TypeKind::Array && source.kind != TypeKind::Slice && source.kind != TypeKind::Vec)
                             || tir.types.get(value.type).kind != TypeKind::Slice
                             || source.parameters != tir.types.get(value.type).parameters)
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR slice construction", value.span);
@@ -278,6 +286,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         if (source.kind != TypeKind::Slice || !tir.types.is_integer(use(index->index, value.span).type)
                             || value.type != source.parameters.front())
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR slice index", value.span);
+                        analysis.effects.may_allocate |= tir.types.is_resource(value.type);
                     }
                     if (std::holds_alternative<TirNone>(value.kind) && value.type != tir.types.none())
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR None value", value.span);
@@ -358,7 +367,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         for (const auto argument : call->arguments) (void)use(argument, value.span);
                         switch (call->builtin) {
                         case BuiltinId::TaskYield:
-                        case BuiltinId::TaskSleep:
+                        case BuiltinId::SleepMs:
                         case BuiltinId::TaskWaitReadable:
                         case BuiltinId::TaskWaitWritable:
                         case BuiltinId::TaskReadByte:
@@ -373,6 +382,10 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::StringRepeat:
                         case BuiltinId::StringIndex:
                         case BuiltinId::StringSlice:
+                        case BuiltinId::StringSplit:
+                        case BuiltinId::StringRSplit:
+                        case BuiltinId::StringSplitLines:
+                        case BuiltinId::StringJoin:
                         case BuiltinId::StringReplace:
                         case BuiltinId::StringRemovePrefix:
                         case BuiltinId::StringRemoveSuffix:
@@ -391,9 +404,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             break;
                         case BuiltinId::VecRead:
                         case BuiltinId::VecWrite:
-                            // Reading and replacing text preserves independent string values.
-                            analysis.effects.may_allocate |= value.type == tir.types.string()
-                                || use(call->arguments.back(), value.span).type == tir.types.string();
+                            // A detached row or string owns its storage.
+                            analysis.effects.may_allocate |= tir.types.is_resource(value.type)
+                                || tir.types.is_resource(use(call->arguments.back(), value.span).type);
                             break;
                         case BuiltinId::VecLength:
                         case BuiltinId::VecPop:
@@ -401,6 +414,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::BufferWrite:
                         case BuiltinId::BufferLength:
                         case BuiltinId::Length:
+                        case BuiltinId::StringRFind:
                         case BuiltinId::StringFind:
                         case BuiltinId::StringCount:
                         case BuiltinId::StringStartsWith:

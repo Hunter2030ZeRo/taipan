@@ -21,7 +21,8 @@ with tempfile.TemporaryDirectory(prefix="hosted executor ", dir=work) as tempora
     for options in (("-O0",), ("-O2",), ("-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer")):
         run(clang, "-std=c11", "-Wall", "-Wextra", "-Werror", *options,
             "-I", root / "runtime/include", root / "tests/executor-runtime.c",
-            root / "runtime/src/executor.c", root / "runtime/src/task.c", "-pthread",
+            root / "runtime/src/executor.c", root / "runtime/src/task.c",
+            root / "runtime/src/timer.c", "-pthread",
             "-Wl,--wrap=calloc,--wrap=free,--wrap=pthread_create", "-o", binary)
         assert b"allocation cleanup passed" in run(binary).stdout
         for case in ("mode", "zero", "negative", "workers", "huge", "allocation", "threads",

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "taipan/executor.h"
+#include "taipan/runtime.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -290,7 +291,7 @@ static void wait_eof(void *context) {
 }
 
 static void close_end(void *context) {
-    __taipan_task_sleep_ms(1, 83);
+    __taipan_sleep_ms(1, 83);
     assert(!close(*(int *)context));
 }
 
@@ -345,7 +346,7 @@ static void bad_io(void *context) {
         assert(!close(fds[0]));
         __taipan_task_wait_readable(fds[0], 88);
     }
-    if (!strcmp(name, "delay")) __taipan_task_sleep_ms(-1, 88);
+    if (!strcmp(name, "delay")) __taipan_sleep_ms(-1, 88);
     abort();
 }
 
@@ -388,6 +389,12 @@ static void run_failure(const char *name) {
 
 int main(int argc, char **argv) {
     if (argc > 1) run_failure(argv[1]);
+    /* Outside a local callback even a linked executor must sleep the caller. */
+    struct timespec before, after;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &before));
+    __taipan_sleep_ms(2, 83);
+    assert(!clock_gettime(CLOCK_MONOTONIC, &after));
+    assert((after.tv_sec - before.tv_sec) * 1000000000LL + after.tv_nsec - before.tv_nsec >= 2000000);
     local_test();
     local_io_test();
     parallel_test(TAIPAN_EXECUTOR_POOL, 4, 32);

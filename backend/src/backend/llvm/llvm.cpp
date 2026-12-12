@@ -797,6 +797,20 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         data = builder.CreateInBoundsGEP(source->getType(), storage, {builder.getInt64(0), builder.getInt64(0)});
                         length = builder.getInt64(*tir.types.get(source_type).array_length);
                         stride = builder.getInt64(1);
+                    } else if (tir.types.is_vec(source_type)) {
+                        for (const auto index : slice->indices) {
+                            const auto index_type = function.values[index.value].type;
+                            auto* bits = integer64(definition(index, value.span), index_type);
+                            auto* slot = vector_slot(builder, module, tir.types, source, index_type, bits);
+                            source = builder.CreateLoad(builder.getPtrTy(), slot);
+                        }
+                        const auto storage = module.getOrInsertFunction("__taipan_vec_data",
+                            llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));
+                        const auto size = module.getOrInsertFunction("__taipan_vec_length",
+                            llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
+                        data = builder.CreateCall(storage, {source});
+                        length = builder.CreateCall(size, {source});
+                        stride = builder.getInt64(1);
                     } else {
                         data = builder.CreateExtractValue(source, {0});
                         length = builder.CreateExtractValue(source, {1});
@@ -816,7 +830,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     auto* count = builder.CreateExtractValue(normalized, {1});
                     auto* step = builder.CreateExtractValue(normalized, {2});
                     const auto element = tir.types.get(value.type).parameters.front();
-                    auto* pointer = builder.CreateInBoundsGEP(type(element), data, builder.CreateMul(start, stride));
+                    auto* storage_type = element == tir.types.string() ? builder.getPtrTy() : type(element);
+                    auto* pointer = builder.CreateGEP(storage_type, data, builder.CreateMul(start, stride));
                     emitted = llvm::UndefValue::get(slice_type);
                     emitted = builder.CreateInsertValue(emitted, pointer, {0});
                     emitted = builder.CreateInsertValue(emitted, count, {1});
@@ -830,8 +845,9 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     auto* position = builder.CreateCall(runtime, {operand, builder.getInt32(tir.types.integer_width(index_type)), builder.getInt32(tir.types.integer_signed(index_type)),
                         builder.CreateExtractValue(source, {1}), builder.getInt64(value.span.start)});
                     auto* offset = builder.CreateMul(position, builder.CreateExtractValue(source, {2}));
-                    auto* pointer = builder.CreateInBoundsGEP(type(value.type), builder.CreateExtractValue(source, {0}), offset);
-                    emitted = builder.CreateLoad(type(value.type), pointer);
+                    auto* storage_type = value.type == tir.types.string() ? builder.getPtrTy() : type(value.type);
+                    auto* pointer = builder.CreateInBoundsGEP(storage_type, builder.CreateExtractValue(source, {0}), offset);
+                    emitted = load_vector_element(builder, module, tir.types, value.type, type(value.type), pointer, false);
                 } else if (const auto* integer = std::get_if<TirInteger>(&value.kind)) {
                     if (tir.types.is_float(value.type)) {
                         llvm::APFloat number(value.type == tir.types.f32() ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble());
@@ -1011,7 +1027,12 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         auto ids = builtin->arguments;
                         if (builtin->builtin == BuiltinId::StringRepeat && function.values.at(ids.at(0).value).type != tir.types.string()) std::swap(ids[0], ids[1]);
                         std::vector<llvm::Value*> arguments;
+                        const bool split = builtin->builtin == BuiltinId::StringSplit || builtin->builtin == BuiltinId::StringRSplit;
+                        // TIR evaluated keyword arguments in source order. Marshal sep and maxsplit in ABI order.
+                        if (split && ids.size() == 3 && function.values.at(ids[1].value).type == tir.types.i64())
+                            std::swap(ids[1], ids[2]);
                         for (const auto argument : ids) {
+                            if (split && function.values.at(argument.value).type == tir.types.none()) continue;
                             auto* operand = definition(argument, value.span);
                             if (function.values.at(argument.value).type == tir.types.string()) {
                                 arguments.push_back(builder.CreateExtractValue(operand, {0}));
@@ -1025,6 +1046,29 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         case BuiltinId::StringRepeat: name = "__taipan_str_repeat"; break;
                         case BuiltinId::StringIndex: name = "__taipan_str_index"; break;
                         case BuiltinId::StringSlice: name = "__taipan_str_slice"; break;
+                        case BuiltinId::StringSplit:
+                        case BuiltinId::StringRSplit:
+                            name = "__taipan_str_split";
+                            if (function.values.at(ids.back().value).type != tir.types.i64()) arguments.push_back(builder.getInt64(-1));
+                            if (arguments.size() == 3) {
+                                arguments.insert(arguments.begin() + 2, {llvm::ConstantPointerNull::get(builder.getPtrTy()), builder.getInt64(-1)});
+                            }
+                            arguments.push_back(builder.getInt32(builtin->builtin == BuiltinId::StringRSplit));
+                            break;
+                        case BuiltinId::StringSplitLines:
+                            name = "__taipan_str_splitlines";
+                            if (ids.size() == 1) arguments.push_back(builder.getInt32(0));
+                            else arguments.back() = builder.CreateZExt(arguments.back(), builder.getInt32Ty());
+                            break;
+                        case BuiltinId::StringJoin:
+                            if (tir.types.get(function.values.at(ids[1].value).type).kind == TypeKind::Slice) {
+                                name = "__taipan_str_join_slice";
+                                auto* view = arguments.back();
+                                arguments.pop_back();
+                                for (unsigned i = 0; i < 3; ++i) arguments.push_back(builder.CreateExtractValue(view, {i}));
+                            } else name = "__taipan_str_join";
+                            break;
+                        case BuiltinId::StringRFind:
                         case BuiltinId::StringFind:
                         case BuiltinId::StringCount:
                         case BuiltinId::StringStartsWith:
@@ -1033,6 +1077,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                             // The runtime clamps the upper bound to the scalar length.
                             if (ids.size() < 4) arguments.push_back(builder.getInt64(INT64_MAX));
                             if (builtin->builtin == BuiltinId::StringFind) name = "__taipan_str_find";
+                            else if (builtin->builtin == BuiltinId::StringRFind) name = "__taipan_str_rfind";
                             else if (builtin->builtin == BuiltinId::StringCount) name = "__taipan_str_count";
                             else {
                                 name = "__taipan_str_affix";
@@ -1067,7 +1112,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         for (auto* argument : arguments) parameters.push_back(argument->getType());
                         const bool string_result = value.type == tir.types.string();
                         const bool boolean_result = value.type == tir.types.boolean();
-                        llvm::Type* result_type = string_result ? static_cast<llvm::Type*>(builder.getPtrTy())
+                        llvm::Type* result_type = (string_result || tir.types.is_vec(value.type)) ? static_cast<llvm::Type*>(builder.getPtrTy())
                             : boolean_result ? builder.getInt32Ty() : builder.getInt64Ty();
                         if (cross) require_cross_runtime(name, value.span);
                         const auto runtime = module.getOrInsertFunction(name, llvm::FunctionType::get(result_type, parameters, false));

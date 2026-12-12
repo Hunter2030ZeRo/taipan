@@ -44,6 +44,15 @@ def last(xs: Vec[i32]) -> i32:
 def change(xs: Vec[i32]) -> None:
     xs[-1] = 3
 
+def read_row(rows: Vec[Vec[i32]]) -> i32:
+    return rows[0][:][0]
+
+def tail(xs: Slice[i32]) -> Slice[i32]:
+    return xs[:]
+
+def touch(xs: Vec[i32], s: Slice[i32]) -> None:
+    xs.append(s[0])
+
 def ident(xs: Vec[i32]) -> Vec[i32]:
     return xs
 
@@ -63,7 +72,25 @@ def main() -> None:
         ("a: auto = lambda: v[0]\n    v[0] = 4\n    print(a())", "live read"),
         ("a: auto = lambda: v\n    print(a()[0])", "borrowed"),
         ("x: auto = Vec[Buffer]()", "Vec elements"),
-        ("x: auto = Vec[Vec[i64]]()", "Vec elements"),
+        ("sl: auto = v[:]\n    v.append(2)\n    print(sl[0])", "live"),
+        ("sl: auto = v[::-1]\n    change(v)\n    print(sl[0])", "live"),
+        ("sl: auto = tail(v[:])\n    ident(v).pop()\n    print(len(sl))", "live"),
+        ("touch(v, v[:])", "overlapping"),
+        ("sl: auto = v[:]\n    sl[0] = 4", "read-only"),
+        ("sl: auto = v[::0]", "step"),
+        ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    a: auto = m\n    a[0].append(2)", "read-only"),
+        ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    r: auto = m[:]\n    r[0][0] = 4", "read-only"),
+        ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    m[:][0].pop()", "read-only"),
+        ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    r: auto = m[:]\n    m[0][0] = 7\n    print(r[0][0])", "live"),
+        ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    f: auto = lambda: m[0].pop()\n    print(f())", "read-only"),
+        ("r: auto = v[:]\n    for i in range(2):\n        next: auto = v[:]\n        print(r[0])\n        r = next", "earlier view"),
+        ("print(1)\n\ndef bad() -> Slice[i32]:\n    return Vec[i32]()[:]", "function-local"),
+        ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    r: auto = m[0][:]\n    m[0].append(4)\n    print(r[0])", "live"),
+        ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    change(m[0])", "detached row"),
+        ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    e: auto = Executor(mode=\"pool\", workers=2)\n"
+         "    job: auto = Task(read_row, m, executor=e)\n    m[0].pop()\n    print(job.join())", "live Task"),
+        ("print(1)\n\n@no_alloc\ndef bad(rows: Vec[Vec[i32]]) -> Vec[i32]:\n    return rows[0]", "may allocate"),
+        ("x: auto = Vec[Vec[Buffer]]()", "Vec elements"),
         ("x: auto = Vec[str](1)", "takes no arguments"),
         ("a: auto = lambda: ident(v).pop()\n    print(a())", "read-only"),
         ("alias: auto = v\n    change(v)\n    print(alias[0])", "live read"),
