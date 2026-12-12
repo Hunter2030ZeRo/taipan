@@ -205,13 +205,14 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         if (pointer.kind != TypeKind::Pointer || pointer.parameters.front() != value.type)
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR pointer load", value.span);
                     }
-                    if (const auto* read = std::get_if<TirRead>(&value.kind)) {
-                        if (!initialized.at(read->place.value)) {
+                    auto read_place = [&](PlaceId place) {
+                        if (!initialized.at(place.value)) {
                             throw DiagnosticError(DiagnosticKind::Semantic, "read of uninitialized place", value.span);
                         }
-                        analysis.places.at(read->place.value).last_read = position;
-                        if (!writes[index].at(read->place.value)) uses[index].at(read->place.value) = true;
-                    }
+                        analysis.places.at(place.value).last_read = position;
+                        if (!writes[index].at(place.value)) uses[index].at(place.value) = true;
+                    };
+                    if (const auto* read = std::get_if<TirRead>(&value.kind)) read_place(read->place);
                     if (const auto* binary = std::get_if<TirBinary>(&value.kind)) {
                         (void)use(binary->lhs, value.span);
                         (void)use(binary->rhs, value.span);
@@ -346,6 +347,12 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         analysis.effects.calls.push_back(task->function);
                         analysis.effects.may_allocate = true;
                         analysis.effects.may_spawn = true;
+                    }
+                    if (const auto* join = std::get_if<TirTaskJoin>(&value.kind)) {
+                        if (!analysis_detail::valid_task_join(tir, function, value.type, *join))
+                            throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Task join", value.span);
+                        (void)use(join->task, value.span);
+                        read_place(join->handle);
                     }
                     if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
                         for (const auto argument : call->arguments) (void)use(argument, value.span);

@@ -60,6 +60,7 @@ bool verify_initialization(const Tir& tir, const MemoryPlan& plan) {
                     const auto& value = function.values[id->value].kind;
                     std::optional<PlaceId> place;
                     if (const auto* read = std::get_if<TirRead>(&value)) place = read->place;
+                    else if (const auto* join = std::get_if<TirTaskJoin>(&value)) place = join->handle;
                     else if (const auto* address = std::get_if<TirAddress>(&value)) place = address->place;
                     if (place && !apply(exit, *place, Op::Read)) return false;
                 }

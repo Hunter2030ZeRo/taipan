@@ -1,4 +1,5 @@
 #include "taipan/semantic/semantic.hpp"
+#include "concurrent.hpp"
 
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/syntax/ast.hpp"
@@ -192,11 +193,13 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
   if (const auto *call = std::get_if<AstCallExpr>(&expr.kind)) {
     if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(call->callee).kind)) {
       const auto owner = known_type(member->object);
+      if (owner && model_.types.get(*owner).kind == TypeKind::Task && member->name == "join")
+        return model_.types.get(*owner).result;
       if (owner == model_.types.string() || owner == model_.types.string_literal()) {
         if (member->name == "find") return model_.types.i64();
         if (member->name == "upper" || member->name == "lower" || member->name == "strip" || member->name == "replace") return model_.types.string();
       }
-      if (known_type(member->object) == model_.types.buffer()) {
+      if (owner == model_.types.buffer()) {
         if (member->name == "read") return model_.types.u32();
         if (member->name == "write") return model_.types.void_type();
         if (member->name == "length") return model_.types.i64();
@@ -210,7 +213,7 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
         if (const auto found = functions_.find(name->name);
             found != functions_.end())
           return found->second.return_type;
-        if (name->name == "Executor" || name->name == "Task") return task_call_type(name->name, *call);
+        if (concurrent::is_constructor(name->name)) return task_call_type(name->name, *call);
         if (const auto builtin = find_builtin(name->name))
           return builtin_type(*builtin, name->name, *call);
       }
@@ -362,7 +365,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
                             "unknown local: " + name->name, expr.span);
     }
     type = found->second.type;
-    if (model_.types.is_scoped_handle(type) && executor_read_ != id)
+    if (model_.types.is_scoped_handle(type))
       throw DiagnosticError(DiagnosticKind::Semantic, "Task and Executor handles cannot be aliased, escaped or used as ordinary values", expr.span);
     symbol = found->second.id;
     if (const auto narrow = narrowed_.find(*symbol); narrow != narrowed_.end()) {
@@ -473,7 +476,21 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
   } else {
     const auto &call = std::get<AstCallExpr>(expr.kind);
     if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(call.callee).kind)) {
-      if (known_type(member->object) == model_.types.buffer()) {
+      const auto owner = known_type(member->object);
+      if (owner && model_.types.get(*owner).kind == TypeKind::Task) {
+        if (member->name != "join")
+          throw DiagnosticError(DiagnosticKind::Semantic, "unknown Task method: " + member->name, expr.span);
+        if (!call.arguments.empty())
+          throw DiagnosticError(DiagnosticKind::Semantic, "Task.join() takes no arguments", expr.span);
+        handle_read(member->object, *owner, "Task.join() requires a local Task binding");
+        type = *model_.types.get(*owner).result;
+        if (expected) require_type(type, *expected, expr.span);
+        model_.task_joins.emplace(id, member->object);
+        model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type({*owner}, type), {}, {}, {}, {}, {}, true});
+        model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
+        return type;
+      }
+      if (owner == model_.types.buffer()) {
         BuiltinId builtin;
         std::vector<TypeId> parameters{model_.types.buffer()};
         if (member->name == "read") {
@@ -498,7 +515,6 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
         return type;
       }
-      const auto owner = known_type(member->object);
       if (owner == model_.types.string() || owner == model_.types.string_literal()) {
         BuiltinId builtin;
         type = model_.types.string();
@@ -599,8 +615,10 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     if (proto_names_.contains(name->name))
       throw DiagnosticError(DiagnosticKind::Semantic, "proto cannot be instantiated: " + name->name, expr.span);
     const auto found = functions_.find(name->name);
-    if (found == functions_.end() && (name->name == "Executor" || name->name == "Task"))
+    if (found == functions_.end() && concurrent::is_constructor(name->name))
       return task_expression(id, name->name, expected);
+    if (found == functions_.end() && (name->name == concurrent::task.name || name->name == concurrent::executor.name))
+      throw DiagnosticError(DiagnosticKind::Semantic, "unknown function: " + name->name + " (import it from std.concurrent)", ast_.expr(call.callee).span);
     const auto builtin = find_builtin(name->name);
     for (std::size_t i = 0; i < call.argument_names.size(); ++i)
       if (!call.argument_names[i].empty()

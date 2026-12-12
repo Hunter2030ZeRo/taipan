@@ -1,10 +1,12 @@
-# Two tasks share the same two-worker executor.
-# The function scope waits for both tasks before releasing the executor.
-# Output order is intentionally unspecified.
-def calculate(value: i64) -> None:
-    print(value * value)
+from std.concurrent import Task, Executor
+
+def calculate(value: i64) -> i64:
+    return value * value
 
 def main() -> None:
     pool: auto = Executor(mode="pool", workers=2)
     first: auto = Task(calculate, 10, executor=pool)
     second: auto = Task(calculate, 20, executor=pool)
+    # Both tasks can run in parallel. Print their results in submission order.
+    print(first.join())
+    print(second.join())

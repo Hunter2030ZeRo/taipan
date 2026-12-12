@@ -3,12 +3,13 @@
 namespace Memprove.Execution
 
 inductive Op where
-  | start | use | finish | quiet
+  | start | use | finish | quiet | join
   deriving DecidableEq
 
 def step : Bool → Op → Option Bool
   | false, .start => some true
   | true, .use => some true
+  | true, .join => some false
   | _, .finish => some false
   | false, .quiet => some false
   | _, _ => none
@@ -26,6 +27,7 @@ def covers : Mask → Bool → Bool
 def advance : Mask → Op → Mask
   | .inactive, .start => .active
   | .active, .use => .active
+  | .active, .join => .inactive
   | .inactive, .quiet => .inactive
   | .invalid, _ => .invalid
   | _, .finish => .inactive
@@ -104,18 +106,31 @@ theorem quiet_requires_inactive {s next} (h : step s .quiet = some next) :
 theorem use_requires_active {s next} (h : step s .use = some next) :
     s = true := by cases s <;> simp [step] at *
 
+-- An explicit join consumes a live handle. Lexical finish remains valid
+-- on both the explicit and implicit paths of a conditional join.
+theorem join_consumes {s next} (h : step s .join = some next) :
+    s = true ∧ next = false := by cases s <;> simp [step] at * <;> exact h
+
+theorem no_double_join {s next} (h : step s .join = some next) :
+    step next .join = none ∧ step next .finish = some false := by
+  rw [(join_consumes h).2]
+  exact ⟨rfl, rfl⟩
+
+example : advance .either .join = .invalid := rfl
+example : advance .either .finish = .inactive := rfl
+
 def code : Mask → Nat
   | .invalid => 0 | .inactive => 1 | .active => 2 | .either => 3
 
 def rulesHeader : String :=
   let masks := [Mask.invalid, .inactive, .active, .either]
-  let ops := [Op.start, .use, .finish, .quiet]
+  let ops := [Op.start, .use, .finish, .quiet, .join]
   let row (values : List Nat) := "    {" ++ String.intercalate ", " (values.map toString) ++ "},\n"
   let transitions := masks.map fun m => row (ops.map fun op => code (advance m op))
   let edges := masks.map fun a => row (masks.map fun b => if included a b then 1 else 0)
   "// Generated from proof/Execution.lean; do not edit by hand.\n" ++
   "#pragma once\n\nnamespace taipan::execution_rules {\n" ++
-  "inline constexpr unsigned char transitions[4][4] = {\n" ++ String.join transitions ++ "};\n" ++
+  "inline constexpr unsigned char transitions[4][5] = {\n" ++ String.join transitions ++ "};\n" ++
   "inline constexpr bool included[4][4] = {\n" ++ String.join edges ++ "};\n}\n"
 
 #print axioms run_sound
@@ -124,6 +139,8 @@ def rulesHeader : String :=
 #print axioms start_requires_inactive
 #print axioms quiet_requires_inactive
 #print axioms use_requires_active
+#print axioms join_consumes
+#print axioms no_double_join
 
 end Memprove.Execution
 

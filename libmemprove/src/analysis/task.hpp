@@ -3,6 +3,15 @@
 #include "ir/tir.hpp"
 
 namespace taipan::analysis_detail {
+inline bool valid_task_join(const Tir& tir, const TirFunction& owner, TypeId type, const TirTaskJoin& join) {
+    if (join.task.value >= owner.values.size() || join.handle.value >= owner.places.size()
+        || !tir.types.is_task_result(type)) return false;
+    const auto& site = owner.values[join.task.value];
+    return owner.places[join.handle.value].type == site.type && std::holds_alternative<TirTaskCreate>(site.kind)
+        && site.type.value < tir.types.size()
+        && tir.types.get(site.type).kind == TypeKind::Task && tir.types.get(site.type).result == type;
+}
+
 // Shared by initial TIR validation and independent execution-plan replay.
 // Actual writes through parameter aliases are checked by the managed pass.
 inline bool valid_task_signature(const Tir& tir, const TirFunction& owner, TypeId type, const TirTaskCreate& task) {

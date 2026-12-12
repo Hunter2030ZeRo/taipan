@@ -102,8 +102,10 @@ remain future work. Execution placement (local context, worker pool, dedicated p
 thread) is distinct from suspension representation (stackless async or stackful
 fiber). This core implements neither worker ownership nor stackful switching.
 
-The hosted adapter in `executor.c` supplies the source-level executor object's
-configuration, worker management and shutdown. TIR cleanup metadata joins tasks
+The hosted adapter in `executor.c` supplies the `std.concurrent` executor's
+configuration, worker management and shutdown. An explicit `job.join()`
+waits for completion before reading the result from the caller-owned frame.
+TIR cleanup metadata joins outstanding tasks
 before releasing parent resources and closes executors owned by the scope.
 Sharing an executor does not extend a child's creating scope. Hosted tasks
 support scalars and scoped read sharing of Buffer, str and nested plain structs.

@@ -14,9 +14,53 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void check_explicit_joins() {
+    using namespace taipan;
+    const auto front = analyze_source(R"(from std.concurrent import Executor, Task
+def read(data: Buffer) -> u32:
+    return data.read(0)
+def inspect(flag: bool) -> u32:
+    pool: auto = Executor(mode="thread")
+    a: auto = Buffer(1)
+    b: auto = Buffer(1)
+    first: auto = Task(read, a, executor=pool)
+    second: auto = Task(read, b, executor=pool)
+    result: auto = first.join()
+    if flag:
+        a.write(0, 7)
+        return second.join()
+    return result
+)");
+    const auto tir = lower_tir(front.ast, front.semantics);
+    const auto plan = plan_memory(tir, analyze_memory(tir));
+    require(verify_execution_lifetimes(tir, plan) && verify_managed_identities(tir, plan),
+            "explicit join and conditional cleanup rejected");
+    const auto& f = tir.functions.at(1);
+    std::vector<std::size_t> joins;
+    for (std::size_t i = 0; i < f.values.size(); ++i)
+        if (std::holds_alternative<TirTaskJoin>(f.values[i].kind)) joins.push_back(i);
+    require(joins.size() == 2, "missing explicit Task joins");
+    const auto first = std::get<TirTaskJoin>(f.values[joins[0]].kind);
+    const auto second = std::get<TirTaskJoin>(f.values[joins[1]].kind);
+    require(first.task != second.task && f.values[joins[0]].type == tir.types.u32(), "incorrect Task result or site");
+    auto broken = tir;
+    auto& values = broken.functions[1].values;
+    values[joins[0]].kind = TirTaskJoin{first.task, second.handle};
+    require(!verify_execution_lifetimes(broken, plan), "join with mismatched Task binding accepted");
+    values[joins[0]].kind = second;
+    require(!verify_managed_identities(broken, plan), "join of sibling released the wrong reader");
+    require(!verify_execution_lifetimes(broken, plan), "second join of consumed handle accepted");
+    values[joins[0]].kind = TirTaskJoin{ValueId{static_cast<std::uint32_t>(joins[1])}, first.handle};
+    require(!verify_execution_lifetimes(broken, plan), "join of non-Task value accepted");
+    values[joins[0]].kind = first;
+    values[joins[0]].type = tir.types.i64();
+    require(!verify_execution_lifetimes(broken, plan), "mismatched Task result accepted");
+}
+
 void check_task_borrows() {
     using namespace taipan;
-    const auto captures = analyze_source(R"(struct Pair:
+    const auto captures = analyze_source(R"(from std.concurrent import Task, Executor
+struct Pair:
     left: Buffer
     right: Buffer
 def inspect(item: Pair) -> u32:
@@ -210,6 +254,7 @@ int main() {
         require(permission_analysis.functions[1].buffer_writes_checked == 2,
                 "callee and direct write permissions not recorded");
         const auto execution_front = analyze_source(
+            "from std.concurrent import Task, Executor\n"
             "def work(n: i64) -> None:\n"
             "    print(n)\n"
             "def f(flag: bool, n: i64) -> None:\n"
@@ -238,6 +283,7 @@ int main() {
             for (auto& point : block) point.executors.clear();
         require(!verify_execution_lifetimes(execution_tir, bad_execution), "executor closure obligation lost");
         check_task_borrows();
+        check_explicit_joins();
         // Enumerate small carrier sequences independently of the guard code.
         // Exactly one release is expected for any nonempty active group only
         // when no external alias is retained.

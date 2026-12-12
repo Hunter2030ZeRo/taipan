@@ -129,6 +129,8 @@ struct SemanticModel {
     std::map<AstExprId, RangeInfo> ranges;
     std::map<AstExprId, ExecutorInfo> executors;
     std::map<AstExprId, TaskInfo> tasks;
+    // Explicit join call to the local Task receiver, including its binding.
+    std::map<AstExprId, AstExprId> task_joins;
     std::map<AstExprId, ConstructInfo> constructors;
     std::map<AstExprId, EnumConstructInfo> enum_constructors;
     std::map<AstExprId, TypeId> optional_promotions;

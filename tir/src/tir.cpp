@@ -123,6 +123,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       return id;
     };
     std::map<SymbolId, PlaceId> places;
+    std::map<SymbolId, ValueId> task_sites;
     for (std::size_t i = 0; i < info.parameters.size(); ++i) {
       const auto &parameter = info.parameters[i];
       places.emplace(parameter.symbol, PlaceId{static_cast<std::uint32_t>(
@@ -234,6 +235,9 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         for (const auto argument : task->second.arguments) arguments.push_back(expression(argument));
         const auto executor = expression(task->second.executor);
         kind = TirTaskCreate{task->second.function, std::move(arguments), executor};
+      } else if (const auto join = semantics.task_joins.find(id); join != semantics.task_joins.end()) {
+        const auto receiver = semantics.expressions.at(join->second).symbol.value();
+        kind = TirTaskJoin{task_sites.at(receiver), places.at(receiver)};
       } else if (std::holds_alternative<AstAddressExpr>(expr.kind)) {
         const auto& target = semantics.addresses.at(id);
         kind = TirAddress{places.at(target.root), target.fields};
@@ -398,6 +402,8 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         } else if (const auto *variable = std::get_if<AstVariableStmt>(&stmt.kind)) {
           const auto &local = semantics.variables.at(id);
           const auto value = expression(variable->initializer);
+          if (std::holds_alternative<TirTaskCreate>(function.values.at(value.value).kind))
+            task_sites.emplace(local.symbol, value);
           const auto place = local_place({local.symbol, local.type, {}, stmt.span});
           places.emplace(local.symbol, place);
           function.blocks.at(current->value).instructions.push_back(TirAssign{place, value, stmt.span});

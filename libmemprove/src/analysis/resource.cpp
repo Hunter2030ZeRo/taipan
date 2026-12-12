@@ -18,7 +18,8 @@ struct Live { std::vector<bool> places, values; bool operator==(const Live&) con
 std::vector<ValueId> operands(const TirValue& value) {
     return std::visit([](const auto& node) -> std::vector<ValueId> {
         using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, TirTaskCreate>) {
+        if constexpr (std::is_same_v<T, TirTaskJoin>) return {node.task};
+        else if constexpr (std::is_same_v<T, TirTaskCreate>) {
             auto result = node.arguments; result.push_back(node.executor); return result;
         } else if constexpr (std::is_same_v<T, TirExecutorCreate>)
             return node.workers ? std::vector<ValueId>{*node.workers} : std::vector<ValueId>{};

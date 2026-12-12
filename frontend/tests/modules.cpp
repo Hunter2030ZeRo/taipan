@@ -48,6 +48,21 @@ int main() {
         reject(files, "from geometry import Missing\n", "has no member");
         reject(files, "import geometry as a\nimport left as a\n", "conflicting");
         reject(files, "import geometry\ndef f() -> None:\n    print(geometry)\n", "namespace cannot");
+        Files jobs{{{"jobs", R"(from std.concurrent import Task, Executor
+def work() -> i32:
+    return 7
+def submit() -> i32:
+    pool: auto = Executor(mode="local")
+    job: auto = Task(work, executor=pool)
+    return job.join()
+)"},
+                    {"jobs.extra", "def extra() -> None:\n    return\n"}}};
+        const auto queued = analyze_source("import jobs\ndef f() -> i32:\n    return jobs.submit()\n", {}, jobs.options());
+        if (queued.semantics.task_joins.size() != 1) throw std::runtime_error("lost imported module's Task.join()");
+        reject(jobs, "import jobs\ndef f() -> None:\n    pool: auto = Executor(mode=\"local\")\n", "std.concurrent");
+        reject(jobs, "import std.concurrent as jobs\nimport jobs.extra\n", "cannot extend standard module");
+        jobs.text["jobs"] = "def f() -> None:\n    pool: auto = Executor(mode=\"local\")\n";
+        reject(jobs, "from std.concurrent import Executor\nimport jobs\n", "std.concurrent", "/memory/jobs.tp");
         Files cycle{{{"a", "import b\n"}, {"b", "import a\n"}}};
         reject(cycle, "import a\n", "cyclic module import", "/memory/b.tp");
         Files invalid{{{"bad", "def f() -> i32:\n    return True\n"}}};

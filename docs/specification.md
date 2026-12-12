@@ -964,12 +964,26 @@ std/
 `local`·`pool`·`thread`이며, 기본값·상속과 고급 설정의 세부 API는 미확정이다.
 
 ```python
-pool: auto = Executor(mode="pool", workers=4)
-first: auto = Task(calculate, 10, executor=pool)
-second: auto = Task(calculate, 20, executor=pool)
+from std.concurrent import Task, Executor
+
+def calculate(value: i64) -> i64:
+    return value * value
+
+def main() -> None:
+    pool: auto = Executor(mode="pool", workers=4)
+    first: auto = Task(calculate, 10, executor=pool)
+    second: auto = Task(calculate, 20, executor=pool)
+    print(first.join())
+    print(second.join())
 ```
 
 두 작업은 같은 실행기를 공유하며 제출할 때마다 새 pool을 만들지 않는다.
+`Task`와 `Executor`는 `std.concurrent`에서 명시적으로 가져온다.
+`job.join()`은 해당 작업이 완료될 때까지 동기적으로 기다리고 함수의 스칼라
+반환값을 돌려준다. 함수가 `None`을 반환하면 문장으로 호출한다.
+같은 핸들은 실행 경로마다 한 번만 명시적으로 합류할 수 있다. 합류한 작업의
+읽기 제약은 그 시점에 끝난다. 다른 작업이 읽는 값에는 해당 제약이 유지된다.
+현재 구현은 명시적으로 합류하지 않은 작업을 스코프 종료 시 기다리고 결과를 버린다.
 worker 수는 실행기의 처리 용량이며 작업 개수나 함수의 자동 분할을 뜻하지 않는다.
 현재 [hosted Executor/Task 구현](executors.md)은 일반 함수의 스칼라 인자와
 `Buffer`, `str`, 이들로 구성한 중첩 구조체의 읽기 공유를 지원한다.

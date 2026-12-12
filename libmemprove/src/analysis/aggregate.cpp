@@ -99,6 +99,10 @@ std::optional<std::size_t> carrier(const AliasFlow& flow, bool value, std::size_
     const auto found = flow.ids.find({value, index, path});
     return found == flow.ids.end() ? std::nullopt : std::optional{found->second};
 }
+void finish_reader(const AliasFlow& flow, Aliases& state, ValueId task) {
+    if (const auto found = flow.readers.find(task.value); found != flow.readers.end())
+        fresh(state, found->second);
+}
 void transition(const Tir& tir, const TirFunction& function, const TirInstruction& instruction,
                 const std::vector<Summary>& summaries, Shapes& shapes, const AliasFlow& flow, Aliases& state) {
     auto source = [&](ValueId id, const Path& path) {
@@ -115,6 +119,10 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
     const auto* id = std::get_if<ValueId>(&instruction);
     if (!id) return;
     const auto& value = function.values[id->value];
+    if (const auto* join = std::get_if<TirTaskJoin>(&value.kind)) {
+        finish_reader(flow, state, join->task);
+        return;
+    }
     if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
         const auto reader = flow.readers.find(id->value);
         if (reader == flow.readers.end()) return;
@@ -176,8 +184,7 @@ void finish_readers(const TirBlock& block, std::size_t position, std::size_t& ne
                     const AliasFlow& flow, Aliases& state) {
     while (next < block.cleanups.size() && block.cleanups[next].before_instruction == position)
         for (const auto task : block.cleanups[next++].tasks)
-            if (const auto found = flow.readers.find(task.value); found != flow.readers.end())
-                fresh(state, found->second);
+            finish_reader(flow, state, task);
 }
 AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
                   Shapes& shapes, const std::vector<Aliases>* certificate = nullptr) {

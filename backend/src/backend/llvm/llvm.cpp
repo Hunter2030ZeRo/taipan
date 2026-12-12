@@ -21,6 +21,7 @@
 #include <mutex>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <llvm/ADT/APFloat.h>
@@ -274,15 +275,25 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         }
         builder.SetInsertPoint(blocks[function.entry.value]);
         // Only creation sites own a handle. Reads/bindings do not add owners.
-        // Stable entry storage can be reused after the lexical scope joins it.
+        // Stable entry storage can be reused after an explicit or lexical join.
         std::vector<llvm::AllocaInst*> task_slots(function.values.size()), executor_slots(function.values.size());
+        std::set<std::size_t> task_results;
         for (std::size_t j = 0; j < function.values.size(); ++j) {
+            if (const auto* join = std::get_if<TirTaskJoin>(&function.values[j].kind);
+                join && function.values[j].type != tir.types.void_type())
+                task_results.insert(join->task.value);
             const bool task = std::holds_alternative<TirTaskCreate>(function.values[j].kind);
             if (!task && !std::holds_alternative<TirExecutorCreate>(function.values[j].kind)) continue;
             auto* slot = builder.CreateAlloca(builder.getPtrTy(), nullptr, task ? "task.handle" : "executor.handle");
             builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
             (task ? task_slots : executor_slots)[j] = slot;
         }
+        auto close_execution = [&](llvm::AllocaInst* slot, llvm::Value* handle, bool task) {
+            builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
+            const auto routine = module.getOrInsertFunction(task ? "__taipan_task_join" : "__taipan_executor_destroy",
+                llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
+            return builder.CreateCall(routine, {handle});
+        };
         auto release_execution = [&](llvm::AllocaInst* slot, bool task) {
             if (!slot) return;
             auto* handle = builder.CreateLoad(builder.getPtrTy(), slot);
@@ -290,10 +301,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             auto* next = llvm::BasicBlock::Create(context, "execution.next", target);
             builder.CreateCondBr(builder.CreateIsNotNull(handle), release, next);
             builder.SetInsertPoint(release);
-            builder.CreateStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot);
-            const auto routine = module.getOrInsertFunction(task ? "__taipan_task_join" : "__taipan_executor_destroy",
-                llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
-            builder.CreateCall(routine, {handle});
+            close_execution(slot, handle, task);
             builder.CreateBr(next);
             builder.SetInsertPoint(next);
         };
@@ -380,6 +388,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             llvm::StructType* type;
             llvm::AllocaInst* storage;
             std::vector<std::size_t> captures;
+            std::optional<unsigned> result;
         };
         std::map<std::size_t, TaskFrame> task_frames;
         for (std::size_t j = 0; j < function.values.size(); ++j) {
@@ -388,6 +397,12 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             std::vector<llvm::Type*> fields;
             for (const auto argument : task->arguments) fields.push_back(type(function.values.at(argument.value).type));
             auto& frame = task_frames[j];
+            // Only explicitly joined scalar tasks need a result cell. The
+            // caller owns the frame even after the runtime frees its handle.
+            if (task_results.contains(j)) {
+                frame.result = static_cast<unsigned>(fields.size());
+                fields.push_back(functions.at(task->function.value)->getReturnType());
+            }
             frame.type = llvm::StructType::get(context, fields);
             frame.storage = builder.CreateAlloca(frame.type, nullptr, "task.arguments");
             for (unsigned k = 0; k < task->arguments.size(); ++k) {
@@ -649,13 +664,25 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     for (unsigned j = 0; j < task->arguments.size(); ++j)
                         arguments.push_back(resume.CreateLoad(frame.type->getElementType(j),
                             resume.CreateStructGEP(frame.type, callback->getArg(0), j)));
-                    // Scalar results have no public retrieval operation in this stage.
-                    resume.CreateCall(functions.at(task->function.value), arguments);
+                    auto* result = resume.CreateCall(functions.at(task->function.value), arguments);
+                    if (frame.result)
+                        resume.CreateStore(result, resume.CreateStructGEP(frame.type, callback->getArg(0), *frame.result));
                     resume.CreateRetVoid();
                     const auto submit = module.getOrInsertFunction("__taipan_task_start",
                         llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy(), builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()}, false));
                     emitted = builder.CreateCall(submit, {definition(task->executor, value.span), callback, frame.storage, builder.getInt64(value.span.start)});
                     builder.CreateStore(emitted, task_slots.at(id.value));
+                } else if (const auto* join = std::get_if<TirTaskJoin>(&value.kind)) {
+                    // Execution replay requires an active handle here. Clearing
+                    // the slot makes the later lexical join a guarded no-op.
+                    const auto site = join->task.value;
+                    auto* slot = task_slots.at(site);
+                    emitted = close_execution(slot, builder.CreateLoad(builder.getPtrTy(), slot), true);
+                    const auto& frame = task_frames.at(site);
+                    if (frame.result)
+                        emitted = builder.CreateLoad(type(value.type),
+                            builder.CreateStructGEP(frame.type, frame.storage, *frame.result), "task.result");
+                    for (const auto capture : frame.captures) discard_slot(capture, {}, {});
                 } else if (const auto* address = std::get_if<TirAddress>(&value.kind)) {
                     emitted = addressed.at(address->place.value);
                     auto element = function.places.at(address->place.value).type;

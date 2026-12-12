@@ -11,7 +11,8 @@ namespace {
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
-void reject(const std::string& source, std::string_view message) {
+const std::string imports = "from std.concurrent import Task, Executor\n";
+void reject_program(const std::string& source, std::string_view message) {
     try { (void)analyze_source(source); }
     catch (const DiagnosticError& error) {
         require(std::string_view(error.what()).find(message) != std::string_view::npos, error.what());
@@ -20,13 +21,16 @@ void reject(const std::string& source, std::string_view message) {
     }
     throw std::runtime_error("invalid Task source accepted: " + source);
 }
+void reject(const std::string& source, std::string_view message) {
+    reject_program(imports + source, message);
+}
 const std::string worker = "def calculate(value: i64) -> i64:\n    return value + 1\n";
 const std::string header = worker + "def main() -> None:\n    pool: auto = Executor(mode=\"pool\", workers=2)\n";
 }
 
 int main() {
     try {
-        const auto result = analyze_source(worker + R"(def exercise(workers: i64, flag: bool) -> None:
+        const auto result = analyze_source(imports + worker + R"(def exercise(workers: i64, flag: bool) -> None:
     pool: auto = Executor(mode="pool", workers=workers)
     local: auto = Executor(mode="local")
     thread: auto = Executor(mode="thread")
@@ -50,19 +54,58 @@ int main() {
         }
         for (const auto* scalar : {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool", "char"}) {
             const auto value = std::string(scalar) == "bool" ? "True" : std::string(scalar) == "char" ? "'a'" : "1";
-            (void)analyze_source("def work(value: " + std::string(scalar) + ") -> " + scalar + ":\n    return value\ndef main() -> None:\n    executor: auto = Executor(mode=\"local\")\n    Task(work, " + value + ", executor=executor)\n");
+            const auto joined = analyze_source(imports + "def work(value: " + scalar + ") -> " + scalar + ":\n    return value\ndef main() -> None:\n    executor: auto = Executor(mode=\"local\")\n    job: auto = Task(work, " + value + ", executor=executor)\n    result: auto = job.join()\n");
+            require(joined.semantics.task_joins.size() == 1, "missing Task join");
+            const auto [call, receiver] = *joined.semantics.task_joins.begin();
+            const auto& handle = joined.semantics.expressions.at(receiver);
+            require(handle.symbol.has_value() && joined.semantics.types.get(handle.type).kind == TypeKind::Task, "join receiver lost its handle binding");
+            require(joined.semantics.types.name(joined.semantics.expressions.at(call).type) == scalar, "wrong inferred scalar join result");
         }
-        (void)analyze_source("def work() -> None:\n    return\ndef main() -> None:\n    mode: str = \"local\"\n    executor: auto = Executor(mode=mode)\n    Task(work, executor=executor)\n");
+        (void)analyze_source(imports + "def work() -> None:\n    return\ndef main() -> None:\n    mode: str = \"local\"\n    executor: auto = Executor(mode=mode)\n    job: auto = Task(work, executor=executor)\n    job.join()\n");
         (void)analyze_source("def Executor(value: i64) -> i64:\n    return value\ndef Task(value: i64) -> i64:\n    return value\ndef main() -> None:\n    print(Executor(Task(2)))\n");
         (void)analyze_source("struct Executor:\n    value: i64\nstruct Task:\n    value: i64\ndef main() -> None:\n    item: auto = Executor(2)\n    task: auto = Task(item.value)\n");
-        const ModuleOptions modules{"/memory/main.tp", [&](const ModuleRequest&) {
+        const auto custom = analyze_source("import std.concurrent as jobs\nstruct Task:\n    value: i32\n    def join(self) -> i32:\n        return self.value\ndef f() -> i32:\n    item: auto = Task(7)\n    return item.join()\n");
+        require(custom.semantics.task_joins.empty(), "ordinary struct join was treated as a Task operation");
+        const ModuleOptions modules{"/memory/main.tp", [&](const ModuleRequest& request) {
+            require(request.module == "jobs", "standard module reached host resolver");
             return ModuleSource{"/memory/jobs.tp", worker};
         }};
         for (const auto* import : {"import jobs", "from jobs import calculate"}) {
             const auto callable = std::string(import).starts_with("from") ? "calculate" : "jobs.calculate";
-            const auto imported = analyze_source(std::string(import) + "\ndef main() -> None:\n    pool: auto = Executor(mode=\"pool\", workers=2)\n    Task(" + callable + ", 3, executor=pool)\n", {}, modules);
+            const auto imported = analyze_source(imports + import + "\ndef main() -> None:\n    pool: auto = Executor(mode=\"pool\", workers=2)\n    Task(" + callable + ", 3, executor=pool)\n", {}, modules);
             require(imported.semantics.tasks.size() == 1, "imported Task function was not resolved");
+            require(imported.sources.files.size() == 2, "embedded module introduced a filesystem dependency");
         }
+
+        const auto names = analyze_source(R"(import std.concurrent
+import std.concurrent as jobs
+from std.concurrent import Task as Submit, Executor as Pool
+def calculate(value: i64) -> i64:
+    return value + 1
+def combine() -> i64:
+    a: auto = std.concurrent.Executor(mode="local")
+    b: auto = jobs.Executor(mode="thread")
+    c: auto = Pool(mode="pool", workers=2)
+    x: auto = std.concurrent.Task(calculate, 1, executor=a)
+    y: auto = jobs.Task(calculate, 2, executor=b)
+    z: auto = Submit(calculate, 3, executor=c)
+    return x.join() + y.join() + z.join()
+)");
+        require(names.semantics.task_joins.size() == 3, "qualified or aliased Task join missing");
+        reject_program(header, "std.concurrent");
+        reject_program("from std.concurrent import Executor\n" + header + "    Task(calculate, 1, executor=pool)\n", "std.concurrent");
+        reject_program("import std.concurrent as jobs\n" + header, "std.concurrent");
+        reject_program("from std.concurrent import Missing\n", "has no member");
+        reject_program(imports + "struct Executor:\n    value: i32\n", "conflicting module/import binding");
+        reject_program("import std.concurrent as jobs\ndef f() -> None:\n    jobs.Missing()\n", "no member");
+        const auto submitted = header + "    job: auto = Task(calculate, 1, executor=pool)\n";
+        reject(submitted + "    job.join(1)\n", "takes no arguments");
+        reject(submitted + "    job.join(timeout=1)\n", "takes no arguments");
+        reject(submitted + "    job.wait()\n", "unknown Task method");
+        reject(submitted + "    value: bool = job.join()\n", "expected bool");
+        reject(header + "    Task(calculate, 1, executor=pool).join()\n", "local Task binding");
+        reject(header + "    pool.join()\n", "unknown struct method");
+        reject("def work() -> None:\n    return\n" + header + "    job: auto = Task(work, executor=pool)\n    output: auto = job.join()\n", "auto initializer must produce a value");
 
         reject("def main() -> None:\n    Executor(mode=\"local\")\n", "fresh auto local");
         reject("def main() -> None:\n    print(Executor(mode=\"local\"))\n", "print requires");
@@ -96,7 +139,7 @@ int main() {
         reject("def f() -> Executor:\n    return Executor(mode=\"local\")\n", "unknown type");
         reject("def f(value: Executor) -> None:\n    return\n", "unknown type");
         reject("struct Box:\n    value: Executor\n", "unknown type");
-        const auto captures = analyze_source(R"(struct Payload:
+        const auto captures = analyze_source(imports + R"(struct Payload:
     data: Buffer
     label: str
 struct Packet:
@@ -142,7 +185,7 @@ struct Wrapped:
                 + ") -> None:\n    pool: auto = Executor(mode=\"local\")\n    Task(work, value, executor=pool)\n", "unsupported Task capture type");
         reject("def work[T](value: T) -> T:\n    return value\ndef main() -> None:\n    pool: auto = Executor(mode=\"local\")\n    Task(work, 1, executor=pool)\n", "direct non-generic");
         reject("def __taipan_executor_create() -> None:\n    return\ndef main() -> None:\n    pool: auto = Executor(mode=\"local\")\n", "runtime symbol conflicts");
-        const std::string formatting = "def main()->None:\n  pool:auto=Executor(mode=\"pool\",workers=2)\n";
+        const std::string formatting = imports + "def main()->None:\n  pool:auto=Executor(mode=\"pool\",workers=2)\n";
         require(format_source(format_source(formatting)) == format_source(formatting), "Executor formatting is unstable");
         std::cout << "Executor configuration, Task signatures, scoped handles and diagnostics passed\n";
         return 0;

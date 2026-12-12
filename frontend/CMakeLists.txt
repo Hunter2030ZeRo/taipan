@@ -30,6 +30,7 @@ target_compile_features(taipan_frontend PUBLIC cxx_std_23)
 set_target_properties(taipan_frontend PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(taipan_frontend PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../std
 )
 
 add_executable(taipan-tools src/tools-main.cpp)

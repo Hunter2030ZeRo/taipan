@@ -2,6 +2,7 @@
 #include "taipan/syntax/lexer.hpp"
 #include "taipan/syntax/parser.hpp"
 #include "taipan/semantic/symbols.hpp"
+#include "concurrent.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -112,7 +113,12 @@ Ast relocate(const Ast& source, std::size_t base, const std::string& path) {
 
 struct Namespace;
 struct Binding { std::string symbol; std::shared_ptr<Namespace> space; std::optional<std::string> constant; };
-struct Namespace { std::string label; bool virtual_space{}; std::map<std::string, Binding> members; };
+struct Namespace {
+    std::string label;
+    bool virtual_space{};
+    std::map<std::string, Binding> members;
+    bool sealed{};
+};
 struct Unit {
     Ast ast;
     std::string identity, prefix;
@@ -142,6 +148,8 @@ void bind_import(Namespace& space, const std::string& name, Binding value, Span 
         if (value.space->virtual_space || previous.space->virtual_space) {
             auto target = previous.space->virtual_space ? value.space : previous.space;
             auto source = previous.space->virtual_space ? previous.space : value.space;
+            if (target->sealed)
+                throw DiagnosticError(DiagnosticKind::Semantic, "cannot extend standard module: " + target->label, span);
             for (const auto& [child, binding] : source->members) bind_import(*target, child, binding, span);
             previous.space = std::move(target);
             return;
@@ -158,6 +166,21 @@ struct Composer {
     std::map<std::string, std::size_t> identities;
     std::vector<std::string> stack;
     Ast output;
+    std::shared_ptr<Namespace> concurrent_space{};
+
+    std::shared_ptr<Namespace> imported_space(const AstModuleImport& item, const Unit& current) {
+        if (item.module == concurrent::module) {
+            if (!concurrent_space) {
+                concurrent_space = std::make_shared<Namespace>(Namespace{item.module, false, {}, true});
+                for (const auto& constructor : concurrent::exports)
+                    concurrent_space->members.emplace(constructor.name, Binding{constructor.symbol, {}, {}});
+            }
+            return concurrent_space;
+        }
+        if (!options.resolver) throw DiagnosticError(DiagnosticKind::Semantic, "module import requires a host-provided source resolver", item.span);
+        const auto target = load(options.resolver({item.module, current.identity, item.span}), item.span);
+        return units[target]->space;
+    }
 
     std::size_t load(ModuleSource source, Span import_span) {
         if (const auto found = identities.find(source.identity); found != identities.end()) {
@@ -187,18 +210,17 @@ struct Composer {
         if (id == 0 && current.ast.module_imports.empty()) { current.loading = false; stack.pop_back(); return id; }
         declarations(current);
         for (const auto& item : current.ast.module_imports) {
-            if (!options.resolver) throw DiagnosticError(DiagnosticKind::Semantic, "module import requires a host-provided source resolver", item.span);
-            const auto target = load(options.resolver({item.module, current.identity, item.span}), item.span);
+            const auto target = imported_space(item, current);
             if (!item.names.empty()) {
                 for (const auto& name : item.names) {
-                    const auto found = units[target]->space->members.find(name.name);
-                    if (found == units[target]->space->members.end()) throw DiagnosticError(DiagnosticKind::Semantic, "module '" + item.module + "' has no member '" + name.name + "'", name.span);
+                    const auto found = target->members.find(name.name);
+                    if (found == target->members.end()) throw DiagnosticError(DiagnosticKind::Semantic, "module '" + item.module + "' has no member '" + name.name + "'", name.span);
                     bind_import(*current.space, name.alias, found->second, name.span);
                 }
-            } else if (!item.alias.empty()) bind_import(*current.space, item.alias, {{}, units[target]->space, {}}, item.span);
+            } else if (!item.alias.empty()) bind_import(*current.space, item.alias, {{}, target, {}}, item.span);
             else {
                 auto names = components(item.module);
-                Binding binding{{}, units[target]->space, {}};
+                Binding binding{{}, target, {}};
                 for (std::size_t i = names.size(); i-- > 1;) {
                     auto parent = std::make_shared<Namespace>(Namespace{names[i - 1], true, {}});
                     parent->members.emplace(names[i], std::move(binding)); binding = {{}, parent, {}};

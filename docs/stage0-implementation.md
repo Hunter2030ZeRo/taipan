@@ -713,12 +713,13 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   ABI and arbitrary C++ APIs remain unimplemented. Explicit resource wrappers,
   automatic release and external pointer contracts are described in
   [resources.md](resources.md); see [interop.md](interop.md) for ABI/build limits.
-- [Executor/Task calls](executors.md) are implemented for ordinary named
+- [Executor/Task calls](executors.md) in `std.concurrent` support ordinary named
   functions with scalar/None results. Arguments support scalars and scoped
   read sharing of Buffer, str and nested plain structs. Shared local, pool
-  and dedicated-thread executors use compiler-generated lexical joins and
-  RAII shutdown. Hosted bookkeeping allocates and pthread support is selected
-  only by programs using it. Result access, async/await state-machine lowering,
+  and dedicated-thread executors support a single explicit `job.join()` to
+  obtain a scalar result, lexical joins for outstanding tasks and RAII shutdown.
+  Hosted bookkeeping allocates and pthread support is selected only by
+  programs using it. Managed results, async/await state-machine lowering,
   mutable captures, handle escape and cancellation are not implemented. The
   [private executor core](task-executor.md) remains freestanding and allocation-free;
   that does not make the hosted adapter a freestanding source API.

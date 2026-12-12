@@ -1,4 +1,4 @@
-"""Source Task/Executor execution, scoped joins, host threads and dependency isolation."""
+"""std.concurrent execution, explicit and scoped joins, host threads and dependency isolation."""
 from pathlib import Path
 import os
 import re
@@ -211,6 +211,9 @@ void audit_finish(void) {
     audit_expect(43, 1);
     audit_expect(44, 1);
     audit_expect(45, 1);
+    audit_expect(46, 1);
+    audit_expect(47, 1);
+    audit_expect(48, 1);
     audit_expect(51, 1);
     audit_expect(52, 0);
     if (evaluations != 1 || scalars != 1 || released != 1)
@@ -223,7 +226,9 @@ void audit_finish(void) {
 }
 '''
 
-PROGRAM = '''@extern("C")
+CONCURRENT = 'from std.concurrent import Task, Executor\n\n'
+
+PROGRAM = CONCURRENT + '''@extern("C")
 def audit_begin() -> None
 @extern("C")
 def audit_record(slot: i32) -> None
@@ -267,12 +272,22 @@ struct Envelope:
     payload: Payload
     sequence: u32
 
-def pair(group: i32, member: i32, item: Envelope, alias: Buffer) -> None:
+def pair(group: i32, member: i32, item: Envelope, alias: Buffer) -> u32:
     unsafe:
         audit_parallel(group, member)
     assert(item.payload.data.read(0) == item.sequence)
     assert(alias.read(0) == item.sequence)
     assert(item.payload.text == "SHARED")
+    return alias.read(0) + 1
+
+def character() -> char:
+    return '가'
+
+def negative(value: f64) -> bool:
+    return value < 0.0
+
+def half(value: f64) -> f64:
+    return value / 2.0
 
 def argument(value: i32) -> i32:
     unsafe:
@@ -306,6 +321,35 @@ def local_scopes(flag: bool) -> None:
         return
     Task(local_job, 14, executor=executor)
 
+def conditional_join(flag: bool, slot: i32) -> None:
+    executor: auto = Executor(mode="local")
+    job: auto = Task(local_job, slot, executor=executor)
+    if flag:
+        job.join()
+        unsafe:
+            audit_expect(slot, 1)
+    else:
+        unsafe:
+            audit_expect(slot, 0)
+
+def first_byte(data: Buffer) -> u32:
+    return data.read(0)
+
+def local_results() -> None:
+    executor: auto = Executor(mode="local")
+    unsafe:
+        audit_memory_mark()
+    for i in range(4):
+        job: auto = Task(first_byte, Buffer(1), executor=executor)
+        result: auto = job.join()
+        assert(result == 0)
+        unsafe:
+            audit_memory_same()
+    discarded: auto = Task(record, 48, executor=executor)
+    discarded.join()
+    unsafe:
+        audit_expect(48, 1)
+
 def pool_runs(workers: i64) -> None:
     pool: auto = Executor(mode="pool", workers=workers)
     data: Buffer = Buffer(1)
@@ -315,6 +359,7 @@ def pool_runs(workers: i64) -> None:
         first: auto = Task(pair, 0, 0, item, data, executor=pool)
         Task(pair, 0, 1, item, data, executor=pool)
         assert(data.read(0) == 27)
+        assert(first.join() == 28)
     unsafe:
         audit_phase(0)
     if True:
@@ -325,14 +370,22 @@ def pool_runs(workers: i64) -> None:
     unsafe:
         audit_phase(1)
     Task(scalar_job, -101, 18446744073709551615, True, '가', 1.25, -9.5, executor=pool)
+    glyph: auto = Task(character, executor=pool)
+    flag: auto = Task(negative, -2.5, executor=pool)
+    number: auto = Task(half, -2.5, executor=pool)
+    answer: f64 = number.join()
+    assert(answer == -1.25)
+    assert(flag.join())
+    assert(glyph.join() == '가')
 
 def thread_runs() -> None:
     executor: auto = Executor(mode="thread")
     data: Buffer = Buffer(1)
     item: auto = Envelope(Payload(data, "shared".upper()), 0)
-    if True:
-        Task(pair, 2, 0, item, data, executor=executor)
-        Task(pair, 2, 1, item, data, executor=executor)
+    first: auto = Task(pair, 2, 0, item, data, executor=executor)
+    second: auto = Task(pair, 2, 1, item, data, executor=executor)
+    assert(second.join() == 1)
+    assert(first.join() == 1)
     data.write(0, 5)
     unsafe:
         audit_phase(2)
@@ -434,6 +487,9 @@ def main() -> None:
         audit_begin()
     local_scopes(True)
     local_scopes(False)
+    conditional_join(True, 46)
+    conditional_join(False, 47)
+    local_results()
     pool_runs(2)
     thread_runs()
     deferred_reads()
@@ -456,7 +512,8 @@ with tempfile.TemporaryDirectory(prefix="executor space ", dir=work) as temporar
     report = run(compiler, source, "--explain-memory").stdout
     assert b"-> pair argument 2 (Envelope) retained until join; shared read of Buffer.0.0" in report
     assert b"-> observe_text argument 0 (str) retained until join" in report
-    assert b"join before release:" in report
+    assert b"guarded join before release:" in report
+    assert b"explicit join of Task" in report and b"-> u32; releases this Task's captures" in report
     run(clang, "-std=c11", "-pthread", "-c", audit, "-o", native)
 
     def check():
@@ -498,17 +555,34 @@ with tempfile.TemporaryDirectory(prefix="executor space ", dir=work) as temporar
     # The checked-in example exercises native linking with no additional flags.
     run(compiler, root / "examples/tasks.tp", "-o", binary)
     result = run(binary)
-    assert sorted(result.stdout.splitlines()) == [b"100", b"400"], result
+    assert result.stdout.splitlines() == [b"100", b"400"], result
+
+    # All import spellings must reach the same compiler-known operations.
+    for statement, submit, create in (
+        ("import std.concurrent", "std.concurrent.Task", "std.concurrent.Executor"),
+        ("import std.concurrent as jobs", "jobs.Task", "jobs.Executor"),
+        ("from std.concurrent import Task as Start, Executor as Pool", "Start", "Pool"),
+    ):
+        source.write_text(f'''{statement}
+def value() -> i64:
+    return 42
+def main() -> None:
+    local: auto = {create}(mode="local")
+    job: auto = {submit}(value, executor=local)
+    print(job.join())
+''')
+        run(compiler, source, "-o", binary)
+        assert run(binary).stdout == b"42\n", statement
 
     # Dynamic capacity errors belong to runtime; compile-time constants are
     # rejected by the frontend. No attempt is made to create an unbounded pool.
-    source.write_text('def create(count: i64) -> None:\n'
+    source.write_text(CONCURRENT + 'def create(count: i64) -> None:\n'
                       '    pool: auto = Executor(mode="pool", workers=count)\n'
                       'def main() -> None:\n    create(0)\n')
     run(compiler, source, "-o", binary)
     run(binary, failure=True, contains="worker")
 
-    prefix = 'def job(value: i64) -> None:\n    print(value)\n\ndef main() -> None:\n'
+    prefix = CONCURRENT + 'def job(value: i64) -> None:\n    print(value)\n\ndef main() -> None:\n'
     rejections = [
         '    pool: auto = Executor(mode="pool")\n',
         '    pool: auto = Executor(mode="missing")\n',
@@ -525,13 +599,13 @@ with tempfile.TemporaryDirectory(prefix="executor space ", dir=work) as temporar
         source.write_text(prefix + body)
         result = run(compiler, source, "--check", failure=True)
         assert b"internal compiler error" not in result.stderr, (index, result.stderr)
-    source.write_text('def capture(value: i64) -> Buffer:\n    return Buffer(value)\n'
+    source.write_text(CONCURRENT + 'def capture(value: i64) -> Buffer:\n    return Buffer(value)\n'
                       'def main() -> None:\n    pool: auto = Executor(mode="local")\n'
                       '    Task(capture, 1, executor=pool)\n')
     result = run(compiler, source, "--check", failure=True)
     assert b"internal compiler error" not in result.stderr, result.stderr
 
-    conflicts = '''struct Wrapper:
+    conflicts = CONCURRENT + '''struct Wrapper:
     data: Buffer
 
 def observe(data: Buffer) -> u32:
@@ -568,6 +642,27 @@ def main() -> None:
     run(compiler, source, "--check", failure=True, contains="live Task capture")
     source.write_text(conflicts + '    Task(indirect_writer, data, executor=pool)\n')
     run(compiler, source, "--check", failure=True, contains="Task target may mutate a captured resource")
+    named = '    job: auto = Task(observe, data, executor=pool)\n'
+    condition = '    if data.length() > 0:\n        job.join()\n'
+    # A write after a branch is safe only if all paths have ended this borrow.
+    source.write_text(conflicts + named + condition + '    else:\n        job.join()\n    write(data)\n')
+    run(compiler, source, "--check")
+    for body in (
+        condition + '    write(data)\n',
+        '    sibling: auto = Task(observe, data, executor=pool)\n    job.join()\n    write(data)\n',
+    ):
+        source.write_text(conflicts + named + body)
+        run(compiler, source, "--check", failure=True, contains="live Task capture")
+    for body in (
+        '    job.join()\n    job.join()\n',
+        condition + '    job.join()\n',
+        '    for i in range(2):\n        job.join()\n',
+        '    job.join(1)\n',
+    ):
+        source.write_text(conflicts + named + body)
+        result = run(compiler, source, "--check", failure=True)
+        assert result.returncode > 0 and b"internal compiler error" not in result.stderr, (body, result.stderr)
+        assert b"join" in result.stderr.lower(), (body, result.stderr)
     for body in (
         shared + '    if data.length() > 0:\n        forward(data)\n',
         shared + '    for i in range(2):\n        write(data)\n',
@@ -581,27 +676,27 @@ def main() -> None:
         result = run(compiler, source, "--check", failure=True)
         assert result.returncode > 0 and b"internal compiler error" not in result.stderr, (body, result.stderr)
         assert any(reason in result.stderr for reason in (b"Task", b"mutation", b"overlap")), (body, result.stderr)
-    source.write_text('@no_alloc\ndef pure() -> None:\n'
+    source.write_text(CONCURRENT + '@no_alloc\ndef pure() -> None:\n'
                       '    pool: auto = Executor(mode="local")\n')
     run(compiler, source, "--check", failure=True, contains="@no_alloc function may allocate")
-    source.write_text('def capture(value: i32*) -> None:\n    return\n'
+    source.write_text(CONCURRENT + 'def capture(value: i32*) -> None:\n    return\n'
                       'def main() -> None:\n    pool: auto = Executor(mode="local")\n'
                       '    value: i32 = 0\n    unsafe:\n'
                       '        Task(capture, &value, executor=pool)\n')
     result = run(compiler, source, "--check", failure=True)
     assert b"internal compiler error" not in result.stderr, result.stderr
-    source.write_text('@extern("C")\ndef external(value: i64) -> None\n'
+    source.write_text(CONCURRENT + '@extern("C")\ndef external(value: i64) -> None\n'
                       'def main() -> None:\n    pool: auto = Executor(mode="local")\n'
                       '    unsafe:\n        Task(external, 1, executor=pool)\n')
     result = run(compiler, source, "--check", failure=True)
     assert b"internal compiler error" not in result.stderr, result.stderr
 
-    # Merely supporting Task must not link its hosted provider into empty code.
-    source.write_text('def main() -> None:\n    return\n')
+    # Importing the module alone must not link its hosted provider.
+    source.write_text(CONCURRENT + 'def main() -> None:\n    return\n')
     run(compiler, source, "-o", binary)
     symbols = run("nm", binary).stdout
     assert b"__taipan_task_" not in symbols and b"__taipan_executor_" not in symbols, symbols
     dependencies = run("readelf", "-d", binary).stdout
     assert b"libpthread" not in dependencies and b"libicu" not in dependencies, dependencies
 
-print("Executor ELF/ThinLTO, LLVM/object O0/O3, real threads, scoped joins, allocation audit and ASan/UBSan passed")
+print("std.concurrent ELF/ThinLTO, LLVM/object O0/O3, real threads, explicit and scoped joins, allocation audit and ASan/UBSan passed")

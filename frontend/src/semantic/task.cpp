@@ -1,5 +1,6 @@
 #include "taipan/semantic/semantic.hpp"
 #include "taipan/support/diagnostic.hpp"
+#include "concurrent.hpp"
 
 #include <algorithm>
 
@@ -10,8 +11,16 @@ namespace {
 }
 }
 
+void Semantic::handle_read(AstExprId id, TypeId type, std::string_view message) {
+    const auto& expr = ast_.expr(id);
+    const auto* name = std::get_if<AstNameExpr>(&expr.kind);
+    const auto local = name ? locals_.find(name->name) : locals_.end();
+    if (local == locals_.end() || local->second.type != type) fail(std::string(message), expr.span);
+    model_.expressions.emplace(id, ExpressionInfo{type, local->second.id, {}});
+}
+
 TypeId Semantic::task_call_type(std::string_view name, const AstCallExpr& call) {
-    if (name == "Executor") return model_.types.executor();
+    if (name == concurrent::executor.symbol) return model_.types.executor();
     if (!call.arguments.empty())
         if (const auto* target = std::get_if<AstNameExpr>(&ast_.expr(call.arguments.front()).kind))
             if (!locals_.contains(target->name))
@@ -26,8 +35,9 @@ TypeId Semantic::task_expression(AstExprId id, std::string_view name, std::optio
     const auto& expr = ast_.expr(id);
     const auto& call = std::get<AstCallExpr>(expr.kind);
     if (scoped_creation_ != id)
-        fail(name == "Executor" ? "Executor must initialize a fresh auto local binding"
-                                : "Task must initialize a fresh auto local binding or be a standalone statement", expr.span);
+        fail(name == concurrent::executor.symbol
+            ? "Executor must initialize a fresh auto local binding"
+            : "Task must initialize a fresh auto local binding or be a standalone statement", expr.span);
     check_runtime_symbols(expr.span);
     auto argument_name = [&](std::size_t index) -> std::string_view {
         return call.argument_names.empty() ? std::string_view{} : call.argument_names.at(index);
@@ -40,7 +50,7 @@ TypeId Semantic::task_expression(AstExprId id, std::string_view name, std::optio
         model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
         return type;
     };
-    if (name == "Executor") {
+    if (name == concurrent::executor.symbol) {
         std::optional<AstExprId> mode_argument, workers;
         for (std::size_t i = 0; i < call.arguments.size(); ++i) {
             const auto argument = call.arguments[i];
@@ -108,18 +118,11 @@ TypeId Semantic::task_expression(AstExprId id, std::string_view name, std::optio
         }
     }
     if (!executor) fail("Task requires an explicit executor= local binding", expr.span);
-    const auto* executor_name = std::get_if<AstNameExpr>(&ast_.expr(*executor).kind);
-    if (!executor_name || !locals_.contains(executor_name->name)
-        || locals_.at(executor_name->name).type != model_.types.executor())
-        fail("Task executor must name a live Executor local binding", ast_.expr(*executor).span);
+    handle_read(*executor, model_.types.executor(), "Task executor must name a live Executor local binding");
     if (arguments.size() != function.parameters.size())
         fail("incorrect argument count for Task target " + target->name, expr.span);
     model_.expressions.emplace(target_id, ExpressionInfo{function.type, {}, function.id});
     for (std::size_t i = 0; i < arguments.size(); ++i) expression(arguments[i], function.parameters[i]);
-    const auto previous_read = executor_read_;
-    executor_read_ = *executor;
-    expression(*executor, model_.types.executor());
-    executor_read_ = previous_read;
     model_.tasks.emplace(id, TaskInfo{function.id, std::move(arguments), *executor});
     return finish(model_.types.task_type(function.return_type));
 }

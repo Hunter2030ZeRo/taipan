@@ -45,6 +45,12 @@ struct TirTaskCreate {
   std::vector<ValueId> arguments;
   ValueId executor;
 };
+// Named Task bindings are unique. A join consumes the exact creation site
+// and yields the callback's scalar or None result.
+struct TirTaskJoin {
+  ValueId task;
+  PlaceId handle;
+};
 struct TirBuiltinCall {
   BuiltinId builtin;
   std::vector<ValueId> arguments;
@@ -77,7 +83,7 @@ struct TirArrayUpdate { ValueId object, index, value; };
 struct TirSlice { ValueId object; std::optional<ValueId> start, stop, step; };
 struct TirSliceIndex { ValueId object, index; };
 using TirValueKind = std::variant<TirInteger, TirChar, TirStringLiteral, TirFloat, TirNegate, TirBitNot, TirBool,
-                                  TirRead, TirBinary, TirCall, TirExecutorCreate, TirTaskCreate, TirBuiltinCall,
+                                  TirRead, TirBinary, TirCall, TirExecutorCreate, TirTaskCreate, TirTaskJoin, TirBuiltinCall,
                                   TirConstruct, TirField, TirUpdateField, TirReceiver,
                                   TirNone, TirEnumConstruct, TirTag, TirEnumField, TirAddress, TirLoad,
                                   TirArray, TirArrayIndex, TirArrayUpdate, TirSlice, TirSliceIndex>;

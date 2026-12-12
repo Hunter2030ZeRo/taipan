@@ -18,6 +18,7 @@ bool reads(const TirValueKind& kind, Value use, Place read) {
         else if constexpr (std::is_same_v<T, TirLoad>) return use(v.pointer);
         else if constexpr (std::is_same_v<T, TirExecutorCreate>) return !v.workers || use(*v.workers);
         else if constexpr (std::is_same_v<T, TirTaskCreate>) return all(v.arguments) && use(v.executor);
+        else if constexpr (std::is_same_v<T, TirTaskJoin>) return use(v.task) && read(v.handle);
         else if constexpr (std::is_same_v<T, TirCall> || std::is_same_v<T, TirBuiltinCall>
             || std::is_same_v<T, TirConstruct> || std::is_same_v<T, TirEnumConstruct>) return all(v.arguments);
         else if constexpr (std::is_same_v<T, TirArray>) return all(v.elements);

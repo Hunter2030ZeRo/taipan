@@ -56,7 +56,7 @@ private:
     TypeId task_expression(AstExprId id, std::string_view name, std::optional<TypeId> expected);
     void task_access();
     std::optional<AstExprId> scoped_creation_;
-    std::optional<AstExprId> executor_read_;
+    void handle_read(AstExprId id, TypeId type, std::string_view message);
     std::optional<std::string_view> constant_string(AstExprId id) const;
     std::optional<bool> constant_boolean(AstExprId id) const;
     const AstArrayExpr* constant_array(AstExprId id) const;

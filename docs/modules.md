@@ -40,6 +40,22 @@ imports, relative imports (`from .geometry ...`), automatic package initializers
 and package installation/resolution are deferred. Folder paths currently provide
 namespaces for `.tp` files, rather than a package runtime.
 
+## Standard modules
+
+`std.concurrent` exports `Task` and `Executor`. Its declarations live in
+[`std/concurrent.hpp`](../std/concurrent.hpp) and are compiled into the
+Stage 0 frontend. The resolver binds this exact namespace before searching
+for source files. Importing it needs no module search path or runtime
+provider. Creating an executor or task still requires a supported provider.
+
+```python
+from std.concurrent import Task, Executor
+```
+
+Module aliases, qualified imports and renamed members use the same resolution
+rules as other source imports. Without an import, these names remain available
+for ordinary user declarations. See [task execution and joins](executors.md).
+
 ## Build and tools
 
 ```sh

@@ -10,8 +10,8 @@ namespace {
 using Mask = std::uint8_t;
 using State = std::vector<Mask>;
 constexpr Mask inactive = 1, active = 2, either = 3;
-enum class Op : unsigned { Start, Use, Finish, Quiet };
-struct Event { std::size_t site; Op op; };
+enum class Op : unsigned { Start, Use, Finish, Quiet, Join };
+struct Event { std::size_t site; Op op; Span span{}; };
 struct ExecutionFlow {
     TirControlFlow cfg;
     std::size_t count{};
@@ -28,6 +28,8 @@ std::optional<ExecutionFlow> project_execution(const Tir& tir, const TirFunction
     for (std::size_t i = 0; i < f.values.size(); ++i) {
         const auto& value = f.values[i];
         if (value.type.value >= tir.types.size()) return std::nullopt;
+        if (const auto* join = std::get_if<TirTaskJoin>(&value.kind))
+            if (!analysis_detail::valid_task_join(tir, f, value.type, *join)) return std::nullopt;
         const auto kind = tir.types.get(value.type).kind;
         if (std::holds_alternative<TirExecutorCreate>(value.kind)) {
             if (kind != TypeKind::Executor) return std::nullopt;
@@ -109,6 +111,9 @@ std::optional<ExecutionFlow> project_execution(const Tir& tir, const TirFunction
                 if (sites[id->value]) {
                     if (parents[id->value]) events.push_back({*parents[id->value], Op::Use});
                     events.push_back({*sites[id->value], Op::Start});
+                } else if (const auto* join = std::get_if<TirTaskJoin>(&f.values[id->value].kind)) {
+                    if (bindings[join->handle.value] != join->task) return std::nullopt;
+                    events.push_back({*sites[join->task.value], Op::Join, f.values[id->value].span});
                 } else if (std::holds_alternative<TirRead>(f.values[id->value].kind)) {
                     const auto kind = tir.types.get(f.values[id->value].type).kind;
                     if (kind == TypeKind::Executor || kind == TypeKind::Task) {
@@ -141,9 +146,16 @@ std::vector<State> infer(const ExecutionFlow& flow, BlockId entry) {
                 for (std::size_t i = 0; i < flow.count; ++i) state[i] |= outgoing[predecessor.value][i];
             if (!state.front()) continue; // No reachable predecessor fact yet.
             incoming[block.value] = state;
-            for (const auto [site, op] : flow.events[block.value]) {
+            for (const auto& [site, op, span] : flow.events[block.value]) {
                 if (op == Op::Start) state[site] = active;
                 else if (op == Op::Finish) state[site] = inactive;
+                else if (op == Op::Join) {
+                    // Predecessor masks only grow. Any path with a consumed
+                    // handle invalidates this join, including a loop backedge.
+                    state[site] = execution_rules::transitions[state[site]][static_cast<unsigned>(op)];
+                    if (!state[site])
+                        throw DiagnosticError(DiagnosticKind::Semantic, "Task.join() may only be called once on each execution path", span);
+                }
             }
             changed |= state != outgoing[block.value];
             outgoing[block.value] = std::move(state);
@@ -162,9 +174,10 @@ bool check(const ExecutionFlow& flow, BlockId entry, const std::vector<State>& i
     for (auto mask : incoming[entry.value]) if (!execution_rules::included[inactive][mask]) return false;
     for (auto block : flow.cfg.order) {
         auto state = incoming[block.value];
-        for (const auto [site, op] : flow.events[block.value]) {
-            state[site] = execution_rules::transitions[state[site]][static_cast<unsigned>(op)];
-            if (!state[site]) return false;
+        for (const auto& event : flow.events[block.value]) {
+            auto& mask = state[event.site];
+            mask = execution_rules::transitions[mask][static_cast<unsigned>(event.op)];
+            if (!mask) return false;
         }
         for (auto successor : flow.cfg.successors[block.value])
             for (std::size_t i = 0; i < flow.count; ++i)

@@ -131,7 +131,8 @@ that outgoing states are included in successor facts.
 | --- | --- | --- | --- |
 | Start | Active | Reject | Reject |
 | Use | Reject | Active | Reject |
-| Finish | Inactive | Inactive | Inactive |
+| Guarded scope cleanup | Inactive | Inactive | Inactive |
+| Explicit Task.join() | Reject | Inactive | Reject |
 | Require quiet | Inactive | Reject | Reject |
 
 The native checker projects existing TIR creation sites and fresh handle
@@ -143,6 +144,15 @@ returns, branches and arbitrary loop iterations. `run_sound`,
 `included_sound` and `path_sound` prove the abstract mask transitions and
 path composition. The runtime's actual scheduling, join synchronization,
 thread progress, capture ABI and generated LLVM are still trusted.
+
+`TirTaskJoin` records both the local handle and its creation site. Replay
+checks that they agree and that the result matches the callback type.
+`join_consumes` and `no_double_join` prove the abstract step consumes a
+live handle and permits subsequent guarded cleanup. An explicit join
+requires a definitely active handle, including after a branch or loop.
+The callback stores scalar results in the submitting function's frame
+when the site has an explicit join. The caller waits before loading that
+field and releases the frame's managed arguments afterwards.
 
 ### Read-only Task captures
 
@@ -156,8 +166,9 @@ frontend cannot infer the write directly from a parameter name.
 The alias certificate appends one synthetic reader per Task site with a
 nonempty Buffer read set. Submission links the reader to the possible aliases
 of the accessed argument fields. This keeps distinct input fields separate.
-Rebinding updates ordinary carrier edges. Each cleanup removes just the
-readers of the tasks joined there, including at block ends and loop exits.
+Rebinding updates ordinary carrier edges. An explicit join removes only
+its own reader. Scope cleanup removes the remaining readers at block ends
+and loop exits. A reader surviving on either branch still prevents mutation.
 Before a write, the checker requires the target to have no reader edge.
 Task reads also feed the enclosing function's access summary, so the caller
 must check whether separate parameters can refer to the same object.

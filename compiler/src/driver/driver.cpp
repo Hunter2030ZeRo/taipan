@@ -142,6 +142,11 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
              << "; written parameter leaves=" << writes << '\n';
     }
     for (std::size_t site = 0; site < function.values.size(); ++site) {
+      if (const auto* join = std::get_if<TirTaskJoin>(&function.values[site].kind)) {
+        report << "  explicit join of Task " << join->task.value << " at value " << site
+               << " -> " << tir.types.name(function.values[site].type) << "; releases this Task's captures\n";
+        continue;
+      }
       const auto* task = std::get_if<TirTaskCreate>(&function.values[site].kind);
       if (!task) continue;
       const auto& target = tir.functions.at(task->function.value);
@@ -208,7 +213,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
         report << "; bindings:";
         for (const auto id : cleanup.places) report << ' ' << id.value;
         if (!cleanup.tasks.empty()) {
-          report << "; join before release:";
+          report << "; guarded join before release:";
           for (const auto id : cleanup.tasks) report << ' ' << id.value;
         }
         report << "; retained aliases excluded\n";

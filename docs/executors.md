@@ -1,24 +1,43 @@
-# Scoped executors and tasks
+# Scoped executors and tasks in `std.concurrent`
 
-Stage 0 supports explicitly created executors and tasks targeting ordinary
-Taipan functions. The frontend remains LLVM-independent; compiler lowering uses
-the existing TIR, memory plan and LLVM backend. This is not async-function
-state-machine lowering.
+Import `Task` and `Executor` in each module that uses them. To migrate a
+program that used the former global constructors, add the import below.
+Qualified access such as `import std.concurrent as jobs` followed by
+`jobs.Executor(...)` and `jobs.Task(...)` also works.
 
 ```python
-def calculate(value: i64) -> None:
-    print(value * value)
+from std.concurrent import Task, Executor
+
+def calculate(value: i64) -> i64:
+    return value * value
 
 def main() -> None:
     pool: auto = Executor(mode="pool", workers=4)
     first: auto = Task(calculate, 10, executor=pool)
-    Task(calculate, 20, executor=pool)
+    second: auto = Task(calculate, 20, executor=pool)
+    print(first.join())
+    print(second.join())
 ```
 
-The two calls submit independent work to one shared executor. A discarded Task
-handle still belongs to the creating scope. Submission does not wait for the
-callback to complete. Arguments are evaluated once before submission. The task
-observes the original values even if the parent later reassigns a binding.
+Both calls submit work before the first wait. The program prints 100 then
+400 even if the second task finishes first. Arguments are evaluated once
+before submission. The task observes the original values even if the parent
+later reassigns a binding.
+
+## Explicit and automatic joins
+
+`job.join()` waits synchronously for that task and returns the target's
+scalar result. For a function returning `None`, use `job.join()` as a
+statement. A join takes no arguments and consumes the handle. Two mutually
+exclusive branches may each join the same task. A second join on any
+possible path is a compile error, including through a loop backedge.
+
+An unjoined task, including a standalone `Task(...)` call, still completes
+before its scope exits. Its result is discarded. If only one branch joins,
+the remaining branch waits at scope exit. This keeps early exits safe and
+can hide a wait on a latency-sensitive return path. A task that never
+finishes can prevent the parent from leaving its scope. Prefer an explicit
+join to mark a synchronization point or to release a borrow early.
 
 ## Execution modes
 
@@ -39,7 +58,7 @@ pass `executor=` explicitly.
 
 ## Lifetime and access
 
-The compiler inserts joins on normal block exit, return, break and continue.
+The compiler checks for outstanding tasks on block exit, return, break and continue.
 It joins child tasks before releasing that scope's ordinary resources and
 destroying any executors owned by the scope. Null-initialized creation slots
 prevent cleanup of untaken branches and duplicate cleanup. Shared outer
@@ -56,22 +75,24 @@ composed recursively of these types. The frame stores scalar values and
 descriptors for shared data. Capturing a Buffer never clones its payload.
 
 ```python
-def read_first(data: Buffer) -> None:
-    assert(data.read(0) == 7)
+from std.concurrent import Task, Executor
+
+def read_first(data: Buffer) -> u32:
+    return data.read(0)
 
 def main() -> None:
     pool: auto = Executor(mode="pool", workers=2)
     data: auto = Buffer(1)
     data.write(0, 7)
-    if data.length() > 0:
-        Task(read_first, data, executor=pool)
-        Task(read_first, data, executor=pool)
-        assert(data.read(0) == 7)
-        # Writing data here would conflict with the readers.
+    a: auto = Task(read_first, data, executor=pool)
+    b: auto = Task(read_first, data, executor=pool)
+    assert(a.join() == 7)
+    # b may still be reading data here.
+    assert(b.join() == 7)
     data.write(0, 8)
 ```
 
-The borrow lasts until the lexical join, even for local execution. Parent
+Each borrow lasts until its explicit or automatic join, even for local execution. Parent
 and sibling reads can overlap. A write through any alias of a field that a
 child may read is rejected, including writes made through helper functions.
 An unrelated field can still be written. Rebinding to a fresh Buffer permits
@@ -83,8 +104,7 @@ arrays, sum types, handles and `@resource` wrappers are excluded. A releaser
 does not establish whether concurrent reads of an external handle are safe.
 Functions may still use ordinary local resources and explicitly unsafe FFI
 internally. The unsafe binding author remains responsible for foreign thread
-safety. Scalar return values are discarded; result retrieval and await are not
-implemented yet.
+safety.
 
 Executor and Task handles use fresh `auto` local bindings. Task calls may also
 be standalone statements. Handle aliasing, reassignment, passing/returning,
@@ -105,5 +125,5 @@ Executor API freestanding. Programs that never use Executor/Task do not select
 the hosted adapter from the archive. External linking of emitted LLVM/object
 files should include `-pthread`; taipanc's ELF path supplies its thread library.
 
-Async def/await lowering, result access, mutable captures, cancellation,
+Async def/await lowering, managed results, mutable captures, cancellation,
 stackful fibers and target-specific freestanding providers remain pending.

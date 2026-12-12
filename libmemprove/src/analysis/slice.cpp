@@ -16,6 +16,7 @@ struct Live {
     bool operator==(const Live&) const = default;
 };
 std::vector<ValueId> operands(const TirValue& value) {
+    if (const auto* join = std::get_if<TirTaskJoin>(&value.kind)) return {join->task};
     if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
         auto result = task->arguments; result.push_back(task->executor); return result;
     }

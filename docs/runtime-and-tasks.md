@@ -88,12 +88,21 @@ handle nor an async call guarantees it. The selected common user interface
 covers starting work, waiting for results and scoped completion, while execution
 policy selects an appropriate provider.
 
-The adopted flow creates an executor object and supplies it to each task:
+Import the constructors at module scope. The following function submits
+both tasks before waiting for their results.
 
 ```python
-pool: auto = Executor(mode="pool", workers=4)
-first: auto = Task(calculate, 10, executor=pool)
-second: auto = Task(calculate, 20, executor=pool)
+from std.concurrent import Executor, Task
+
+def calculate(value: i64) -> i64:
+    return value * value
+
+def main() -> None:
+    pool: auto = Executor(mode="pool", workers=4)
+    first: auto = Task(calculate, 10, executor=pool)
+    second: auto = Task(calculate, 20, executor=pool)
+    print(first.join())
+    print(second.join())
 ```
 
 Both tasks share one executor; submission does not create a pool per task.
@@ -121,8 +130,9 @@ Every started child must complete before its creating scope exits, even if its
 handle is unused. This applies to fallthrough, return and loop exits from that
 scope. The compiler must retain parent storage until children and outstanding
 wake callbacks no longer access it, then perform RAII cleanup. This is the
-adopted language rule; compiler scope joins now enforce it for the initial
-scalar-capture, ordinary-function subset.
+adopted language rule. A synchronous `job.join()` ends that task's
+borrow early. Scope cleanup waits only for outstanding tasks. This applies
+to scalar arguments and scoped read-only sharing of Buffer, str and plain structs.
 
 Sharing an executor does not move a child's lifetime into the executor's scope.
 Each child still belongs to its creating scope. The executor must outlive every
