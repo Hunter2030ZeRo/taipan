@@ -27,6 +27,24 @@ def literal(value):
 
 
 def cases():
+    predicates = ("isalpha", "isalnum", "isascii", "isdecimal", "isdigit", "isnumeric", "isspace",
+                  "islower", "isupper", "istitle", "isprintable")
+    params = ", ".join(f"{name}: bool" for name in predicates)
+    yield "@no_alloc"
+    yield f"def check_predicates(s: str, {params}) -> None:"
+    for name in predicates:
+        yield f"    assert(s.{name}() == {name})"
+    yield ""
+    yield "def test_predicates() -> None:"
+    for text in ("", "123", "١२", "²", "½", "Ⅳ", "四", "한글", "a1", "ABC", "foo!", "ǅuro",
+                 "Hello World", "A-B", "ß", "🙂", " ", "\x1c\t\u3000", "\xa0", "a\0", "\0", "\u200d"):
+        expected = ", ".join(str(getattr(text, name)()) for name in predicates)
+        yield f"    check_predicates({literal(text)}, {expected})"
+    yield ""
+    yield "def test_casefold() -> None:"
+    for text in ("", "Straße", "Σςσ", "İ", "한글🙂", "ABC\0Straße", "ﬀ"):
+        yield f"    assert({literal(text)}.casefold() == {literal(text.casefold())})"
+    yield ""
     for method in ("split", "rsplit", "splitlines", "rfind"):
         yield f"def test_{method}() -> None:"
         if method in ("split", "rsplit"):
@@ -69,6 +87,8 @@ def words(s: str) -> Vec[str]:
 
 main = r"""
 def main() -> None:
+    test_predicates()
+    test_casefold()
     test_split()
     test_rsplit()
     test_splitlines()
@@ -86,6 +106,11 @@ def main() -> None:
         fields = "a::b::c".split("::", maxsplit=1)
         assert(fields.pop() == "b::c")
         assert("".join(fields) == "a")
+    original: auto = "STRA" + "ẞE"
+    folded: auto = original.casefold()
+    original = "other"
+    assert(folded == "strasse" and folded.islower())
+    assert("ABC".casefold().isalpha())
     print("ok")
 """
 
@@ -110,3 +135,5 @@ with tempfile.TemporaryDirectory(prefix="string methods ", dir=work) as director
     run(compiler, source, "--emit-llvm", "-o", ir)
     run(clang, ir, runtime, *link)
     run(binary, error="empty separator")
+    source.write_text('@no_alloc\ndef bad(text: str) -> str:\n    return text.casefold()\n')
+    run(compiler, source, "--check", error="@no_alloc function may allocate")

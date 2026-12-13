@@ -24,16 +24,32 @@ enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, Buffe
   Float32, Float64, IntegerConvert, CharConvert, StringFromChar, Length, StringConcat, StringRepeat, StringIndex, StringSlice,
   StringSplit, StringRSplit, StringSplitLines, StringJoin,
   StringFind, StringRFind, StringCount, StringStartsWith, StringEndsWith,
-  StringReplace, StringStrip, StringLStrip, StringRStrip, StringUpper, StringLower,
+  StringReplace, StringStrip, StringLStrip, StringRStrip, StringUpper, StringLower, StringCasefold,
+  StringIsAlpha, StringIsAlnum, StringIsAscii, StringIsDecimal, StringIsDigit, StringIsNumeric,
+  StringIsSpace, StringIsLower, StringIsUpper, StringIsTitle, StringIsPrintable,
   TaskYield, SleepMs, TaskWaitReadable, TaskWaitWritable, TaskReadByte, TaskWriteByte,
-  Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr,
+  Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr, StringConvert, Bin, Oct, Hex,
+  StatsMean, StatsMedian, StatsVariance, StatsPvariance, StatsStdev, StatsPstdev,
   MathSqrt, MathCbrt, MathExp, MathExpm1, MathLog, MathLog2,
   MathLog10, MathLog1p, MathPow, MathFabs, MathHypot, MathCopysign,
   MathFmod, MathRemainder, MathSin, MathCos, MathTan, MathAsin,
   MathAcos, MathAtan, MathAtan2, MathDegrees, MathRadians, MathFloor,
-  MathCeil, MathTrunc, MathIsfinite, MathIsinf, MathIsnan };
+  MathCeil, MathTrunc, MathIsfinite, MathIsinf, MathIsnan,
+  MathExp2, MathSinh, MathCosh, MathTanh, MathAsinh, MathAcosh, MathAtanh,
+  MathErf, MathErfc, MathNextafter, MathIsclose };
 
 std::optional<BuiltinId> find_math_builtin(std::string_view symbol);
+
+std::optional<BuiltinId> find_statistics_builtin(std::string_view symbol);
+
+inline constexpr bool is_statistic(BuiltinId op) {
+  switch (op) {
+  case BuiltinId::StatsMean: case BuiltinId::StatsMedian:
+  case BuiltinId::StatsVariance: case BuiltinId::StatsPvariance:
+  case BuiltinId::StatsStdev: case BuiltinId::StatsPstdev: return true;
+  default: return false;
+  }
+}
 
 inline bool writes_storage(BuiltinId op) {
   return op == BuiltinId::BufferWrite || op == BuiltinId::VecAppend
@@ -46,6 +62,7 @@ inline std::optional<BuiltinId> find_builtin(std::string_view name) {
   if (name == "assert") return BuiltinId::Assert;
   if (name == "std.concurrent::yield_now") return BuiltinId::TaskYield;
   if (name.starts_with("std.math::")) return find_math_builtin(name);
+  if (name.starts_with("std.statistics::")) return find_statistics_builtin(name);
   if (name == "std.timer::sleep_ms") return BuiltinId::SleepMs;
   if (name == "std.concurrent::wait_readable") return BuiltinId::TaskWaitReadable;
   if (name == "std.concurrent::wait_writable") return BuiltinId::TaskWaitWritable;
@@ -58,7 +75,10 @@ inline std::optional<BuiltinId> find_builtin(std::string_view name) {
   if (name == "i8" || name == "u8" || name == "i16" || name == "u16" || name == "i32" || name == "u32"
       || name == "i64" || name == "u64" || name == "isize" || name == "usize") return BuiltinId::IntegerConvert;
   if (name == "char") return BuiltinId::CharConvert;
-  if (name == "str") return BuiltinId::StringFromChar;
+  if (name == "str") return BuiltinId::StringConvert;
+  if (name == "bin") return BuiltinId::Bin;
+  if (name == "oct") return BuiltinId::Oct;
+  if (name == "hex") return BuiltinId::Hex;
   if (name == "len") return BuiltinId::Length;
   if (name == "abs") return BuiltinId::Abs;
   if (name == "min") return BuiltinId::Min;

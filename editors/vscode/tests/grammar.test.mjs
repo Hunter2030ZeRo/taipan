@@ -98,7 +98,8 @@ test("Result, prefix try and lambda use complete keyword tokens", () => {
 
 test("string methods highlight only in member calls", () => {
   for (const name of ["find", "rfind", "split", "rsplit", "splitlines", "join", "count", "startswith", "endswith", "remove",
-    "strip", "lstrip", "rstrip", "replace", "upper", "lower"]) {
+    "strip", "lstrip", "rstrip", "replace", "upper", "lower", "casefold", "isalpha", "isalnum", "isascii",
+    "isdecimal", "isdigit", "isnumeric", "isspace", "islower", "isupper", "istitle", "isprintable"]) {
     expectScope("text." + name + "()", name, "support.function.builtin.taipan");
     expectScope(name + "(text)", name, "entity.name.function.call.taipan");
     assert.deepEqual(scopesAt("text." + name, name), ["source.taipan"]);
@@ -136,7 +137,7 @@ test("branch, loop and logical operators", () => {
 });
 
 test("calls, integers and complete arrow tokens", () => {
-  for (const name of ["print", "Print", "range", "len"])
+  for (const name of ["print", "Print", "range", "len", "bin", "oct", "hex"])
     expectScope(`${name}(42)`, name, "support.function.builtin.taipan");
   expectScope("buffer.write(0, 255)", "write", "entity.name.function.call.taipan");
   expectScope("x: i32 = -42", "42", "constant.numeric.integer.taipan");

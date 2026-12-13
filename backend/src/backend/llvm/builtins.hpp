@@ -5,10 +5,29 @@
 #include <llvm/IR/Module.h>
 
 #include "ir/tir.hpp"
+#include "taipan/runtime.h"
 #include "backend/llvm/math.hpp"
 #include "taipan/support/diagnostic.hpp"
+#include "taipan/runtime.h"
 
 namespace taipan {
+
+inline std::optional<TaipanStringPredicate> string_predicate(BuiltinId builtin) {
+    switch (builtin) {
+    case BuiltinId::StringIsAlpha: return TAIPAN_STR_ALPHA;
+    case BuiltinId::StringIsAlnum: return TAIPAN_STR_ALNUM;
+    case BuiltinId::StringIsAscii: return TAIPAN_STR_ASCII;
+    case BuiltinId::StringIsDecimal: return TAIPAN_STR_DECIMAL;
+    case BuiltinId::StringIsDigit: return TAIPAN_STR_DIGIT;
+    case BuiltinId::StringIsNumeric: return TAIPAN_STR_NUMERIC;
+    case BuiltinId::StringIsSpace: return TAIPAN_STR_SPACE;
+    case BuiltinId::StringIsLower: return TAIPAN_STR_LOWERCASE;
+    case BuiltinId::StringIsUpper: return TAIPAN_STR_UPPERCASE;
+    case BuiltinId::StringIsTitle: return TAIPAN_STR_TITLE;
+    case BuiltinId::StringIsPrintable: return TAIPAN_STR_PRINTABLE;
+    default: return {};
+    }
+}
 
 // Explicit membership keeps adding builtins independent of enum ordering.
 inline bool is_string_builtin(BuiltinId builtin) {
@@ -32,8 +51,9 @@ inline bool is_string_builtin(BuiltinId builtin) {
     case BuiltinId::StringLStrip:
     case BuiltinId::StringRStrip:
     case BuiltinId::StringUpper:
-    case BuiltinId::StringLower: return true;
-    default: return false;
+    case BuiltinId::StringLower:
+    case BuiltinId::StringCasefold: return true;
+    default: return string_predicate(builtin).has_value();
     }
 }
 
@@ -65,9 +85,9 @@ inline llvm::Value* load_vector_element(llvm::IRBuilder<>& builder, llvm::Module
     return builder.CreateInsertValue(result, builder.getTrue(), {2});
 }
 
-// Scalar operations and reductions generate ordinary LLVM code. Only checked
-// failures and Unicode construction need runtime support. Returning nullptr
-// leaves an unrelated builtin to its existing lowering path.
+// Scalar operations and basic reductions lower to LLVM. Statistics, checked
+// failures and text conversions can call runtime helpers. Return nullptr
+// for builtins handled by a different lowering path.
 template<class Type, class Definition, class ArrayStorage, class CheckedInteger>
 llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module,
         const TypeStore& types, const TirFunction& function, const TirBuiltinCall& call,
@@ -277,12 +297,39 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         }
         return builder.CreateZExt(operand, builder.getInt64Ty());
     }
+    case BuiltinId::StringConvert:
+    case BuiltinId::Bin:
+    case BuiltinId::Oct:
+    case BuiltinId::Hex:
     case BuiltinId::Chr: {
-        const auto scalar = module.getOrInsertFunction("__taipan_char_from_int", llvm::FunctionType::get(builder.getInt32Ty(),
-            {builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt64Ty()}, false));
-        auto* point = builder.CreateCall(scalar, {integer64(argument(0), argument_type(0)), builder.getInt32(types.integer_signed(argument_type(0))), builder.getInt64(value.span.start)});
-        const auto runtime = module.getOrInsertFunction("__taipan_str_from_char", llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt32Ty()}, false));
-        auto* data = builder.CreateCall(runtime, {point});
+        const auto from = argument_type(0);
+        auto* operand = argument(0);
+        if (from == types.boolean()) {
+            auto constant = [&](llvm::StringRef text) {
+                auto* data = builder.CreateGlobalString(text, ".bool.string");
+                return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(type(value.type)),
+                    {data, builder.getInt64(text.size()), builder.getFalse()});
+            };
+            return builder.CreateSelect(operand, constant("True"), constant("False"));
+        }
+        llvm::Value* data;
+        if (builtin == BuiltinId::Chr) {
+            const auto scalar = module.getOrInsertFunction("__taipan_char_from_int", llvm::FunctionType::get(builder.getInt32Ty(),
+                {builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt64Ty()}, false));
+            auto* point = builder.CreateCall(scalar, {integer64(operand, from), builder.getInt32(types.integer_signed(from)), builder.getInt64(value.span.start)});
+            const auto runtime = module.getOrInsertFunction("__taipan_str_from_char", llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt32Ty()}, false));
+            data = builder.CreateCall(runtime, {point});
+        } else if (types.is_float(from)) {
+            const auto runtime = module.getOrInsertFunction("__taipan_str_from_float",
+                llvm::FunctionType::get(builder.getPtrTy(), {builder.getDoubleTy(), builder.getInt32Ty()}, false));
+            if (from == types.f32()) operand = builder.CreateFPExt(operand, builder.getDoubleTy());
+            data = builder.CreateCall(runtime, {operand, builder.getInt32(from == types.f32())});
+        } else {
+            const auto base = builtin == BuiltinId::Bin ? 2 : builtin == BuiltinId::Oct ? 8 : builtin == BuiltinId::Hex ? 16 : 10;
+            const auto runtime = module.getOrInsertFunction("__taipan_str_from_int",
+                llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty(), builder.getInt32Ty(), builder.getInt32Ty()}, false));
+            data = builder.CreateCall(runtime, {integer64(operand, from), builder.getInt32(types.integer_signed(from)), builder.getInt32(base)});
+        }
         const auto bytes = module.getOrInsertFunction("__taipan_str_bytes", llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
         auto* result = builder.CreateInsertValue(llvm::PoisonValue::get(type(value.type)), data, {0});
         result = builder.CreateInsertValue(result, builder.CreateCall(bytes, {data}), {1});
@@ -293,7 +340,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
     case BuiltinId::Sum:
     case BuiltinId::All:
     case BuiltinId::Any: break;
-    default: return nullptr;
+    default: if (!is_statistic(builtin)) return nullptr;
     }
 
     const bool extremum = builtin == BuiltinId::Min || builtin == BuiltinId::Max;
@@ -326,7 +373,33 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         data = builder.CreateExtractValue(source, {0});
         length = builder.CreateExtractValue(source, {1});
         stride = builder.CreateExtractValue(source, {2});
+    } else if (sequence.kind == TypeKind::Vec) {
+        // Borrow only during the reduction, after any start argument has run.
+        const auto storage = module.getOrInsertFunction("__taipan_vec_data",
+            llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));
+        data = builder.CreateCall(storage, {source});
+        length = vec_length(source);
+        stride = builder.getInt64(1);
     } else throw DiagnosticError(DiagnosticKind::Internal, "invalid reduction sequence", value.span);
+    if (is_statistic(builtin)) {
+        const auto format = types.is_float(element) ? TAIPAN_FLOAT
+            : types.integer_signed(element) ? TAIPAN_SIGNED : TAIPAN_UNSIGNED;
+        std::vector<llvm::Value*> args{data, length, stride, builder.getInt32(format),
+            builder.getInt32(type(element)->getScalarSizeInBits()), builder.getInt64(value.span.start)};
+        const char* name;
+        if (builtin == BuiltinId::StatsMean) name = "__taipan_stats_mean";
+        else if (builtin == BuiltinId::StatsMedian) name = "__taipan_stats_median";
+        else {
+            const bool sample = builtin == BuiltinId::StatsVariance || builtin == BuiltinId::StatsStdev;
+            const bool stdev = builtin == BuiltinId::StatsStdev || builtin == BuiltinId::StatsPstdev;
+            name = stdev ? "__taipan_stats_stdev" : "__taipan_stats_variance";
+            args.push_back(builder.getInt32(sample));
+        }
+        std::vector<llvm::Type*> parameters;
+        for (auto* arg : args) parameters.push_back(arg->getType());
+        const auto runtime = module.getOrInsertFunction(name, llvm::FunctionType::get(builder.getDoubleTy(), parameters, false));
+        return builder.CreateCall(runtime, args);
+    }
     if (extremum) fail_if(builder.CreateICmpEQ(length, builder.getInt64(0)), true);
 
     llvm::Value* initial;

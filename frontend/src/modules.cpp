@@ -5,6 +5,7 @@
 #include "concurrent.hpp"
 #include "timer.hpp"
 #include "math.hpp"
+#include "statistics.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -194,6 +195,7 @@ struct Composer {
         if (item.module == concurrent::module) exports = concurrent::exports;
         if (item.module == timer::module) exports = timer::exports;
         if (item.module == math::module) exports = math::exports;
+        if (item.module == statistics::module) exports = statistics::exports;
         if (!exports.empty()) {
             auto& space = standard_spaces[item.module];
             if (!space) {

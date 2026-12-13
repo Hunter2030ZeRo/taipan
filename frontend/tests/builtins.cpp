@@ -37,6 +37,13 @@ int main() {
     point: auto = ord(text)
     character: auto = chr(44032)
     length: auto = len(buffer)
+    print(str())
+    print(str(None))
+    print(str(text))
+    print(str(x))
+    print(str(1.5))
+    print(str(True))
+    print(hex(x) + oct(x) + bin(x))
     print(bool(None))
     print(bool(text))
     print(bool(values))
@@ -64,8 +71,8 @@ int main() {
             require(info.type == expected, "wrong builtin result inference");
         }
         for (const auto* type : {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64"}) {
-            const auto header = std::string("def f(x: ") + type + ", values: Array[" + type + ", 3]) -> " + type + ":\n";
-            for (const auto* expression : {"abs(x)", "min(x, 1)", "max(values)", "sum(values, 1)"})
+            const auto header = std::string("def f(x: ") + type + ", values: Array[" + type + ", 3], v: Vec[" + type + "]) -> " + type + ":\n";
+            for (const auto* expression : {"abs(x)", "min(x, 1)", "max(values)", "sum(values, 1)", "min(v)", "max(v)", "sum(v, start=1)"})
                 (void)analyze_source(header + "    return " + expression + "\n");
         }
         (void)analyze_source("def f() -> i32:\n    return min(1, 2)\n");
@@ -91,9 +98,15 @@ int main() {
             reject(std::string("def f() -> None:\n    print(") + expression + ")\n", "out of range");
         for (const auto* expression : {"chr(-1)", "chr(55296)", "chr(1114112)", "chr(u64(18446744073709551615))", "ord(\"\")", "ord(\"ab\")", "ord(\"é\")"})
             reject(std::string("def f() -> None:\n    print(") + expression + ")\n", "Unicode scalar");
+        (void)analyze_source("def hex(x: bool) -> bool:\n    return x\ndef f() -> bool:\n    return hex(False)\n");
+        reject("def f() -> None:\n    print(str(1, 2))\n", "zero or one");
+        reject("def f() -> None:\n    print(str(Buffer(1)))\n", "str requires");
+        reject("def f() -> None:\n    print(str(value=1))\n", "named arguments");
+        for (const auto* expression : {"bin()", "oct(1, 2)", "hex(2.5)", "bin(True)", "oct('a')", "hex(\"a\")"})
+            reject(std::string("def f() -> None:\n    print(") + expression + ")\n", "integer");
         reject("def f() -> None:\n    print(abs(True))\n", "numeric");
-        reject("def f() -> None:\n    print(min())\n", "Array or Slice");
-        reject("def f() -> None:\n    print(min(1))\n", "Array or Slice");
+        reject("def f() -> None:\n    print(min())\n", "Array, Slice or Vec");
+        reject("def f() -> None:\n    print(min(1))\n", "Array, Slice or Vec");
         reject("def f() -> None:\n    print(min([]))\n", "non-empty");
         reject("def f() -> None:\n    empty: Array[i32, 0] = []\n    print(max(empty))\n", "non-empty");
         reject("def f(x: i32, y: i64) -> None:\n    print(min(x, y))\n", "expected i32");

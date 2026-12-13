@@ -56,6 +56,17 @@ inline constexpr MathFunction math_functions[]{
     {BuiltinId::MathIsfinite, "std.math::isfinite", 1, MathResult::Boolean},
     {BuiltinId::MathIsinf, "std.math::isinf", 1, MathResult::Boolean},
     {BuiltinId::MathIsnan, "std.math::isnan", 1, MathResult::Boolean},
+    {BuiltinId::MathExp2, "std.math::exp2", 1},
+    {BuiltinId::MathSinh, "std.math::sinh", 1},
+    {BuiltinId::MathCosh, "std.math::cosh", 1},
+    {BuiltinId::MathTanh, "std.math::tanh", 1},
+    {BuiltinId::MathAsinh, "std.math::asinh", 1},
+    {BuiltinId::MathAcosh, "std.math::acosh", 1},
+    {BuiltinId::MathAtanh, "std.math::atanh", 1},
+    {BuiltinId::MathErf, "std.math::erf", 1},
+    {BuiltinId::MathErfc, "std.math::erfc", 1},
+    {BuiltinId::MathNextafter, "std.math::nextafter", 2},
+    {BuiltinId::MathIsclose, "std.math::isclose", 4, MathResult::Boolean},
 };
 
 inline constexpr const MathFunction* math_function(BuiltinId id) {

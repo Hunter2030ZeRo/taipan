@@ -232,11 +232,23 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
     };
     std::vector<llvm::Function*> functions;
     std::vector<bool> called(tir.functions.size());
-    std::set<std::string_view> math_symbols;
+    std::set<std::string_view> runtime_symbols;
     for (const auto& function : tir.functions) for (const auto& value : function.values) {
         if (const auto* call = std::get_if<TirCall>(&value.kind)) called.at(call->function.value) = true;
-        if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind))
-            if (const auto* math = math_function(call->builtin)) math_symbols.insert(math->name());
+        if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
+            const auto op = call->builtin;
+            if (const auto* math = math_function(op)) runtime_symbols.insert(math->name());
+            if (is_statistic(op)) {
+                runtime_symbols.insert({"abort", "memcpy", "strlen", "write", "_Exit"});
+                if (op == BuiltinId::StatsMedian) runtime_symbols.insert({"malloc", "free", "qsort"});
+                if (op == BuiltinId::StatsStdev || op == BuiltinId::StatsPstdev) runtime_symbols.insert("sqrtl");
+            }
+            if (op == BuiltinId::StringConvert || op == BuiltinId::Bin || op == BuiltinId::Oct || op == BuiltinId::Hex) {
+                runtime_symbols.insert({"malloc", "free", "memcpy", "strlen", "write", "_Exit"});
+                if (tir.types.is_float(function.values.at(call->arguments.at(0).value).type))
+                    runtime_symbols.insert({"newlocale", "uselocale", "freelocale", "snprintf"});
+            }
+        }
         if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) called.at(task->function.value) = true;
     }
     for (const auto& function : tir.functions) {
@@ -261,10 +273,10 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             if (function.return_type != tir.types.void_type()) results.push_back(result_type);
             result_type = llvm::StructType::get(context, results);
         }
-        // A source function named e.g. sin may coexist with a qualified
-        // math.sin call. Do not let the linker bind the libm call to it.
+        // A Taipan function named sin or qsort must not interpose a library
+        // call emitted by the compiler or by the linked runtime object.
         auto symbol = function.foreign ? function.foreign->symbol : function.name;
-        if (!function.foreign && math_symbols.contains(symbol)) symbol = "__taipan.local." + symbol;
+        if (!function.foreign && runtime_symbols.contains(symbol)) symbol = "__taipan.local." + symbol;
         if (auto* existing = module.getFunction(symbol); existing && function.foreign) {
             bool compatible = false;
             for (std::size_t j = 0; j < functions.size(); ++j) if (functions[j] == existing && tir.functions[j].foreign) {
@@ -1104,10 +1116,18 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                             break;
                         case BuiltinId::StringUpper:
                         case BuiltinId::StringLower:
+                        case BuiltinId::StringCasefold:
                             name = "__taipan_str_case";
-                            arguments.push_back(builder.getInt32(builtin->builtin == BuiltinId::StringUpper));
+                            arguments.push_back(builder.getInt32(builtin->builtin == BuiltinId::StringUpper ? TAIPAN_STR_UPPER
+                                : builtin->builtin == BuiltinId::StringLower ? TAIPAN_STR_LOWER : TAIPAN_STR_CASEFOLD));
                             break;
-                        default: throw DiagnosticError(DiagnosticKind::Internal, "invalid string builtin", value.span);
+                        default: {
+                            const auto test = string_predicate(builtin->builtin);
+                            if (!test) throw DiagnosticError(DiagnosticKind::Internal, "invalid string builtin", value.span);
+                            name = "__taipan_str_test";
+                            arguments.push_back(builder.getInt32(*test));
+                            break;
+                        }
                         }
                         std::vector<llvm::Type*> parameters;
                         for (auto* argument : arguments) parameters.push_back(argument->getType());

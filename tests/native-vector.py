@@ -62,6 +62,12 @@ def main() -> None:
 '''
     for code, message in (
         ("v.append(True)", "expected i32"),
+        ("print(sum(v, start=i64(0)))", "expected i32"),
+        ("print(sum(Vec[bool]()))", "numeric elements"),
+        ("print(min(Vec[str]()))", "numeric elements"),
+        ("print(any(Vec[Vec[i32]]()))", "bool or char elements"),
+        ("alias: auto = v\n    v.append(3)\n    print(sum(alias))", "live read"),
+        ("print(sum(v, v.pop()))", "live read"),
         ("v.append(1, 2)", "argument count"),
         ("v.pop(0)", "argument count"),
         ("v[False] = 4", "index"),
@@ -101,6 +107,9 @@ def main() -> None:
         run(compiler, invalid, "--check", error=message)
     for code, message in (
         ("print(v[-2])", "Vec index out of bounds"),
+        ("v.pop()\n    print(min(v))", "non-empty sequence"),
+        ("print(max(Vec[i32]()))", "non-empty sequence"),
+        ("print(sum(v, start=2147483647))", "overflow"),
         ("v[usize(18446744073709551615)] = 1", "Vec index out of bounds"),
         ("v.pop()\n    v.pop()", "pop from empty Vec"),
     ):

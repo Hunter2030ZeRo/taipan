@@ -411,6 +411,22 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         if (callee.builtin == BuiltinId::VecLength) arguments = vector_path(value->arguments.at(0));
         else for (const auto argument : value->arguments)
           arguments.push_back(expression(argument));
+        // Preserve evaluation order, then canonicalize keyword-only tolerances.
+        if (callee.builtin == BuiltinId::MathIsclose) {
+          const auto tolerance = [&](std::string_view name, const char* fallback) {
+            for (std::size_t i = 2; i < value->arguments.size(); ++i)
+              if (value->argument_names.at(i) == name) return arguments.at(i);
+            return emit_value(TirFloat{fallback}, tir.types.f64(), expr.span);
+          };
+          arguments = {arguments[0], arguments[1], tolerance("rel_tol", "1e-9"), tolerance("abs_tol", "0.0")};
+        }
+        // str(existing) preserves the same logical value and its lifetime.
+        if (callee.builtin == BuiltinId::StringConvert) {
+          if (arguments.empty()) return finish(emit_value(TirStringLiteral{""}, resolved.type, expr.span));
+          const auto source = function.values.at(arguments.front().value).type;
+          if (source == tir.types.string()) return finish(arguments.front());
+          if (source == tir.types.none()) return finish(emit_value(TirStringLiteral{"None"}, resolved.type, expr.span));
+        }
         // Normalize s.remove(sub) to s.replace(sub, "") before memory analysis.
         if (callee.builtin == BuiltinId::StringReplace && arguments.size() == 2)
           arguments.push_back(emit_value(TirStringLiteral{""}, tir.types.string(), expr.span));

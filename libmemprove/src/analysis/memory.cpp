@@ -377,6 +377,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::VecCreate:
                         case BuiltinId::VecAppend:
                         case BuiltinId::BufferCreate:
+                        case BuiltinId::Bin:
+                        case BuiltinId::Oct:
+                        case BuiltinId::Hex:
                         case BuiltinId::StringFromChar:
                         case BuiltinId::Chr:
                         case BuiltinId::StringConcat:
@@ -391,9 +394,15 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::StringStrip:
                         case BuiltinId::StringLStrip:
                         case BuiltinId::StringRStrip:
+                        case BuiltinId::StringCasefold:
                         case BuiltinId::StringUpper:
                         case BuiltinId::StringLower:
                             analysis.effects.may_allocate = true;
+                            break;
+                        case BuiltinId::StringConvert:
+                            // TIR folds the empty, None and identity conversions.
+                            // Booleans select one of two static strings.
+                            analysis.effects.may_allocate |= use(call->arguments.at(0), value.span).type != tir.types.boolean();
                             break;
                         case BuiltinId::FloatConvert:
                             if (!call->arguments.empty()) {
@@ -416,6 +425,17 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::StringRFind:
                         case BuiltinId::StringFind:
                         case BuiltinId::StringCount:
+                        case BuiltinId::StringIsAlpha:
+                        case BuiltinId::StringIsAlnum:
+                        case BuiltinId::StringIsAscii:
+                        case BuiltinId::StringIsDecimal:
+                        case BuiltinId::StringIsDigit:
+                        case BuiltinId::StringIsNumeric:
+                        case BuiltinId::StringIsSpace:
+                        case BuiltinId::StringIsLower:
+                        case BuiltinId::StringIsUpper:
+                        case BuiltinId::StringIsTitle:
+                        case BuiltinId::StringIsPrintable:
                         case BuiltinId::StringStartsWith:
                         case BuiltinId::StringEndsWith:
                         case BuiltinId::Float32:
@@ -438,6 +458,16 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::Range:
                             throw DiagnosticError(DiagnosticKind::Internal, "range iterable reached value analysis", value.span);
                         default: {
+                            if (is_statistic(call->builtin)) {
+                                if (call->arguments.size() != 1 || value.type != tir.types.f64())
+                                    throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR statistic signature", value.span);
+                                const auto& sequence = tir.types.get(function.values.at(call->arguments.front().value).type);
+                                if ((sequence.kind != TypeKind::Array && sequence.kind != TypeKind::Slice && sequence.kind != TypeKind::Vec)
+                                        || !tir.types.is_numeric(sequence.parameters.at(0)))
+                                    throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR statistic input", value.span);
+                                analysis.effects.may_allocate |= call->builtin == BuiltinId::StatsMedian;
+                                break;
+                            }
                             const auto* math = math_function(call->builtin);
                             if (!math || !math->accepts(call->arguments.size()) || value.type != math->return_type(tir.types))
                                 throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR builtin signature", value.span);

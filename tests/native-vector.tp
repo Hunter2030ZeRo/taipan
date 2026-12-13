@@ -20,6 +20,39 @@ def set_first(xs: Vec[i32], n: i32) -> None:
 def last(xs: Vec[i32]) -> i32:
     return xs[-1]
 
+@no_alloc
+def reduce(xs: Vec[i32]) -> i32:
+    return sum(xs, start=1) + min(xs) + max(xs)
+
+def reductions() -> None:
+    values: auto = Vec[i32]()
+    assert(sum(values) == 0 and sum(values, 7) == 7)
+    assert(all(values) and not any(values))
+    values.append(-2)
+    values.append(0)
+    values.append(5)
+    saved: auto = values
+    assert(reduce(saved) == 7)
+    assert(any(saved) and not all(saved))
+    values[1] = 4
+    assert(all(values) and sum(values) == 7)
+    assert(sum(make()) == 44850)
+    rows: auto = Vec[Vec[i32]]()
+    rows.append(values)
+    assert(sum(rows[0]) == 7 and max(rows.pop()) == 5)
+    flags: auto = Vec[bool]()
+    flags.append(False)
+    flags.append(True)
+    assert(any(flags) and not all(flags))
+    letters: auto = Vec[char]()
+    letters.append('가')
+    letters.append('\0')
+    assert(min(letters) == '\0' and max(letters) == '가' and all(letters))
+    numbers: auto = Vec[f32]()
+    numbers.append(1.5)
+    numbers.append(-2.0)
+    assert(sum(numbers, start=1.0) == 0.5 and min(numbers) == -2.0)
+
 def capture() -> None:
     xs: auto = make()
     get: auto = lambda i: xs[i]
@@ -173,6 +206,7 @@ def main() -> None:
         audit()
         matrix()
         views()
+    reductions()
     capture()
     bounds()
     print("ok")

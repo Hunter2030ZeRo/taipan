@@ -63,11 +63,13 @@ All fixed-width 8/16/32/64-bit integers use checked arithmetic and explicit nume
 conversions. See [numbers.tp](examples/numbers.tp) for u64 limits and conversion examples.
 
 Python-style builtin calls include `abs`, `min`, `max`, `sum`, `all`, `any`,
-`bool`, `int`, `float`, `ord` and `chr`, with checked static types and no Python
-runtime. See [builtins.tp](examples/builtins.tp) and [supported overloads and
+`bool`, `int`, `float`, `str`, `bin`, `oct`, `hex`, `ord` and `chr`. They use
+checked static types and require no Python runtime. See [builtins.tp](examples/builtins.tp) and [supported overloads and
 differences from Python](docs/builtins.md). Import [`std.math`](examples/math.tp)
 for floating-point functions, checked integer rounding and constants such as
-`math.pi`. The [minimal runtime and Task/async
+`math.pi`. Use [`std.statistics`](examples/statistics.tp) for the mean, median,
+variance and standard deviation of arrays, slices and vectors.
+The [minimal runtime and Task/async
 design](docs/runtime-and-tasks.md) separates current support from proposed
 freestanding execution. The [private Task executor core](docs/task-executor.md)
 is available. Import [`Task` and `Executor`](docs/executors.md) with

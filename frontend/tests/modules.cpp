@@ -63,9 +63,15 @@ def submit() -> i32:
         reject(jobs, "import std.concurrent as jobs\nimport jobs.extra\n", "cannot extend standard module");
         reject(jobs, "import std.timer as jobs\nimport jobs.extra\n", "cannot extend standard module");
         reject(jobs, "import std.math as jobs\nimport jobs.extra\n", "cannot extend standard module");
-        // Embedded math declarations work without a module resolver or LLVM.
+        reject(jobs, "import std.statistics as jobs\nimport jobs.extra\n", "cannot extend standard module");
+        reject(files, "from std.statistics import mean\ndef f() -> f64:\n    return mean([])\n", "non-empty");
+        reject(files, "from std.statistics import mean\ndef f() -> f64:\n    return mean([True])\n", "numeric");
+        reject(files, "from std.statistics import stdev\ndef f() -> f64:\n    return stdev([2])\n", "at least two");
+        reject(files, "from std.statistics import variance\ndef f() -> f64:\n    return variance(3)\n", "Array");
+        // Embedded numeric modules work without a module resolver or LLVM.
         (void)analyze_source(R"(import std.math
 import std.timer
+from std.statistics import mean as average
 from std.math import pi as angle, floor
 
 def compute(n: u16) -> i64:
@@ -73,6 +79,7 @@ def compute(n: u16) -> i64:
     x: f32 = angle
     result: f64 = std.math.sqrt(n) + std.math.sin(x)
     assert(std.math.isfinite(result))
+    assert(std.math.isclose(average([1, 2, 3]), 2, abs_tol=0.0))
     return floor(result)
 )");
         reject(files, "from std.math import missing\n", "has no member");

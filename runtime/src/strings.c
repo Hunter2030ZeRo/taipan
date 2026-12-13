@@ -33,6 +33,30 @@ void *__taipan_str_from_char(uint32_t point) {
     return result;
 }
 
+void *__taipan_str_from_int(uint64_t bits, uint32_t is_signed, uint32_t base) {
+    if (base != 2 && base != 8 && base != 10 && base != 16)
+        __taipan_str_error("Taipan runtime error: invalid integer format base\n");
+    // Signed values arrive sign-extended. Compute the magnitude in unsigned
+    // arithmetic so the most negative i64 is representable as well.
+    const int negative = is_signed && (bits >> 63);
+    uint64_t value = negative ? UINT64_C(0) - bits : bits;
+    char text[1 + 2 + 64]; // optional sign, prefix, binary digits
+    size_t start = sizeof(text);
+    do {
+        text[--start] = "0123456789abcdef"[value % base];
+        value /= base;
+    } while (value);
+    if (base != 10) {
+        text[--start] = base == 2 ? 'b' : base == 8 ? 'o' : 'x';
+        text[--start] = '0';
+    }
+    if (negative) text[--start] = '-';
+    const size_t bytes = sizeof(text) - start;
+    char *result = __taipan_str_alloc((int64_t)bytes);
+    memcpy(result, text + start, bytes);
+    return result;
+}
+
 void __taipan_str_free(void *data) { free((StringHeader *)data - 1); }
 int64_t __taipan_str_bytes(const void *data) { return ((const StringHeader *)data - 1)->bytes; }
 

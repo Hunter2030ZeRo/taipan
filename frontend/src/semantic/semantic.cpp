@@ -136,9 +136,11 @@ void Semantic::check_runtime_symbols(Span span) const {
   for (const auto& [name, function] : functions_) {
     const auto& declaration = ast_.function(function.id);
     const std::string_view symbol = declaration.foreign ? declaration.foreign->symbol : name;
+    if (symbol.starts_with("__taipan_stats_"))
+      throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
     if (symbol.starts_with("__taipan_char_") || symbol.starts_with("__taipan_str_") || symbol.starts_with("__taipan_int_") || symbol.starts_with("__taipan_parse_") || symbol.starts_with("__taipan_array_") || symbol.starts_with("__taipan_slice_") || symbol.starts_with("__taipan_task_") || symbol.starts_with("__taipan_executor_") || symbol == "__taipan_check_shift")
       throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
-    for (const auto* runtime : {"__taipan_print", "__taipan_assert", "__taipan_builtin_empty", "__taipan_check_range_step", "__taipan_buffer_alloc", "__taipan_buffer_free", "__taipan_buffer_read", "__taipan_buffer_write"})
+    for (const auto* runtime : {"__taipan_print", "__taipan_assert", "__taipan_builtin_error", "__taipan_builtin_empty", "__taipan_check_range_step", "__taipan_buffer_alloc", "__taipan_buffer_free", "__taipan_buffer_read", "__taipan_buffer_write"})
       if (symbol == runtime) throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
   }
 }
@@ -169,6 +171,18 @@ std::optional<StringMethod> string_method(std::string_view name, TypeStore& type
   if (name == "count") return StringMethod{BuiltinId::StringCount, types.i64()};
   if (name == "startswith") return StringMethod{BuiltinId::StringStartsWith, types.boolean()};
   if (name == "endswith") return StringMethod{BuiltinId::StringEndsWith, types.boolean()};
+  if (name == "isalpha") return StringMethod{BuiltinId::StringIsAlpha, types.boolean()};
+  if (name == "isalnum") return StringMethod{BuiltinId::StringIsAlnum, types.boolean()};
+  if (name == "isascii") return StringMethod{BuiltinId::StringIsAscii, types.boolean()};
+  if (name == "isdecimal") return StringMethod{BuiltinId::StringIsDecimal, types.boolean()};
+  if (name == "isdigit") return StringMethod{BuiltinId::StringIsDigit, types.boolean()};
+  if (name == "isnumeric") return StringMethod{BuiltinId::StringIsNumeric, types.boolean()};
+  if (name == "isspace") return StringMethod{BuiltinId::StringIsSpace, types.boolean()};
+  if (name == "islower") return StringMethod{BuiltinId::StringIsLower, types.boolean()};
+  if (name == "isupper") return StringMethod{BuiltinId::StringIsUpper, types.boolean()};
+  if (name == "istitle") return StringMethod{BuiltinId::StringIsTitle, types.boolean()};
+  if (name == "isprintable") return StringMethod{BuiltinId::StringIsPrintable, types.boolean()};
+  if (name == "casefold") return StringMethod{BuiltinId::StringCasefold, types.string()};
   if (name == "upper") return StringMethod{BuiltinId::StringUpper, types.string()};
   if (name == "lower") return StringMethod{BuiltinId::StringLower, types.string()};
   if (name == "strip") return StringMethod{BuiltinId::StringStrip, types.string()};
@@ -617,9 +631,21 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         std::vector<TypeId> parameters{model_.types.string()};
         const auto count = call.arguments.size();
         switch (builtin) {
+        case BuiltinId::StringIsAlpha:
+        case BuiltinId::StringIsAlnum:
+        case BuiltinId::StringIsAscii:
+        case BuiltinId::StringIsDecimal:
+        case BuiltinId::StringIsDigit:
+        case BuiltinId::StringIsNumeric:
+        case BuiltinId::StringIsSpace:
+        case BuiltinId::StringIsLower:
+        case BuiltinId::StringIsUpper:
+        case BuiltinId::StringIsTitle:
+        case BuiltinId::StringIsPrintable:
+        case BuiltinId::StringCasefold:
         case BuiltinId::StringUpper:
         case BuiltinId::StringLower:
-          if (count) throw DiagnosticError(DiagnosticKind::Semantic, "case conversion takes no arguments", expr.span);
+          if (count) throw DiagnosticError(DiagnosticKind::Semantic, member->name + " takes no arguments", expr.span);
           break;
         case BuiltinId::StringStrip:
         case BuiltinId::StringLStrip:
@@ -768,10 +794,11 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     const auto builtin = find_builtin(name->name);
     for (std::size_t i = 0; i < call.argument_names.size(); ++i)
       if (!call.argument_names[i].empty()
+          && !(found == functions_.end() && builtin == BuiltinId::MathIsclose && i >= 2)
           && !(found == functions_.end() && i == 1
               && ((builtin == BuiltinId::Sum && call.argument_names[i] == "start")
                   || (builtin == BuiltinId::IntConvert && call.argument_names[i] == "base"))))
-        throw DiagnosticError(DiagnosticKind::Semantic, "named arguments currently require a struct constructor, sum start or int base", expr.span);
+        throw DiagnosticError(DiagnosticKind::Semantic, "named arguments currently require a struct constructor, sum start, int base or isclose tolerance", expr.span);
     if (found != functions_.end()) for (std::size_t i = 0; i < model_.types.size(); ++i)
       if (model_.types.get(TypeId{static_cast<std::uint32_t>(i)}).releaser == found->second.id)
         throw DiagnosticError(DiagnosticKind::Semantic, "resource release function is reserved for automatic cleanup", expr.span);

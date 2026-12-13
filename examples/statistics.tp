@@ -1,0 +1,13 @@
+import std.statistics as stats
+from std.math import isclose
+
+def main() -> None:
+    samples: auto = Vec[i32]()
+    for x in [2, 4, 4, 4, 5, 5, 7, 9]:
+        samples.append(i32(x))
+
+    print("count = " + str(len(samples)))
+    print("mean = " + str(stats.mean(samples)))
+    print("median = " + str(stats.median(samples)))
+    print("population standard deviation = " + str(stats.pstdev(samples)))
+    assert(isclose(stats.variance(samples), 32.0 / 7.0))

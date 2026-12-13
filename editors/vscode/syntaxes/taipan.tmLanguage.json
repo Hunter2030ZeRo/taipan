@@ -180,11 +180,11 @@
       "patterns": [
         {
           "name": "support.function.builtin.taipan",
-          "match": "\\b(?:print|Print|range|len|abs|min|max|sum|all|any|bool|int|float|ord|chr)(?=[ \\t]*\\()"
+          "match": "\\b(?:print|Print|range|len|abs|min|max|sum|all|any|bool|int|float|ord|chr|bin|oct|hex)(?=[ \\t]*\\()"
         },
         {
           "name": "support.function.builtin.taipan",
-          "match": "(?<=\\.)(?:find|rfind|split|rsplit|splitlines|join|count|startswith|endswith|remove|strip|lstrip|rstrip|replace|upper|lower)(?=[ \\t]*\\()"
+          "match": "(?<=\\.)(?:find|rfind|split|rsplit|splitlines|join|count|startswith|endswith|remove|strip|lstrip|rstrip|replace|upper|lower|casefold|isalpha|isalnum|isascii|isdecimal|isdigit|isnumeric|isspace|islower|isupper|istitle|isprintable)(?=[ \\t]*\\()"
         }
       ]
     },

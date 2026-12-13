@@ -7,7 +7,13 @@ struct with the same name retains the existing precedence over a builtin.
 
 [`std.math`](specification.md#math) is an explicit import. For example,
 `from std.math import sqrt` makes `sqrt(9)` available and returns an `f64`.
-See the [math example](../examples/math.tp).
+See the [math example](../examples/math.tp). Use `math.isclose(a, b, abs_tol=1e-8)`
+for comparisons near zero. Specify tolerances by keyword.
+
+[`std.statistics`](specification.md#statistics) provides `mean`, `median`, `variance`,
+`stdev`, `pvariance` and `pstdev` on numeric arrays, slices and vectors. Only
+`median` needs a temporary copy. Sample variance and standard deviation need at
+least two values. See [statistics.tp](../examples/statistics.tp).
 
 ## Numeric and sequence operations
 
@@ -15,10 +21,10 @@ See the [math example](../examples/math.tp).
 | --- | --- | --- |
 | `abs(x)` | Integer, `f32`, `f64` | Same type as `x` |
 | `min(a, b, ...)`, `max(a, b, ...)` | At least two numbers of one type, or chars | Same type |
-| `min(values)`, `max(values)` | Numeric/char `Array` or `Slice` | Element type |
-| `sum(values)` | Numeric `Array` or `Slice` | Element type, starting at zero |
+| `min(values)`, `max(values)` | Numeric/char `Array`, `Slice` or `Vec` | Element type |
+| `sum(values)` | Numeric `Array`, `Slice` or `Vec` | Element type, starting at zero |
 | `sum(values, start)` / `sum(values, start=...)` | Same sequence, `start` of its element type | Element type |
-| `all(values)`, `any(values)` | Numeric/bool/char `Array` or `Slice` | `bool` |
+| `all(values)`, `any(values)` | Numeric/bool/char `Array`, `Slice` or `Vec` | `bool` |
 | `len(value)` | `str`, `Array`, `Slice`, `Vec`, `Buffer` | `i64` |
 
 ```taipan
@@ -58,6 +64,8 @@ empty extrema and heterogeneous comparisons are not implemented.
 
 | Call | Accepted values | Result |
 | --- | --- | --- |
+| `str()`, `str(x)` | No value, number, bool, char, str or `None` | Empty string or text representation |
+| `bin(n)`, `oct(n)`, `hex(n)` | Integer | Lowercase text with base prefix, e.g. `"-0x2a"` |
 | `bool()` | No argument | `False` |
 | `bool(x)` | Number, bool, char, `None`, str, Array, Slice, Vec, Buffer | Truth value |
 | `int()` | No argument | `i64` zero |
@@ -70,6 +78,8 @@ empty extrema and heterogeneous comparisons are not implemented.
 
 ```taipan
 def main() -> None:
+    print(hex(-42))
+    print("port " + str(8080))
     print(int(3.75))
     print(float(3))
     print(bool("Taipan"))
@@ -81,6 +91,12 @@ def main() -> None:
 continue to use `i64`, `f64` and the other existing types. Unlike Python's
 arbitrary-precision integer, `int` is a bounded signed 64-bit conversion. Float
 to integer truncates toward zero; NaN, infinity and out-of-range results fail.
+String conversion of a number or character allocates. An existing string keeps
+its original value and lifetime. Empty, `None` and boolean conversions select
+static strings. Floats use the native print precision (9 or 17 significant
+digits) in the C numeric locale, so `str(1.0)` returns `"1"`. The sign precedes
+the prefix in `bin`, `oct` and `hex`.
+
 User-defined conversion hooks are not implemented. Existing `i8`…`u64`, `f32`, `f64`, `char` and `str(char)` conversions
 retain their previous behavior.
 
@@ -108,6 +124,17 @@ bytes or grapheme clusters; an empty or multi-scalar string fails.
 - `sep.join(parts)` accepts a `Vec[str]` or a strided `Slice[str]`.
 - `rfind(sub, start, stop)` returns the last matching scalar index, or −1.
   Both bounds are optional. The search itself requires no allocation.
+
+## Unicode classification and case folding
+
+Use `text.casefold()` for caseless comparisons such as
+`"Straße".casefold() == "STRASSE".casefold()`. The result can change length.
+
+`isalpha`, `isalnum`, `isascii`, `isdecimal`, `isdigit`, `isnumeric`, `isspace`,
+`islower`, `isupper`, `istitle` and `isprintable` take no arguments and return
+a boolean without constructing a string. Only `isascii` and `isprintable`
+are true for an empty string. Numeric categories differ. For example, `"²"`
+passes `isdigit` and `isnumeric` but fails `isdecimal`.
 
 ## Removing text
 

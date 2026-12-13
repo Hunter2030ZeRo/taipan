@@ -45,6 +45,7 @@ namespaces for `.tp` files, rather than a package runtime.
 [`std.concurrent`](../std/concurrent.hpp) exports `Task`, `Executor`, yield and I/O helpers.
 [`std.timer`](../std/timer.hpp) exports `sleep_ms`.
 [`std.math`](../std/math.hpp) exports [numeric functions and constants](specification.md#math).
+[`std.statistics`](../std/statistics.hpp) provides [sequence statistics](specification.md#statistics).
 The Stage 0 frontend binds these namespaces before searching for source files. Importing them needs no
 module search path. Execution requires the corresponding runtime support.
 
@@ -53,6 +54,7 @@ from std.concurrent import Task, Executor
 from std.timer import sleep_ms
 import std.math as math
 from std.math import sqrt as root
+from std.statistics import mean, median
 ```
 
 Module aliases, qualified imports and renamed members use the same resolution

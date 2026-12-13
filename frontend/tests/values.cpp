@@ -26,6 +26,7 @@ int main() {
             "    a: f32 = 1.25e-3\n    b: auto = .5\n    c: auto = f32(b)\n"
             "    d: auto = f64(a)\n    text: auto = \"가🙂\\0\"\n"
             "    saved: auto = text\n    text = text.upper()\n"
+            "    folded: auto = text.casefold()\n    alpha: auto = folded.isalpha()\n"
             "    size: auto = len(text)\n    part: auto = text[-1]\n"
             "    slice: auto = text[::-1]\n    found: auto = text.find(\"🙂\", 0, 2)\n"
             "    repeated: auto = 2 * text\n    changed: auto = text.replace(\"가\", \"나\", 1)\n"
@@ -39,7 +40,7 @@ int main() {
             const auto& name = std::get<AstVariableStmt>(result.ast.stmt(id).kind).name;
             const auto expected = name == "a" || name == "c" ? model.types.f32()
                 : name == "b" || name == "d" ? model.types.f64()
-                : name == "starts" || name == "ends" ? model.types.boolean()
+                : name == "starts" || name == "ends" || name == "alpha" ? model.types.boolean()
                 : name == "size" || name == "found" || name == "occurrences" ? model.types.i64() : model.types.string();
             require(info.type == expected, "wrong str or float inference");
         }
@@ -65,6 +66,10 @@ int main() {
         reject("def f() -> None:\n    s: str = \"a\"\n    s[0] = \"b\"\n", "strings are immutable");
         reject("def f() -> None:\n    print(\"a\" - \"b\")\n", "invalid binary operand type");
         reject("def f() -> None:\n    print(\"a\".upper(1))\n", "takes no arguments");
+        reject("def f() -> None:\n    print(\"a\".isalpha(1))\n", "takes no arguments");
+        reject("def f() -> None:\n    print(\"a\".isdecimal(x=1))\n", "takes no arguments");
+        reject("def f() -> None:\n    print(\"a\".casefold(1))\n", "takes no arguments");
+        reject("def f() -> str:\n    return \"a\".isnumeric()\n", "expected str");
         reject("def f() -> None:\n    print(\"a\".find())\n", "one to three");
         reject("def f() -> None:\n    print(\"a\".count(\"x\", 0, 1, 2))\n", "one to three");
         reject("def f() -> None:\n    print(\"a\".startswith('a'))\n", "expected str");

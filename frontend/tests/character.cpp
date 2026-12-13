@@ -53,7 +53,7 @@ int main() {
             reject("def f() -> char:\n    return '" + bytes + "'\n", "Unicode scalar");
         for (const auto expression : {"char(-1)", "char(55296)", "char(57343)", "char(1114112)", "char(u64(18446744073709551615))", "char(\"\")", "char(\"ab\")"})
             reject(std::string("def f() -> char:\n    return ") + expression + "\n", "Unicode scalar");
-        for (const auto expression : {"'a' + 'b'", "'a' * 'b'", "~'a'", "-'a'", "char(True)", "char(1.0)", "str(1)", "f32('a')"})
+        for (const auto expression : {"'a' + 'b'", "'a' * 'b'", "~'a'", "-'a'", "char(True)", "char(1.0)", "f32('a')"})
             reject(std::string("def f() -> None:\n    x: auto = ") + expression + "\n", expression[0] == '\'' ? "invalid binary" : "requires");
         reject("def f() -> char:\n    return 65\n", "integer literal requires");
         reject("def f() -> char:\n    return \"A\"\n", "expected char");

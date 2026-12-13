@@ -26,6 +26,14 @@ with tempfile.TemporaryDirectory(prefix="builtins space ", dir=work) as temporar
     print(value)
     return value
 
+@no_alloc
+def same(value: str) -> str:
+    return str(value)
+
+@no_alloc
+def flag(value: bool) -> str:
+    return str(value)
+
 def dynamic_abs(value: i64) -> i64:
     return abs(value)
 
@@ -37,6 +45,25 @@ def dynamic_chr(value: i64) -> str:
 
 def subtotal(values: Slice[i32]) -> i32:
     return sum(values)
+
+'''
+    definitions += r'''def check_format() -> None:
+    assert(str() == "" and str(None) == "None")
+    assert(flag(True) == "True" and flag(False) == "False")
+    assert(str('가') == "가" and str("a\0b") == "a\0b")
+    assert(str(2.75) == "2.75" and str(f32(-2.5)) == "-2.5")
+    assert(str(-0.0) == "-0" and str(1.0 / 0.0) == "inf")
+    assert(float(str(1.2345678901234567)) == 1.2345678901234567)
+    assert(f32(float(str(f32(1.23456789)))) == f32(1.23456789))
+    assert(bin(0) == "0b0" and oct(0) == "0o0" and hex(0) == "0x0")
+    assert(int(hex(-123), 0) == -123 and int(bin(-123), 0) == -123)
+    formatted: str = str(123)
+    retained: str = same(formatted)
+    formatted = hex(100)
+    assert(retained == "123" and formatted == "0x64")
+    for index in range(32):
+        formatted = same(str(index))
+        assert(int(formatted) == index)
 
 '''
     body = r'''assert(int() == 0 and float() == 0.0 and not bool())
@@ -61,6 +88,7 @@ assert(ord('A') == 65 and ord("가") == 44032 and dynamic_ord("😀") == 128512)
 assert(chr(65) == "A" and chr(0) == "\0" and dynamic_chr(128512) == "😀")
 assert(ord(chr(1114111)) == 1114111)
 assert(len(chr(44032)) == 1)
+check_format()
 buffer: Buffer = Buffer(3)
 assert(len(buffer) == 3 and bool(buffer))
 empty_buffer: Buffer = Buffer(0)
@@ -98,6 +126,16 @@ assert(sum([marker(4), marker(5)], marker(6)) == 15)
         body += f'assert(any(v_{integer}) == {any(vals)} and all(v_{integer}) == {all(vals)})\n'
         value = 4 if integer.startswith('u') else -4
         body += f'n_{integer}: {integer} = {value}\nassert(abs(n_{integer}) == 4)\n'
+    for integer in ('i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'isize', 'usize'):
+        definitions += f'def format_{integer}() -> None:\n'
+        body += f'format_{integer}()\n'
+        width = 64 if integer.endswith('size') else int(integer[1:])
+        limit = 1 << (width - int(integer.startswith('i')))
+        for suffix, n in [('low', -limit if integer.startswith('i') else 0), ('high', limit - 1)]:
+            name = f'{integer}_{suffix}'
+            definitions += f'    {name}: {integer} = {n}\n'
+            for conversion in (str, bin, oct, hex):
+                definitions += f'    assert({conversion.__name__}({name}) == "{conversion(n)}")\n'
     body += 'print("builtins passed")\n'
     source.write_text(definitions + 'def main() -> None:\n' + ''.join('    ' + line + '\n' for line in body.splitlines()))
     run(tools, 'tests', source)
@@ -159,8 +197,14 @@ assert(sum([marker(4), marker(5)], marker(6)) == 15)
     source.write_text('@no_alloc\ndef pure(values: Slice[i32]) -> i32:\n    return sum(values)\n')
     run(compiler, source, '--check')
 
+    for value in ('str(1)', 'str(1.0)', 'bin(42)', 'oct(0)', 'hex(-1)'):
+        source.write_text(f'@no_alloc\ndef bad() -> str:\n    return {value}\n')
+        run(compiler, source, '--check', failure=True, contains='@no_alloc function may allocate')
+    source.write_text('@no_alloc\ndef empty() -> str:\n    return str()\n@no_alloc\ndef none() -> str:\n    return str(None)\n')
+    run(compiler, source, '--check')
+
     # Basic string operations must no longer pull the ICU archive object.
-    for text, icu in (("print(chr(44032))", False), ('print("ABC".lower())', True)):
+    for text, icu in (("print(chr(44032))", False), ("print(hex(-42))", False), ('print("ABC".lower())', True)):
         source.write_text('def main() -> None:\n    ' + text + '\n')
         run(compiler, source, '-o', binary)
         dependencies = run('readelf', '-d', binary).stdout

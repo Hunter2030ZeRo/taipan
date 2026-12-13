@@ -3,6 +3,9 @@ add_library(taipan_runtime STATIC
     src/timer.c
     src/task.c
     src/builtins.c
+    src/statistics.c
+    src/statistics_median.c
+    src/statistics_stdev.c
     src/parse_numbers.c
     src/parse_float.c
     src/character.c
@@ -11,6 +14,7 @@ add_library(taipan_runtime STATIC
     src/vector.c
     src/test.c
     src/strings.c
+    src/format_float.c
     src/strings_unicode.c
     src/strings_split.c
     src/integer.c
@@ -26,3 +30,6 @@ target_include_directories(taipan_runtime
 target_include_directories(taipan_runtime PRIVATE ${PROJECT_SOURCE_DIR}/frontend/include)
 find_package(Threads REQUIRED)
 target_link_libraries(taipan_runtime PUBLIC ICU::uc ICU::data Threads::Threads)
+if(UNIX)
+    target_link_libraries(taipan_runtime PUBLIC m)
+endif()

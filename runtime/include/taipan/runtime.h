@@ -24,9 +24,23 @@ void __taipan_print(uint32_t kind, uint64_t scalar, const char *data, size_t len
 uint32_t __taipan_char_from_int(uint64_t bits, uint32_t is_signed, uint64_t source_offset);
 uint32_t __taipan_char_from_str(const char *data, int64_t bytes, uint64_t source_offset);
 void *__taipan_str_from_char(uint32_t point);
+void *__taipan_str_from_int(uint64_t bits, uint32_t is_signed, uint32_t base);
+void *__taipan_str_from_float(double value, uint32_t is_f32);
 int64_t __taipan_parse_int(const char *text, int64_t bytes, int64_t base, uint64_t offset);
 double __taipan_parse_float(const char *text, int64_t bytes, uint64_t offset);
 void __taipan_builtin_empty(uint64_t source_offset);
+void __taipan_builtin_error(const char *message, uint64_t source_offset);
+
+enum TaipanNumberKind { TAIPAN_SIGNED, TAIPAN_UNSIGNED, TAIPAN_FLOAT };
+double __taipan_stats_mean(const void *data, int64_t n, int64_t stride, uint32_t kind,
+        uint32_t width, uint64_t offset);
+double __taipan_stats_median(const void *data, int64_t n, int64_t stride, uint32_t kind,
+        uint32_t width, uint64_t offset);
+double __taipan_stats_variance(const void *data, int64_t n, int64_t stride, uint32_t kind,
+        uint32_t width, uint64_t offset, uint32_t sample);
+double __taipan_stats_stdev(const void *data, int64_t n, int64_t stride, uint32_t kind,
+        uint32_t width, uint64_t offset, uint32_t sample);
+
 /* Hosted std.timer pauses a local task, or the calling thread outside one. */
 void __taipan_sleep_ms(int64_t delay, uint64_t offset);
 void __taipan_int_check(uint32_t failed, uint64_t source_offset);
@@ -81,7 +95,14 @@ void *__taipan_str_replace(const char *data, int64_t bytes, const char *old, int
 void *__taipan_str_strip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);
 void *__taipan_str_lstrip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);
 void *__taipan_str_rstrip(const char *data, int64_t bytes, const char *chars, int64_t nchar, uint32_t explicit_chars);
-void *__taipan_str_case(const char *data, int64_t bytes, uint32_t upper);
+enum TaipanStringCase { TAIPAN_STR_LOWER, TAIPAN_STR_UPPER, TAIPAN_STR_CASEFOLD };
+void *__taipan_str_case(const char *data, int64_t bytes, uint32_t mode);
+enum TaipanStringPredicate {
+    TAIPAN_STR_ALPHA, TAIPAN_STR_ALNUM, TAIPAN_STR_ASCII, TAIPAN_STR_DECIMAL, TAIPAN_STR_DIGIT,
+    TAIPAN_STR_NUMERIC, TAIPAN_STR_SPACE, TAIPAN_STR_LOWERCASE, TAIPAN_STR_UPPERCASE,
+    TAIPAN_STR_TITLE, TAIPAN_STR_PRINTABLE
+};
+uint32_t __taipan_str_test(const char *data, int64_t bytes, uint32_t predicate);
 
 #ifdef __cplusplus
 }
