@@ -144,7 +144,7 @@
         },
         {
           "name": "keyword.control.flow.taipan",
-          "match": "\\b(?:return|unsafe|try)\\b"
+          "match": "\\b(?:return|unsafe|try|comptime)\\b"
         },
         {
           "name": "storage.type.function.taipan",

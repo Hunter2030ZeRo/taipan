@@ -84,6 +84,8 @@ void shift_function(AstFunction& function, std::size_t base) {
 }
 Ast relocate(const Ast& source, std::size_t base, const std::string& path) {
     Ast result;
+    result.has_comptime = source.has_comptime;
+    result.comptime = source.comptime;
     for (auto value : source.expressions()) {
         value.span = shifted(value.span, base);
         if (auto* lambda = std::get_if<AstLambdaExpr>(&value.kind))
@@ -124,7 +126,12 @@ Ast relocate(const Ast& source, std::size_t base, const std::string& path) {
 }
 
 struct Namespace;
-struct Binding { std::string symbol; std::shared_ptr<Namespace> space; std::optional<std::string> constant; };
+struct Binding {
+    std::string symbol;
+    std::shared_ptr<Namespace> space;
+    std::optional<std::string> constant;
+    bool comptime{};
+};
 struct Namespace {
     std::string label;
     bool virtual_space{};
@@ -200,6 +207,7 @@ struct Composer {
     std::vector<std::string> stack;
     Ast output;
     std::map<std::string, std::shared_ptr<Namespace>> standard_spaces{};
+    std::vector<std::size_t> initialization_order{};
 
     std::shared_ptr<Namespace> imported_space(const AstModuleImport& item, const Unit& current) {
         if (item.module == "core") {
@@ -268,7 +276,12 @@ struct Composer {
         catch (DiagnosticError& error) { error.span = shifted(error.span, base); throw; }
         for (const auto& item : current.ast.imports) current.foreign_aliases.insert(item.alias);
         resolve_imports(current.ast, foreign);
-        if (id == 0 && current.ast.module_imports.empty()) { current.loading = false; stack.pop_back(); return id; }
+        if (id == 0 && current.ast.module_imports.empty() && current.ast.comptime.empty()) {
+            initialization_order.push_back(id);
+            current.loading = false;
+            stack.pop_back();
+            return id;
+        }
         declarations(current);
         for (const auto& item : current.ast.module_imports) {
             const auto target = imported_space(item, current);
@@ -286,6 +299,7 @@ struct Composer {
                 bind_import(*current.space, names.front(), std::move(binding), item.span);
             }
         }
+        initialization_order.push_back(id);
         current.loading = false;
         stack.pop_back();
         return id;
@@ -294,7 +308,7 @@ struct Composer {
     void declarations(Unit& unit) {
         for (const auto& name : unit.foreign_aliases)
             unit.space->members.emplace(name, Binding{{}, std::make_shared<Namespace>(Namespace{name, false, {}}), {}});
-        auto declaration = [&](std::string name, Span span, std::optional<std::string> constant = {}) {
+        auto declaration = [&](std::string name, Span span, std::optional<std::string> constant = {}, bool comptime = false) {
             if (name.starts_with("__taipan_module_")) throw DiagnosticError(DiagnosticKind::Semantic, "reserved module implementation name", span);
             if (unit.foreign_aliases.contains(name)) throw DiagnosticError(DiagnosticKind::Semantic, "import alias cannot be shadowed: " + name, span);
             auto names = components(name);
@@ -308,7 +322,7 @@ struct Composer {
                 space = binding.space;
             }
             // Duplicate declarations retain the existing semantic diagnostics.
-            space->members.try_emplace(names.back(), Binding{qualified(unit, name), {}, std::move(constant)});
+            space->members.try_emplace(names.back(), Binding{qualified(unit, name), {}, std::move(constant), comptime});
         };
         auto nominal = [&](const auto& value) {
             if (find_builtin(value.name) == BuiltinId::IntegerConvert || value.name == "Array" || value.name == "Slice" || value.name == "Vec"
@@ -316,6 +330,11 @@ struct Composer {
                 throw DiagnosticError(DiagnosticKind::Semantic, "reserved type name: " + value.name, value.span);
             declaration(value.name, value.span);
         };
+        for (const auto id : unit.ast.comptime) {
+            const auto& statement = unit.ast.stmt(id);
+            if (const auto* variable = std::get_if<AstVariableStmt>(&statement.kind))
+                declaration(variable->name, statement.span, {}, true);
+        }
         for (const auto& value : unit.ast.structures()) nominal(value);
         for (const auto& value : unit.ast.enums()) nominal(value);
         for (const auto& value : unit.ast.protocols()) nominal(value);
@@ -365,11 +384,42 @@ struct Composer {
         }
         return Resolved{std::move(binding), {names.begin() + i, names.end()}};
     }
+    AstExprId reference(const Resolved& found, Span span) {
+        AstExprKind kind = AstNameExpr{found.binding.symbol};
+        if (found.binding.constant) kind = AstIntegerExpr{*found.binding.constant};
+        else if (const auto* literal = math::literal(found.binding.symbol)) kind = AstFloatExpr{literal};
+        auto value = output.add_expr({std::move(kind), span});
+        for (const auto& member : found.members) value = output.add_expr({AstMemberExpr{value, member}, span});
+        return value;
+    }
+    // Before import resolution, data[i].field and Type[T].Variant have
+    // identical syntax. Only the resolved declaration distinguishes them.
+    AstExprId data_access(const Unit& unit, const Resolved& found, const std::vector<AstNamedType>& arguments,
+                          const Scope& scope, Span span) {
+        const auto object = reference(found, span);
+        if (arguments.empty()) return object;
+        if (arguments.size() != 1) throw DiagnosticError(DiagnosticKind::Semantic, "expected a single index", span);
+        const auto index = type(unit, arguments.front(), scope);
+        if (!index.arguments.empty() || index.pointers || index.array_length)
+            throw DiagnosticError(DiagnosticKind::Semantic, "expected an index expression", index.span);
+        const auto id = index.value_expr ? *index.value_expr : output.add_expr({AstNameExpr{index.name}, index.span});
+        return output.add_expr({AstIndexExpr{object, id}, span});
+    }
     AstNamedType type(const Unit& unit, AstNamedType value, const Scope& scope) {
         if (const auto found = resolve(unit, value.name, scope.parameters, value.span)) {
+            if (found->binding.comptime) {
+                if (scope.locals.contains(value.name)) return value;
+                if (value.pointers) throw DiagnosticError(DiagnosticKind::Semantic, "a comptime value is not a pointer type", value.span);
+                if (!found->members.empty() || !value.arguments.empty()) {
+                    AstNamedType argument{"", value.span};
+                    argument.value_expr = data_access(unit, *found, value.arguments, scope, value.span);
+                    return argument;
+                }
+            }
             if (found->binding.space || found->binding.constant || !found->members.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "imported name is not a type", value.span);
             value.name = found->binding.symbol;
         }
+        if (value.value_expr) value.value_expr = expression(unit, *value.value_expr, scope);
         for (auto& argument : value.arguments) argument = type(unit, std::move(argument), scope);
         return value;
     }
@@ -433,12 +483,14 @@ struct Composer {
         }
         if (path) if (const auto found = resolve(unit, *path, scope.locals, result.span)) {
             if (found->binding.space) throw DiagnosticError(DiagnosticKind::Semantic, "module namespace cannot be used as a value", result.span);
-            AstExprKind kind = AstNameExpr{found->binding.symbol};
-            if (found->binding.constant) kind = AstIntegerExpr{*found->binding.constant};
-            else if (const auto* literal = math::literal(found->binding.symbol)) kind = AstFloatExpr{literal};
-            auto value = output.add_expr({std::move(kind), result.span});
-            for (const auto& member : found->members) value = output.add_expr({AstMemberExpr{value, member}, result.span});
-            return value;
+            return reference(*found, result.span);
+        }
+        if (const auto* applied = std::get_if<AstTypeApplyExpr>(&result.kind)) {
+            if (const auto base = expression_path(unit.ast, applied->object)) {
+                const auto found = resolve(unit, *base, scope.locals, result.span);
+                if (found && found->binding.comptime)
+                    return data_access(unit, *found, applied->arguments, scope, result.span);
+            }
         }
         auto child = [&](AstExprId& value) { value = expression(unit, value, scope); };
         std::visit([&](auto& value) {
@@ -483,7 +535,7 @@ struct Composer {
         for (const auto id : source) {
             auto statement = unit.ast.stmt(id);
             if (const auto* var = std::get_if<AstVariableStmt>(&statement.kind);
-                var && std::holds_alternative<AstLambdaExpr>(unit.ast.expr(var->initializer).kind)) {
+                var && !var->comptime && std::holds_alternative<AstLambdaExpr>(unit.ast.expr(var->initializer).kind)) {
                 if (var->type.name != "auto" || var->type.pointers || !var->type.arguments.empty())
                     throw DiagnosticError(DiagnosticKind::Semantic, "a lambda binding requires auto", var->type.span);
                 if (scope.locals.contains(var->name))
@@ -523,7 +575,8 @@ struct Composer {
                 } else if constexpr (std::is_same_v<T, AstWithStmt>) {
                     expr(value.context); auto inner = scope; local(unit, inner, value.name, statement.span);
                     value.body = body(unit, value.body, inner);
-                } else if constexpr (std::is_same_v<T, AstUnsafeStmt>) value.body = body(unit, value.body, scope);
+                } else if constexpr (std::is_same_v<T, AstUnsafeStmt> || std::is_same_v<T, AstComptimeStmt>)
+                    value.body = body(unit, value.body, scope);
                 else if constexpr (std::is_same_v<T, AstMatchStmt>) {
                     expr(value.value);
                     for (auto& arm : value.arms) {
@@ -550,7 +603,17 @@ struct Composer {
         value.body = body(unit, value.body, scope);
         return value;
     }
+    void append_comptime(const Unit& unit) {
+        for (const auto id : unit.ast.comptime) {
+            // Global names must remain qualified even in subsequent initializers.
+            const auto statement = body(unit, {id}, {}).front();
+            if (auto* variable = std::get_if<AstVariableStmt>(&output.edit_stmt(statement).kind))
+                variable->name = qualified(unit, variable->name);
+            output.comptime.push_back(statement);
+        }
+    }
     void append(const Unit& unit) {
+        output.has_comptime |= unit.ast.has_comptime;
         const auto struct_base = output.structures().size(), function_base = output.functions().size();
         for (auto value : unit.ast.functions()) {
             Scope scope;
@@ -602,13 +665,15 @@ Ast resolve_modules(std::string_view source, const ForeignResolver& foreign, con
     Composer composer{foreign, options, sources, {}, {}, {}, {}};
     composer.load({options.source_path.empty() ? "<memory>" : options.source_path, std::string(source)}, {});
     const auto& entry = composer.units.front()->ast;
-    if (composer.units.size() == 1 && entry.module_imports.empty() &&
+    if (composer.units.size() == 1 && entry.module_imports.empty() && entry.comptime.empty() &&
         std::none_of(entry.expressions().begin(), entry.expressions().end(),
                      [](const auto& expr) { return std::holds_alternative<AstLambdaExpr>(expr.kind); }))
         return std::move(composer.units.front()->ast);
     // Keep entry declarations first so its main/test names and legacy IDs retain
     // their role. All units are parsed before generic/semantic resolution.
     for (const auto& unit : composer.units) composer.append(*unit);
+    // Evaluate imported constants before any module that depends on them.
+    for (const auto id : composer.initialization_order) composer.append_comptime(*composer.units[id]);
     return std::move(composer.output);
 }
 }

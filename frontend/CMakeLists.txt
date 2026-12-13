@@ -18,6 +18,10 @@ add_library(taipan_frontend
     src/semantic/task.cpp
     src/semantic/enum.cpp
     src/semantic/generic.cpp
+    src/semantic/comptime.cpp
+    src/semantic/comptime_eval.cpp
+    src/semantic/comptime_scalar.cpp
+    src/semantic/comptime_layout.cpp
     src/semantic/instantiate.cpp
     src/semantic/pointer.cpp
     src/semantic/integer.cpp
@@ -77,6 +81,12 @@ if(BUILD_TESTING)
     add_executable(taipan_frontend_foreign_tests tests/foreign.cpp)
     target_link_libraries(taipan_frontend_foreign_tests PRIVATE taipan_frontend)
     add_test(NAME frontend_foreign_pipeline COMMAND taipan_frontend_foreign_tests)
+    add_executable(taipan_frontend_comptime_tests tests/comptime.cpp)
+    target_link_libraries(taipan_frontend_comptime_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_comptime_pipeline COMMAND taipan_frontend_comptime_tests)
+    add_executable(taipan_frontend_value_generic_tests tests/value-generics.cpp)
+    target_link_libraries(taipan_frontend_value_generic_tests PRIVATE taipan_frontend)
+    add_test(NAME frontend_value_generic_pipeline COMMAND taipan_frontend_value_generic_tests)
     add_executable(taipan_frontend_generic_tests tests/generic.cpp)
     target_link_libraries(taipan_frontend_generic_tests PRIVATE taipan_frontend)
     add_test(NAME frontend_generic_pipeline COMMAND taipan_frontend_generic_tests)

@@ -373,7 +373,8 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         count(1, 1, "builtin requires exactly one argument");
         const auto integer_target = model_.types.named_integer(name);
         auto source = source_type(call.arguments.front());
-        if (integer_target && std::holds_alternative<AstIntegerExpr>(ast_.expr(call.arguments.front()).kind)) source = *integer_target;
+        if (integer_target && !ast_.expr(call.arguments.front()).constant_type &&
+            std::holds_alternative<AstIntegerExpr>(ast_.expr(call.arguments.front()).kind)) source = *integer_target;
         if (!model_.types.is_numeric(source) && !(integer_target && source == model_.types.character())) fail("numeric conversion requires a numeric value");
         expression(call.arguments.front(), source);
         const auto type = integer_target ? *integer_target : builtin == BuiltinId::Float32 ? model_.types.f32() : model_.types.f64();

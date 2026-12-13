@@ -1,0 +1,27 @@
+def square(n: i64) -> i64:
+    return n * n
+
+comptime Width: auto = square(2)
+
+struct Vector[T, comptime N: i64]:
+    data: Array[T, N]
+
+    def width(self) -> i64:
+        return N
+
+def dot[comptime N: i64](a: Array[i32, N], b: Array[i32, N]) -> i32:
+    comptime:
+        assert(N > 0)
+    total: i32 = 0
+    for i in range(N):
+        total = total + a[i] * b[i]
+    return total
+
+def main() -> None:
+    a: Vector[i32, Width] = Vector([1, 2, 3, 4])
+    comptime b: Array[i32, Width] = [10, 20, 30, 40]
+    comptime expected: auto = dot([1, 2, 3, 4], b)
+    print(a.width())
+    print(expected)
+    print(dot(a.data, b))
+    print(dot[2 + 2](a.data, b))

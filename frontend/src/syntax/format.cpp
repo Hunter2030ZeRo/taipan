@@ -3,6 +3,7 @@
 #include "taipan/syntax/parser.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
@@ -74,9 +75,17 @@ std::string format_source(std::string_view source) {
     const auto lexed = Lexer(source).lex_with_trivia();
     const auto ast = Parser(lexed.tokens).parse();
     std::set<std::size_t> type_stars, bound_colons, with_headers;
-    auto type = [&](const AstNamedType& type) {
-        for (const auto& token : lexed.tokens)
-            if (token.kind == TokenKind::Star && token.span.start >= type.span.start && token.span.end <= type.span.end) type_stars.insert(token.span.start);
+    std::function<void(const AstNamedType&)> type = [&](const AstNamedType& named) {
+        for (const auto& argument : named.arguments) type(argument);
+        // Only the trailing stars belong to a pointer type. A value
+        // argument or an array extent can contain ordinary multiplication.
+        auto remaining = named.pointers;
+        if (!remaining) return;
+        for (auto it = lexed.tokens.rbegin(); it != lexed.tokens.rend() && remaining; ++it) {
+            if (it->span.end > named.span.end || it->kind != TokenKind::Star) continue;
+            type_stars.insert(it->span.start);
+            --remaining;
+        }
     };
     auto generics = [&](const auto& parameters) {
         for (const auto& parameter : parameters) if (parameter.bound) {

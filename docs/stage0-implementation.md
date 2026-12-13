@@ -102,7 +102,7 @@ argument cache reuses instances, and an expanding-instantiation limit diagnoses
 unbounded growth. Abstract operations are checked against declared proto contracts;
 complete concrete type/memory checks follow for each instance. The initial abstract
 checker is conservative, not a full symbolic evaluator. Additional method parameters,
-associated types/constants, defaults, variadics, specialization and comptime values
+associated types/constants, defaults, variadics and partial specialization
 remain unsupported. Callers requiring elaboration use `analyze_source`; the low-level
 Semantic API consumes concrete AST declarations.
 
@@ -687,8 +687,8 @@ retains the left type. Negative counts and counts >= the left type's bit width
 are checked statically when possible and otherwise by a nonallocating helper
 before LLVM shifts. Signed right shift is arithmetic; unsigned right shift is logical.
 Left shift discards bits beyond the fixed width and carries no LLVM overflow flags.
-The constant checker is limited integer expression evaluation for diagnostics,
-not a source-level comptime facility. It follows the checked arithmetic policy
+The diagnostic constant checker and the source-level comptime evaluator share
+checked integer primitives. It follows the checked arithmetic policy
 above; fixed-width bitwise/shift semantics remain distinct from arithmetic overflow.
 These operators and helpers are permitted in @no_alloc functions.
 
@@ -705,8 +705,14 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
 - Associated types/constants, default proto implementations,
   proto refinement, dynamic dispatch and property requirements are not implemented.
   Generic substitution is implemented through frontend instance elaboration.
-- Evaluation stage is distinct from symbol kind; actual comptime evaluation is
-  not implemented. Its unresolved surface syntax is not accepted.
+- [Compile-time evaluation](../examples/comptime.tp) supports immutable module
+  and local bindings, scoped blocks, ordinary function calls and recursion.
+  The frontend evaluates checked integer, boolean, character, array and plain
+  struct operations before runtime lowering. Generic bodies are prepared after
+  substitution. Configuration-dependent effects, unsafe operations, FFI,
+  managed allocations, method dispatch and floating/string evaluation are excluded.
+  Expression depth and evaluation work are bounded. See section 9 of the
+  [specification](specification.md) for details.
 - Semantic annotations include lifetime dependency metadata and an `Inferred` access mode.
   Buffer now has an initial Non-Copy ownership, access and cleanup proof. General
   resource sum/array/view containers, general borrowed view lifetime solving,
@@ -864,8 +870,9 @@ Property access contracts remain future work; generic instance elaboration is im
 ## Fixed-length arrays
 
 `Array[T, N]` is implemented through the existing frontend → TIR → LLVM pipeline.
-`N` currently requires a nonnegative integer literal in the i64 length range;
-general comptime value parameters are deferred. Array literals accept trailing
+`N` accepts nonnegative compile-time integers in the i64 length range. A direct
+`comptime N: i64` parameter can be inferred from an array extent. Derived
+extents are checked after inference. Array literals accept trailing
 commas and implicit continuation across bracket/parenthesis lines. An explicit
 array context supplies the element type (`a: Array[i32, 3] = [1, 2, 3]`), including
 empty arrays. Without context, numeric elements default to i64/f64 and empty

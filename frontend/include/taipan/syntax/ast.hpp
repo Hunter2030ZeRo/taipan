@@ -7,6 +7,7 @@
 #include <variant>
 #include <vector>
 #include <memory>
+#include <map>
 
 #include "taipan/support/ids.hpp"
 #include "taipan/support/span.hpp"
@@ -49,8 +50,12 @@ struct AstNamedType {
   std::vector<AstNamedType> arguments{};
   unsigned pointers{};
   std::optional<std::uint64_t> array_length{};
+  // Unevaluated array extent or value argument. A bare name stays ambiguous
+  // until the corresponding generic parameter is known.
+  std::optional<AstExprId> value_expr{};
+  std::string value_type{};
 };
-struct AstGenericParameter { std::string name; std::optional<AstNamedType> bound; Span span; };
+struct AstGenericParameter { std::string name; std::optional<AstNamedType> bound; Span span; bool comptime{}; };
 struct AstTypeApplyExpr { AstExprId object; std::vector<AstNamedType> arguments; };
 struct AstAddressExpr { AstExprId operand; };
 struct AstDereferenceExpr { AstExprId operand; };
@@ -118,6 +123,7 @@ using AstExprKind = std::variant<AstIntegerExpr, AstStringExpr, AstCharExpr, Ast
 struct AstExpr {
   AstExprKind kind;
   Span span;
+  std::optional<AstNamedType> constant_type{};
 };
 
 struct AstVariableStmt {
@@ -125,6 +131,7 @@ struct AstVariableStmt {
   AstNamedType type;
   AstExprId initializer;
   bool capture{};
+  bool comptime{};
 };
 
 struct AstReturnStmt {
@@ -175,13 +182,14 @@ struct AstPattern {
 };
 struct AstMatchArm { AstPattern pattern; std::vector<AstStmtId> body; Span span; };
 struct AstMatchStmt { AstExprId value; std::vector<AstMatchArm> arms; };
+struct AstComptimeStmt { std::vector<AstStmtId> body; };
 struct AstUnsafeStmt { std::vector<AstStmtId> body; };
 struct AstWithStmt { AstExprId context; std::string name; std::vector<AstStmtId> body; };
 struct AstPointerAssignStmt { AstExprId pointer, value; };
 
 using AstStmtKind =
     std::variant<AstVariableStmt, AstAssignStmt, AstFieldAssignStmt, AstReturnStmt, AstExprStmt, AstIfStmt,
-                 AstWhileStmt, AstForStmt, AstBreakStmt, AstContinueStmt, AstMatchStmt, AstUnsafeStmt, AstWithStmt, AstPointerAssignStmt>;
+                 AstWhileStmt, AstForStmt, AstBreakStmt, AstContinueStmt, AstMatchStmt, AstComptimeStmt, AstUnsafeStmt, AstWithStmt, AstPointerAssignStmt>;
 
 struct AstStmt {
   AstStmtKind kind;
@@ -258,6 +266,11 @@ struct AstEnum { std::string name; std::vector<AstEnumVariant> variants; Span sp
 
 class Ast {
 public:
+  bool has_comptime{};
+  std::vector<AstStmtId> comptime;
+  // Layout queries disappear during folding. Keep their concrete subjects
+  // for normal semantic validation, including generic protocol constraints.
+  mutable std::map<std::string, AstNamedType> comptime_layouts;
   std::vector<AstImport> imports;
   std::vector<AstModuleImport> module_imports;
   std::vector<AstForeignAlias> foreign_types;
@@ -267,6 +280,7 @@ public:
   const std::vector<AstStmt>& statements() const { return statements_; }
   const std::vector<AstExpr>& expressions() const { return expressions_; }
   void preserve_generic_source(std::shared_ptr<const Ast> source) { generic_source_ = std::move(source); }
+  AstStmt& edit_stmt(AstStmtId id) { return statements_.at(id.value); }
   AstExpr& edit_expr(AstExprId id) { return expressions_.at(id.value); }
   void set_declarations(std::vector<AstFunction> functions, std::vector<AstStruct> structures,
                         std::vector<AstEnum> enums, std::vector<AstProto> protocols) {

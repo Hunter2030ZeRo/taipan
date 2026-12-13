@@ -44,6 +44,42 @@ int main() {
             }
         }
         (void)analyze_source("import geometry\nstruct Holder:\n    value: i32\ndef f(geometry: Holder) -> i32:\n    return geometry.value\n", {}, files.options());
+        // Compile-time declarations run in dependency order, while ordinary
+        // declarations keep their original module and function identities.
+        Files extents{{{"base", "comptime N: i64 = 1\ndef twice(n: i64) -> i64:\n    return n * 2\n"},
+                       {"shape", R"(import base
+comptime N: auto = base.twice(base.N)
+def first[T, comptime Count: i64](items: Array[T, Count]) -> T:
+    comptime:
+        assert(Count > 0)
+    return items[0]
+)"}}};
+        (void)analyze_source(R"(import shape as s
+from base import N as one
+comptime N: auto = s.N + one
+comptime:
+    assert(N == 3)
+def f() -> i32:
+    items: Array[i32, N - one] = [1, 2]
+    return s.first[i32, s.N](items) + s.first[i32, one * 2](items)
+)", {}, extents.options());
+        reject(extents, "from shape import N\ncomptime N: i64 = 5\n", "conflicting");
+        extents.text["data"] = R"(struct Point:
+    x: i64
+comptime points: auto = [Point(2)]
+comptime lengths: auto = [2]
+)";
+        (void)analyze_source(R"(import data
+from data import points
+from shape import N, first
+def f() -> i64:
+    comptime N: i64 = 1
+    a: Array[i64, 2] = [data.points[0].x, points[0].x]
+    return first[i64, N]([4]) + first[i64, data.lengths[0]](a)
+)", {}, extents.options());
+        reject(extents, "from shape import N, first\ndef f(N: i64) -> i32:\n    return first[i32, N]([1, 2])\n", "compile-time value");
+        reject(extents, "import data, shape\ndef f() -> i32:\n    return shape.first[i32, data.lengths[0]*]([1, 2])\n", "pointer type");
+        (void)analyze_source("struct P:\n    value: i64\ndef f() -> i64:\n    return points[0].value\ncomptime points: auto = [P(1)]\n");
         reject(files, "import geometry\ndef f() -> None:\n    geometry.missing()\n", "no member");
         reject(files, "from geometry import Missing\n", "has no member");
         reject(files, "import geometry as a\nimport left as a\n", "conflicting");

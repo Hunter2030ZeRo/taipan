@@ -261,6 +261,7 @@ std::optional<TypeId> Semantic::storage_constructor(AstExprId callee) {
 std::optional<TypeId> Semantic::known_type(AstExprId id) {
   specialize(id);
   const auto &expr = ast_.expr(id);
+  if (expr.constant_type) return resolve_type(*expr.constant_type);
   if (const auto* propagation = std::get_if<AstPropagateExpr>(&expr.kind)) {
     const auto result = known_type(propagation->operand);
     if (result && is_result(*result)) return model_.types.get(*result).parameters.front();
@@ -382,6 +383,11 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
       model_.optional_promotions.insert_or_assign(id, *expected);
       return *expected;
     }
+  }
+  if (expr.constant_type) {
+    const auto concrete = resolve_type(*expr.constant_type);
+    if (expected) require_type(concrete, *expected, expr.span);
+    expected = concrete;
   }
   if (const auto constructor = enum_constructor(id)) {
     const auto type = construct_enum(id, *constructor);
@@ -1219,6 +1225,11 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
 
 SemanticModel Semantic::analyze() {
   declarations();
+  for (const auto& [name, subject] : ast_.comptime_layouts) {
+    const auto type = resolve_type(subject);
+    if (!model_.types.has_plain_layout(type))
+      throw DiagnosticError(DiagnosticKind::Semantic, "core.mem layout requires plain data or a pointer: " + name, subject.span);
+  }
   generic_bounds();
   for (const auto &function : ast_.functions()) {
     locals_.clear();

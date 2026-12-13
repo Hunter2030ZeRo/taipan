@@ -103,14 +103,14 @@ std::vector<Token> Lexer::lex() const {
                 else if (word == "break") kind = TokenKind::Break;
                 else if (word == "continue") kind = TokenKind::Continue;
                 else if (word == "auto") kind = TokenKind::Auto;
+                else if (word == "comptime") kind = TokenKind::Comptime;
                 else if (word == "unsafe") kind = TokenKind::Unsafe;
                 else if (word == "import") kind = TokenKind::Import;
                 else if (word == "from") kind = TokenKind::From;
                 else if (word == "as") kind = TokenKind::As;
                 else if (word == "True") kind = TokenKind::True;
                 else if (word == "False") kind = TokenKind::False;
-                if (word == "class" ||
-                    word == "comptime" || word == "async") {
+                if (word == "class" || word == "async") {
                     throw DiagnosticError(DiagnosticKind::Parse,
                         "declaration or boundary not supported in the scalar bootstrap: " + std::string(word), {begin, offset});
                 }

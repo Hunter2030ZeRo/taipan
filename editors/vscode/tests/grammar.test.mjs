@@ -114,6 +114,8 @@ test("generic declarations and unsafe pointer expressions tokenize", () => {
   expectScope("def identity[T](value: T) -> T:", "identity", "entity.name.function.taipan");
   expectScope("struct Pair[T]:", "Pair", "entity.name.type.taipan");
   expectScope("unsafe:", "unsafe", "keyword.control.flow.taipan");
+  expectScope("struct Tile[T, comptime N: i64]:", "comptime", "keyword.control.flow.taipan");
+  expectScope("comptime size: auto = 3", "comptime", "keyword.control.flow.taipan");
   expectScope("p: i32* = &value", "&", "keyword.operator.bitwise.taipan");
   expectScope("*pointer = 1", "*", "keyword.operator.arithmetic.taipan");
 });
@@ -199,7 +201,7 @@ test("comments suppress keywords; unsupported spellings are not invented", () =>
 test("editor configuration follows indentation and quote literals", () => {
   const increase = new RegExp(configuration.indentationRules.increaseIndentPattern);
   const decrease = new RegExp(configuration.indentationRules.decreaseIndentPattern);
-  for (const header of ["def f() -> None:", "struct Point:", "proto P:", "enum Message:", "match value:", "case Message.Text(text):", "unsafe:", "if True: # body", "else:", "for i in range(3):"])
+  for (const header of ["def f() -> None:", "struct Point:", "proto P:", "enum Message:", "match value:", "case Message.Text(text):", "unsafe:", "comptime:", "if True: # body", "else:", "for i in range(3):"])
     assert.ok(increase.test(header), header);
   assert.ok(!increase.test('# comment:'));
   assert.ok(!increase.test('print("text:")'));

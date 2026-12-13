@@ -50,6 +50,10 @@ Ast Parser::parse() {
       if (at(TokenKind::Import) && at(TokenKind::Identifier, 1) && at(TokenKind::String, 2)) parse_import();
       else parse_module_import();
     }
+    else if (at(TokenKind::Comptime)) {
+      if (!attributes.empty()) throw DiagnosticError(DiagnosticKind::Parse, "comptime does not accept attributes", attributes.front().span);
+      ast_.comptime.push_back(parse_comptime());
+    }
     else if (at(TokenKind::Struct)) parse_struct(std::move(attributes));
     else if (at(TokenKind::Proto)) parse_proto(std::move(attributes));
     else if (at(TokenKind::Enum)) parse_enum(std::move(attributes));
@@ -167,7 +171,6 @@ AstFunctionId Parser::parse_function(std::vector<AstAttribute> attributes,
                                     std::optional<AstStructId> owner) {
   auto function = parse_signature(owner.has_value());
   const auto outer_values = value_names_;
-  value_names_.clear();
   for (const auto& parameter : function.parameters) value_names_.insert(parameter.name);
   bool external = false;
   for (const auto& attribute : attributes) if (attribute.name == "extern") external = true;
@@ -232,6 +235,36 @@ void Parser::parse_proto(std::vector<AstAttribute> attributes) {
   (void)ast_.add_proto(std::move(declaration));
 }
 
+// Skip nested arguments without creating speculative expression nodes. The
+// token after a bracket also distinguishes a type application from indexing.
+static std::size_t after_brackets(const std::vector<Token>& tokens, std::size_t start) {
+  unsigned depth = 0;
+  for (auto i = start; i < tokens.size(); ++i) {
+    if (tokens[i].kind == TokenKind::LBracket) ++depth;
+    if (tokens[i].kind == TokenKind::RBracket && --depth == 0) return i + 1;
+  }
+  throw DiagnosticError(DiagnosticKind::Parse, "expected `]`", tokens[start].span);
+}
+
+AstNamedType Parser::parse_generic_argument() {
+  // A bare identifier can denote a type or a compile-time value. Keep its
+  // name until the declaration is known. Parse arithmetic and calls normally.
+  if (at(TokenKind::Identifier) || at(TokenKind::Auto) || at(TokenKind::None)) {
+    std::size_t next = 1;
+    while (at(TokenKind::Dot, next) && at(TokenKind::Identifier, next + 1)) next += 2;
+    if (at(TokenKind::LBracket, next)) next = after_brackets(tokens_, position_ + next) - position_;
+    while (at(TokenKind::Star, next)) ++next;
+    if ((at(TokenKind::Comma, next) || at(TokenKind::RBracket, next)) &&
+        (next == 1 || !value_names_.contains(current().text)))
+      return parse_type();
+  }
+  const auto id = parse_expression();
+  AstNamedType result{"", ast_.expr(id).span};
+  ast_.has_comptime = true;
+  result.value_expr = id;
+  return result;
+}
+
 AstNamedType Parser::parse_type() {
   const Token name = at(TokenKind::Auto) || at(TokenKind::None) ? advance()
       : expect(TokenKind::Identifier, "expected type");
@@ -244,16 +277,24 @@ AstNamedType Parser::parse_type() {
   }
   if (at(TokenKind::LBracket)) {
     advance();
-    result.arguments.push_back(parse_type());
     if (result.name == "Array") {
-      expect(TokenKind::Comma, "Array requires an element type and literal length");
-      const auto length = expect(TokenKind::Integer, "array length currently requires a nonnegative integer literal");
-      std::uint64_t count{};
-      const auto parsed = std::from_chars(length.text.data(), length.text.data() + length.text.size(), count);
-      if (parsed.ec != std::errc{} || count > INT64_MAX)
-        throw DiagnosticError(DiagnosticKind::Parse, "array length exceeds the supported i64 length range", length.span);
-      result.array_length = count;
-    } else while (at(TokenKind::Comma)) { advance(); result.arguments.push_back(parse_type()); }
+      result.arguments.push_back(parse_type());
+      expect(TokenKind::Comma, "Array requires an element type and length");
+      if (at(TokenKind::Integer) && at(TokenKind::RBracket, 1)) {
+        const auto length = advance();
+        std::uint64_t count{};
+        const auto parsed = std::from_chars(length.text.data(), length.text.data() + length.text.size(), count);
+        if (parsed.ec != std::errc{} || count > INT64_MAX)
+          throw DiagnosticError(DiagnosticKind::Parse, "array length exceeds the supported i64 length range", length.span);
+        result.array_length = count;
+      } else {
+        ast_.has_comptime = true;
+        result.value_expr = parse_expression();
+      }
+    } else {
+      result.arguments.push_back(parse_generic_argument());
+      while (at(TokenKind::Comma)) { advance(); result.arguments.push_back(parse_generic_argument()); }
+    }
     result.span.end = expect(TokenKind::RBracket, "expected `]` after type arguments").span.end;
   }
   while (at(TokenKind::Star)) { result.span.end = advance().span.end; ++result.pointers; }
@@ -265,10 +306,13 @@ std::vector<AstGenericParameter> Parser::parse_generics() {
   if (!at(TokenKind::LBracket)) return result;
   advance();
   do {
-    const auto name = expect(TokenKind::Identifier, "expected type parameter");
+    const bool comptime = at(TokenKind::Comptime);
+    if (comptime) { ast_.has_comptime = true; advance(); }
+    const auto name = expect(TokenKind::Identifier, "expected generic parameter name");
     std::optional<AstNamedType> bound;
     if (at(TokenKind::Colon)) { advance(); bound = parse_type(); }
-    result.push_back({name.text, std::move(bound), name.span});
+    else if (comptime) throw DiagnosticError(DiagnosticKind::Parse, "comptime parameter requires a type", name.span);
+    result.push_back({name.text, std::move(bound), name.span, comptime});
     if (!at(TokenKind::Comma)) break;
     advance();
   } while (!at(TokenKind::RBracket));
@@ -398,7 +442,25 @@ std::vector<AstParameter> Parser::parse_parameters(bool member) {
   return parameters;
 }
 
+AstStmtId Parser::parse_comptime() {
+  ast_.has_comptime = true;
+  const auto start = expect(TokenKind::Comptime, "expected `comptime`");
+  if (at(TokenKind::Colon)) {
+    advance();
+    auto body = parse_block();
+    return ast_.add_stmt({AstComptimeStmt{std::move(body)}, {start.span.start, tokens_.at(position_ - 1).span.end}});
+  }
+  if (!at(TokenKind::Identifier))
+    throw DiagnosticError(DiagnosticKind::Parse, "expected a binding or `:` after comptime", current().span);
+  const auto id = parse_variable();
+  auto& variable = ast_.edit_stmt(id);
+  std::get<AstVariableStmt>(variable.kind).comptime = true;
+  variable.span.start = start.span.start;
+  return id;
+}
+
 AstStmtId Parser::parse_statement() {
+  if (at(TokenKind::Comptime)) return parse_comptime();
   // Keep `with` available as a local or function name outside a block header.
   if (at(TokenKind::Identifier) && current().text == "with") {
     std::size_t next = 1;
@@ -959,20 +1021,17 @@ AstExprId Parser::parse_postfix() {
 
   while (at(TokenKind::LParen) || at(TokenKind::Dot) || at(TokenKind::LBracket)) {
     if (at(TokenKind::LBracket)) {
-      const auto checkpoint = position_;
       if (type_application_base(expression)) {
-        try {
+        const auto next = after_brackets(tokens_, position_) - position_;
+        if (at(TokenKind::LParen, next) || at(TokenKind::Dot, next) || attribute_argument_) {
           advance();
-          std::vector<AstNamedType> arguments{parse_type()};
-          while (at(TokenKind::Comma)) { advance(); arguments.push_back(parse_type()); }
+          std::vector<AstNamedType> arguments{parse_generic_argument()};
+          while (at(TokenKind::Comma)) { advance(); arguments.push_back(parse_generic_argument()); }
           const auto end = expect(TokenKind::RBracket, "expected `]`");
-          if (at(TokenKind::LParen) || at(TokenKind::Dot) || attribute_argument_) {
-            expression = ast_.add_expr({AstTypeApplyExpr{expression, std::move(arguments)}, {ast_.expr(expression).span.start, end.span.end}});
-            continue;
-          }
-        } catch (const DiagnosticError&) {}
+          expression = ast_.add_expr({AstTypeApplyExpr{expression, std::move(arguments)}, {ast_.expr(expression).span.start, end.span.end}});
+          continue;
+        }
       }
-      position_ = checkpoint;
       advance();
       std::optional<AstExprId> start, stop, step;
       if (!at(TokenKind::Colon) && !at(TokenKind::RBracket)) start = parse_expression();

@@ -20,6 +20,8 @@ int main() {
     try {
         for (const auto* source : {
             "def f() -> Array[i32, 0]:\n    return []\n",
+            "def f() -> Array[i32, 1+1]:\n    return [1, 2]\n",
+            "struct Point:\n    x: i32\ndef f(points: Array[Point, 1]) -> i32:\n    return points[0].x\n",
             "def f() -> i64:\n    values: auto = [1, 2]\n    return values[-2]\n",
             "def f[T](a: Array[T, 2]) -> T:\n    return a[0]\ndef g() -> bool:\n    return f([True, False])\n",
             "def f() -> Array[Array[i32, 1], 2]:\n    return [[1], [2]]\n",
@@ -34,7 +36,7 @@ int main() {
         reject("def f() -> Slice[Buffer]:\n    return [Buffer(1)]\n", "Array elements");
         (void)analyze_source("def f() -> None:\n    a: auto = [1, 2]\n    a[0:1]\n");
         reject("def f() -> Array[i32, -1]:\n    return []\n", "length");
-        reject("def f() -> Array[i32, 1+1]:\n    return [1, 2]\n", "]");
+        reject("def f() -> Array[i32, 1+1]:\n    return [1]\n", "length");
         reject("struct Recursive:\n    values: Array[Recursive, 1]\n", "recursive");
         reject("struct Holder:\n    values: Array[i32, 1]\n    def change(self) -> i64:\n        self.values[0] = 2\n        return 0\ndef f(h: Holder) -> None:\n    h.values[h.change()] = 3\n", "overlapping receiver mutation");
         reject("def first[T](a: Array[T, 2]) -> T:\n    return a[0]\ndef f() -> i64:\n    return first([1, 2, 3])\n", "length");
@@ -44,6 +46,12 @@ int main() {
         (void)analyze_source(formatted);
         if (format_source(formatted) != formatted || formatted.find("= [") == std::string::npos)
             throw std::runtime_error("multiline array formatting is not stable");
+        const auto generic = format_source(
+            "def pair[T,comptime N:i64](a:Array[T,N*2])->T:\n  comptime:\n    assert(N>0)\n  return a[0]\n"
+            "def f()->i32:\n  comptime n:auto=1\n  return pair[i32,n*1]([1,2])\n");
+        if (generic.find("pair[T, comptime N: i64](a: Array[T, N * 2])") == std::string::npos ||
+            generic.find("pair[i32, n * 1]") == std::string::npos || format_source(generic) != generic)
+            throw std::runtime_error("comptime multiplication formatted as a pointer");
         std::cout << "array types, literals, generic shape, bounds, rejected resources and multiline formatting passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

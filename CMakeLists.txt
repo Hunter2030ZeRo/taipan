@@ -172,6 +172,10 @@ if(BUILD_TESTING AND TAIPAN_BUILD_COMPILER)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-array.py
         $<TARGET_FILE:taipanc> ${TAIPAN_CLANG} $<TARGET_FILE:taipan_runtime>
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${TAIPAN_NATIVE_ELF_LINK})
+    add_test(NAME native_comptime_pipeline COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-comptime.py
+        $<TARGET_FILE:taipanc> ${TAIPAN_CLANG} $<TARGET_FILE:taipan_runtime>
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${TAIPAN_NATIVE_ELF_LINK})
     add_test(NAME native_generic_pipeline COMMAND ${CMAKE_COMMAND}
         -DCOMPILER=$<TARGET_FILE:taipanc>
         -DCLANG=${TAIPAN_CLANG}

@@ -30,6 +30,7 @@ enum class TokenKind {
   Break,
   Continue,
   Auto,
+  Comptime,
   Unsafe,
   Import,
   From,

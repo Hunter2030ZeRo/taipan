@@ -48,12 +48,14 @@ private:
 
   [[nodiscard]]
   AstNamedType parse_type();
+  AstNamedType parse_generic_argument();
   std::vector<AstGenericParameter> parse_generics();
 
   [[nodiscard]]
   std::vector<AstParameter> parse_parameters(bool member);
 
   AstStmtId parse_statement();
+  AstStmtId parse_comptime();
   AstStmtId parse_variable();
   AstStmtId parse_assignment();
   AstStmtId parse_return();

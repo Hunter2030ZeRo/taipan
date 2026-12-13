@@ -1,4 +1,6 @@
 #include "taipan/semantic/generic.hpp"
+#include "taipan/semantic/comptime.hpp"
+#include "taipan/semantic/types.hpp"
 #include "taipan/semantic/symbols.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "alloc.hpp"
@@ -9,6 +11,30 @@
 namespace taipan {
 namespace {
 [[noreturn]] void fail(std::string message, Span span) { throw DiagnosticError(DiagnosticKind::Semantic, std::move(message), span); }
+}
+
+bool infer_extent(const Ast& ast, const std::vector<AstGenericParameter>& parameters,
+                  const AstNamedType& formal, std::uint64_t length, Span span, ComptimeBindings& bindings) {
+    if (!formal.value_expr) {
+        if (formal.array_length != length) fail("generic array length mismatch", span);
+        return true;
+    }
+    const auto* name = std::get_if<AstNameExpr>(&ast.expr(*formal.value_expr).kind);
+    if (!name) return false;
+    for (const auto& p : parameters) if (p.comptime && p.name == name->name) {
+        static const TypeStore types;
+        const auto type = types.named_integer(p.bound->name);
+        if (!type) fail("array length requires an integer parameter", p.span);
+        const auto bits = types.integer_width(*type) - types.integer_signed(*type);
+        if (bits < 64 && length >= (std::uint64_t{1} << bits)) fail("array length exceeds comptime parameter range", span);
+        AstNamedType value{std::to_string(length), span};
+        value.value_type = p.bound->name;
+        const auto [it, inserted] = bindings.emplace(p.name, value);
+        if (!inserted && (it->second.name != value.name || it->second.value_type != value.value_type))
+            fail("conflicting inference for comptime parameter " + p.name, span);
+        return true;
+    }
+    return false;
 }
 
 std::string GenericContext::spelling(const AstNamedType& type) {
@@ -44,6 +70,12 @@ std::map<std::string, AstNamedType> GenericContext::bind(const std::vector<AstGe
     std::map<std::string, AstNamedType> result;
     for (std::size_t i = 0; i < parameters.size(); ++i) {
         if (arguments[i].name == "auto") fail("auto is not a concrete type argument", span);
+        if (parameters[i].comptime) {
+            if (arguments[i].value_type != parameters[i].bound->name || arguments[i].pointers)
+                fail("expected a comptime " + parameters[i].bound->name + " argument for " + parameters[i].name, arguments[i].span);
+        } else if (!arguments[i].value_type.empty() || arguments[i].value_expr) {
+            fail("expected a type argument for " + parameters[i].name, arguments[i].span);
+        }
         result.emplace(parameters[i].name, arguments[i]);
     }
     return result;
@@ -134,7 +166,10 @@ AstExprId GenericContext::expression(AstExprId id, const std::map<std::string, A
         using T = std::decay_t<decltype(value)>;
         if constexpr (requires { value.operand; }) child(value.operand);
         else if constexpr (std::is_same_v<T, AstNameExpr>) {
-            if (const auto found = bindings.find(value.name); found != bindings.end()) value.name = spelling(found->second);
+            // Value parameters are materialized with their declared scalar
+            // type by prepare_comptime, never as synthetic identifiers.
+            if (const auto found = bindings.find(value.name); found != bindings.end() && found->second.value_type.empty())
+                value.name = spelling(found->second);
         } else if constexpr (std::is_same_v<T, AstBinaryExpr>) { child(value.lhs); child(value.rhs); }
         else if constexpr (std::is_same_v<T, AstCallExpr>) { child(value.callee); for (auto& arg : value.arguments) child(arg); }
         else if constexpr (std::is_same_v<T, AstTypeApplyExpr>) {
@@ -167,7 +202,7 @@ std::vector<AstStmtId> GenericContext::body(const std::vector<AstStmtId>& source
             else if constexpr (std::is_same_v<T, AstIfStmt>) { expr(value.condition); block(value.yes); block(value.no); }
             else if constexpr (std::is_same_v<T, AstWhileStmt>) { expr(value.condition); block(value.body); block(value.otherwise); }
             else if constexpr (std::is_same_v<T, AstForStmt>) { expr(value.iterable); block(value.body); block(value.otherwise); }
-            else if constexpr (std::is_same_v<T, AstUnsafeStmt>) block(value.body);
+            else if constexpr (std::is_same_v<T, AstUnsafeStmt> || std::is_same_v<T, AstComptimeStmt>) block(value.body);
             else if constexpr (std::is_same_v<T, AstWithStmt>) { expr(value.context); block(value.body); }
             else if constexpr (std::is_same_v<T, AstMatchStmt>) {
                 expr(value.value);
@@ -188,27 +223,38 @@ AstFunction GenericContext::clone(AstFunction function, const std::map<std::stri
     function.body = body(function.body, bindings);
     for (auto& attribute : function.attributes) for (auto& argument : attribute.arguments) argument = expression(argument, bindings);
     function.generics.clear();
+    prepare_comptime(ast_, function, bindings);
     return function;
 }
 
-std::optional<std::string> GenericContext::type(const AstNamedType& named) {
-    if (!kinds_.contains(named.name) || kinds_.at(named.name) == 4) return {};
+std::optional<std::string> GenericContext::type(const AstNamedType& input) {
+    if (!kinds_.contains(input.name) || kinds_.at(input.name) == 4) return {};
     const std::vector<AstGenericParameter>* parameters = nullptr;
-    for (const auto& value : source_.structures()) if (value.name == named.name) parameters = &value.generics;
-    for (const auto& value : source_.enums()) if (value.name == named.name) parameters = &value.generics;
-    for (const auto& value : source_.protocols()) if (value.name == named.name) parameters = &value.generics;
+    for (const auto& value : source_.structures()) if (value.name == input.name) parameters = &value.generics;
+    for (const auto& value : source_.enums()) if (value.name == input.name) parameters = &value.generics;
+    for (const auto& value : source_.protocols()) if (value.name == input.name) parameters = &value.generics;
     if (!parameters || parameters->empty()) return {};
+    const auto named = comptime_type(ast_, input);
     const auto bindings = bind(*parameters, named.arguments, named.span);
     const auto key = spelling(named);
     if (cache_.contains(key)) return cache_.at(key);
     if (instances_.size() >= 256) fail("generic instantiation limit exceeded (possible expanding recursion)", named.span);
     cache_.emplace(key, key);
     instances_.push_back({key, *parameters, named.arguments, named.span});
+    auto resolve_field = [&](AstField& field) {
+        field.type = comptime_type(ast_, substitute(field.type, bindings), bindings);
+    };
     if (const auto* source = structure(named.name)) {
         auto structure = *source;
         structure.name = key; structure.generics.clear(); structure.methods.clear();
-        for (auto& field : structure.fields) field.type = substitute(field.type, bindings);
-        for (auto& attribute : structure.attributes) for (auto& argument : attribute.arguments) argument = expression(argument, bindings);
+        for (auto& field : structure.fields) resolve_field(field);
+        for (auto& attribute : structure.attributes) for (auto& argument : attribute.arguments) {
+            argument = expression(argument, bindings);
+            if (auto* applied = std::get_if<AstTypeApplyExpr>(&ast_.edit_expr(argument).kind)) {
+                if (const auto* name = std::get_if<AstNameExpr>(&ast_.expr(applied->object).kind))
+                    applied->arguments = comptime_type(ast_, {name->name, attribute.span, applied->arguments}, bindings).arguments;
+            }
+        }
         const AstStructId owner{static_cast<std::uint32_t>(ast_.structures().size())};
         for (const auto id : source->methods) {
             auto function = clone(source_.function(id), bindings);
@@ -219,7 +265,7 @@ std::optional<std::string> GenericContext::type(const AstNamedType& named) {
     } else if (const auto* source = enumeration(named.name)) {
         auto enumeration = *source;
         enumeration.name = key; enumeration.generics.clear();
-        for (auto& variant : enumeration.variants) for (auto& field : variant.fields) field.type = substitute(field.type, bindings);
+        for (auto& variant : enumeration.variants) for (auto& field : variant.fields) resolve_field(field);
         const bool result = standard_result_ && named.name == "Result";
         if (result) {
             enumeration.span = named.span;
@@ -267,7 +313,13 @@ void GenericContext::instantiate_lambda(AstExprId callee, AstFunction function, 
 
 void GenericContext::validate_contracts() const {
     auto validate = [&](const auto& declaration) {
-        for (const auto& parameter : declaration.generics) if (parameter.bound) {
+        for (const auto& parameter : declaration.generics) {
+            if (parameter.comptime) {
+                if (!parameter.bound || !comptime_scalar(*parameter.bound))
+                    fail("comptime parameter requires an integer, bool or char type", parameter.span);
+                continue;
+            }
+            if (!parameter.bound) continue;
             bool found = false;
             for (const auto& proto : source_.protocols()) if (proto.name == parameter.bound->name) {
                 found = !parameter.bound->pointers && parameter.bound->arguments.size() == proto.generics.size();
@@ -285,8 +337,18 @@ void GenericContext::validate_contracts() const {
         if (function.owner) generic_parameters = source_.structure(*function.owner).generics;
         if (generic_parameters.empty()) continue;
         std::map<std::string, const AstGenericParameter*> parameters;
-        for (const auto& parameter : generic_parameters) parameters.emplace(parameter.name, &parameter);
+        std::set<std::string> values;
         std::map<std::string, std::string> locals;
+        for (const auto& parameter : generic_parameters) {
+            if (parameter.comptime) {
+                values.insert(parameter.name);
+                locals.emplace(parameter.name, parameter.bound->name);
+            } else parameters.emplace(parameter.name, &parameter);
+        }
+        auto check_shadow = [&](const std::string& name, std::string role, Span span) {
+            if (values.contains(name)) fail(role + " shadows a comptime parameter", span);
+            if (parameters.contains(name)) fail(role + " shadows a type parameter", span);
+        };
         std::map<std::string, AstNamedType> symbolic_types;
         auto token = [&](AstNamedType type) {
             const auto name = spelling(type);
@@ -294,7 +356,7 @@ void GenericContext::validate_contracts() const {
             return name;
         };
         for (const auto& parameter : function.parameters) {
-            if (parameters.contains(parameter.name)) fail("value parameter shadows a type parameter", parameter.span);
+            check_shadow(parameter.name, "value parameter", parameter.span);
             auto type = parameter.type;
             if (function.owner && type.name == "Self") {
                 const auto& owner = source_.structure(*function.owner);
@@ -307,6 +369,9 @@ void GenericContext::validate_contracts() const {
             const auto& value = source_.expr(id);
             if (const auto* name = std::get_if<AstNameExpr>(&value.kind)) {
                 if (locals.contains(name->name)) return locals.at(name->name);
+                for (const auto id : source_.comptime)
+                    if (const auto* decl = std::get_if<AstVariableStmt>(&source_.stmt(id).kind); decl && decl->name == name->name)
+                        return decl->type.name == "auto" ? std::string{} : decl->type.name;
                 if (parameters.contains(name->name)) fail("type parameter is not a runtime value", value.span);
                 if (kinds_.contains(name->name) || find_builtin(name->name)) return {};
                 for (const auto& candidate : source_.functions()) if (!candidate.owner && candidate.name == name->name) return {};
@@ -421,7 +486,7 @@ void GenericContext::validate_contracts() const {
                     ++index;
                 }
                 if (target) {
-                    for (const auto& parameter : target->generics) if (parameter.bound && bindings.contains(parameter.name)) {
+                    for (const auto& parameter : target->generics) if (!parameter.comptime && parameter.bound && bindings.contains(parameter.name)) {
                         const auto argument = bindings.at(parameter.name);
                         if (parameters.contains(argument.name)) {
                             const auto* actual = parameters.at(argument.name);
@@ -474,7 +539,7 @@ void GenericContext::validate_contracts() const {
             for (const auto id : source) std::visit([&](const auto& node) {
                 using T = std::decay_t<decltype(node)>;
                 if constexpr (std::is_same_v<T, AstVariableStmt>) {
-                    if (parameters.contains(node.name)) fail("local shadows a type parameter", source_.stmt(id).span);
+                    check_shadow(node.name, "local", source_.stmt(id).span);
                     const auto type = expression(node.initializer);
                     locals[node.name] = node.type.name == "auto" ? type : token(node.type);
                 } else if constexpr (std::is_same_v<T, AstReturnStmt>) {
@@ -491,7 +556,11 @@ void GenericContext::validate_contracts() const {
                             fail("generic return type is not guaranteed by the declaration", source_.expr(*node.value).span);
                     }
                 }
-                else if constexpr (std::is_same_v<T, AstAssignStmt> || std::is_same_v<T, AstExprStmt>) (void)expression(node.value);
+                else if constexpr (std::is_same_v<T, AstAssignStmt> || std::is_same_v<T, AstExprStmt>) {
+                    if constexpr (std::is_same_v<T, AstAssignStmt>)
+                        if (values.contains(node.name)) fail("cannot reassign a comptime parameter", source_.stmt(id).span);
+                    (void)expression(node.value);
+                }
                 else if constexpr (std::is_same_v<T, AstFieldAssignStmt>) { (void)expression(node.target); (void)expression(node.value); }
                 else if constexpr (std::is_same_v<T, AstPointerAssignStmt>) { (void)expression(node.pointer); (void)expression(node.value); }
                 else if constexpr (std::is_same_v<T, AstIfStmt>) {
@@ -503,7 +572,7 @@ void GenericContext::validate_contracts() const {
                     body(node.body); body(node.otherwise);
                 }
                 else if constexpr (std::is_same_v<T, AstForStmt>) {
-                    if (parameters.contains(node.name)) fail("loop binding shadows a type parameter", source_.stmt(id).span);
+                    check_shadow(node.name, "loop binding", source_.stmt(id).span);
                     const auto iterable = expression(node.iterable);
                     const auto before = locals;
                     if (!locals.contains(node.name)) locals[node.name] = symbolic_types.contains(iterable) && (symbolic_types.at(iterable).name == "Array" || symbolic_types.at(iterable).name == "Slice" || symbolic_types.at(iterable).name == "Vec")
@@ -512,9 +581,9 @@ void GenericContext::validate_contracts() const {
                     locals = before;
                     body(node.otherwise);
                 }
-                else if constexpr (std::is_same_v<T, AstUnsafeStmt>) body(node.body);
+                else if constexpr (std::is_same_v<T, AstUnsafeStmt> || std::is_same_v<T, AstComptimeStmt>) body(node.body);
                 else if constexpr (std::is_same_v<T, AstWithStmt>) {
-                    if (parameters.contains(node.name)) fail("with binding shadows a type parameter", source_.stmt(id).span);
+                    check_shadow(node.name, "with binding", source_.stmt(id).span);
                     const auto before = locals;
                     locals[node.name] = expression(node.context);
                     body(node.body);
@@ -529,7 +598,7 @@ void GenericContext::validate_contracts() const {
                         locals = before;
                         auto bind = [&](const std::string& name, AstNamedType type) {
                             if (name == "_") return;
-                            if (parameters.contains(name)) fail("pattern binding shadows a type parameter", arm.pattern.span);
+                            check_shadow(name, "pattern binding", arm.pattern.span);
                             locals[name] = token(std::move(type));
                         };
                         if (symbolic_types.contains(matched)) {

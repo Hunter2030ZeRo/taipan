@@ -1,5 +1,6 @@
 #include "taipan/semantic/semantic.hpp"
 #include "taipan/semantic/generic.hpp"
+#include "taipan/semantic/comptime.hpp"
 #include "alloc.hpp"
 #include "sync.hpp"
 #include "taipan/support/diagnostic.hpp"
@@ -93,9 +94,10 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     if (const auto* applied = std::get_if<AstTypeApplyExpr>(&source.kind)) {
         const auto* name = std::get_if<AstNameExpr>(&ast_.expr(applied->object).kind);
         if (name && !generics_->function(name->name)) {
-            std::vector<AstNamedType> arguments;
-            for (const auto& argument : applied->arguments) arguments.push_back(normalize(argument));
-            const auto instance = generics_->type({name->name, source.span, arguments});
+            auto named = comptime_type(ast_, {name->name, source.span, applied->arguments});
+            for (auto& argument : named.arguments)
+                if (argument.value_type.empty()) argument = normalize(argument);
+            const auto instance = generics_->type(named);
             if (!instance) throw DiagnosticError(DiagnosticKind::Semantic, "type arguments require a generic declaration", source.span);
             generics_->rewrite(id, AstNameExpr{*instance});
             throw GenericRestart{};
@@ -147,10 +149,37 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
         for (const auto& variant : enumeration->variants) if (variant.name == member->name) { fields = variant.fields; found = true; }
         if (!found) throw DiagnosticError(DiagnosticKind::Semantic, "unknown generic enum variant", callee.span);
     } else return;
-    std::map<std::string, AstNamedType> bindings;
-    auto parameter = [&](std::string_view name) { for (const auto& p : *parameters) if (p.name == name) return true; return false; };
+    ComptimeBindings bindings;
+    auto parameter = [&](std::string_view name) -> const AstGenericParameter* {
+        for (const auto& p : *parameters) if (p.name == name) return &p;
+        return nullptr;
+    };
+    auto bind_value = [&](const AstGenericParameter& p, AstNamedType value) {
+        if (!p.comptime || value.value_type != p.bound->name)
+            throw DiagnosticError(DiagnosticKind::Semantic, "comptime argument type mismatch for " + p.name, source.span);
+        const auto [it, inserted] = bindings.emplace(p.name, value);
+        if (!inserted && it->second.name != value.name)
+            throw DiagnosticError(DiagnosticKind::Semantic, "conflicting inference for comptime parameter " + p.name, source.span);
+    };
+    // Only direct occurrences bind a value. Check expressions such as N + 1
+    // once all parameters have been inferred, independent of argument order.
+    std::vector<std::pair<AstNamedType, AstNamedType>> deferred;
+    auto extent = [&](const AstNamedType& formal, std::uint64_t length, Span span) {
+        if (!infer_extent(ast_, *parameters, formal, length, span, bindings)) {
+            AstNamedType actual{"Array", span};
+            actual.array_length = length;
+            deferred.emplace_back(formal, std::move(actual));
+        }
+    };
     std::function<void(const AstNamedType&, AstNamedType)> unify = [&](const AstNamedType& formal, AstNamedType actual) {
-        if (parameter(formal.name)) {
+        const auto* p = parameter(formal.name);
+        if (!actual.value_type.empty()) {
+            if (p) bind_value(*p, std::move(actual));
+            else deferred.emplace_back(formal, std::move(actual));
+            return;
+        }
+        if (p) {
+            if (p->comptime) throw DiagnosticError(DiagnosticKind::Semantic, "comptime value used as a type: " + p->name, formal.span);
             if (formal.pointers > actual.pointers) throw DiagnosticError(DiagnosticKind::Semantic, "generic pointer type mismatch", source.span);
             actual.pointers -= formal.pointers;
             if (const auto found = bindings.find(formal.name); found != bindings.end()) {
@@ -161,13 +190,23 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
             } else bindings.emplace(formal.name, std::move(actual));
             return;
         }
-        if (formal.name != actual.name || formal.pointers != actual.pointers || formal.arguments.size() != actual.arguments.size() || formal.array_length != actual.array_length)
+        if (formal.name != actual.name || formal.pointers != actual.pointers || formal.arguments.size() != actual.arguments.size())
             throw DiagnosticError(DiagnosticKind::Semantic, "generic argument type mismatch", source.span);
+        if (actual.array_length) extent(formal, *actual.array_length, actual.span);
         for (std::size_t i = 0; i < formal.arguments.size(); ++i) unify(formal.arguments[i], actual.arguments[i]);
     };
     if (applied) {
         if (applied->arguments.size() != parameters->size()) throw DiagnosticError(DiagnosticKind::Semantic, "incorrect type argument count", callee.span);
-        for (std::size_t i = 0; i < parameters->size(); ++i) bindings.emplace(parameters->at(i).name, normalize(applied->arguments[i]));
+        for (std::size_t i = 0; i < parameters->size(); ++i) {
+            const auto& p = parameters->at(i);
+            const auto& arg = applied->arguments[i];
+            if (p.comptime) bind_value(p, comptime_argument(ast_, arg, *p.bound));
+            else {
+                if (!arg.value_type.empty() || (arg.name.empty() && arg.value_expr))
+                    throw DiagnosticError(DiagnosticKind::Semantic, "expected a type argument for " + p.name, arg.span);
+                bindings.emplace(p.name, normalize(arg));
+            }
+        }
     }
     const auto count = function ? function->parameters.size() : fields.size();
     if (call->arguments.size() != count) throw DiagnosticError(DiagnosticKind::Semantic, "incorrect generic argument count", source.span);
@@ -182,6 +221,7 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     // Unadorned numeric/empty array literals take their element type from
     // explicit type arguments or the result context before defaulting to i64/f64.
     std::function<bool(AstExprId)> contextual_array = [&](AstExprId value) {
+        if (ast_.expr(value).constant_type) return false;
         const auto* array = std::get_if<AstArrayExpr>(&ast_.expr(value).kind);
         if (!array) return false;
         for (const auto element : array->elements)
@@ -202,7 +242,8 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
             return result;
         }()};
         bool none_argument = false;
-        for (const auto argument : call->arguments) none_argument |= known_type(argument) == model_.types.none();
+        for (const auto argument : call->arguments)
+            if (!contextual_array(argument)) none_argument |= known_type(argument) == model_.types.none();
         if (function && parameter(result.name) && context.name == "Optional" && !none_argument &&
             (!bindings.contains(result.name) || bindings.at(result.name).name != "Optional")) context = context.arguments.front();
         unify(result, context);
@@ -211,6 +252,14 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
         if (!contextual_array(call->arguments[i]) && known_type(call->arguments[i])) continue;
         const auto formal = formal_at(i);
         if (contextual_array(call->arguments[i])) {
+            // Length inference does not require an element type. In particular,
+            // [] can bind N = 0 for Array[i32, N] without guessing an element.
+            auto infer_extents = [&](auto&& self, const AstNamedType& type, AstExprId expr) -> void {
+                const auto* array = std::get_if<AstArrayExpr>(&ast_.expr(expr).kind);
+                if (!array || type.name != "Array" || type.arguments.size() != 1) return;
+                extent(type, array->elements.size(), ast_.expr(expr).span);
+                if (!array->elements.empty()) self(self, type.arguments.front(), array->elements.front());
+            };
             std::function<bool(const AstNamedType&)> unbound = [&](const AstNamedType& type) {
                 if (parameter(type.name) && !bindings.contains(type.name)) return true;
                 for (const auto& argument : type.arguments) if (unbound(argument)) return true;
@@ -219,7 +268,7 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
             if (unbound(formal)) {
                 const auto& literal = std::get<AstArrayExpr>(ast_.expr(call->arguments[i]).kind);
                 unify(formal, type_argument(array_literal_type(literal, ast_.expr(call->arguments[i]).span), ast_.expr(call->arguments[i]).span));
-            }
+            } else infer_extents(infer_extents, formal, call->arguments[i]);
             continue;
         }
         if (parameter(formal.name) && !bindings.contains(formal.name))
@@ -227,8 +276,20 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     }
     std::vector<AstNamedType> arguments;
     for (const auto& parameter : *parameters) {
-        if (!bindings.contains(parameter.name)) throw DiagnosticError(DiagnosticKind::Semantic, "cannot infer type parameter " + parameter.name + "; supply explicit type arguments", source.span);
+        if (!bindings.contains(parameter.name)) {
+            if (parameter.comptime) throw DiagnosticError(DiagnosticKind::Semantic,
+                "cannot infer comptime parameter " + parameter.name + "; supply explicit generic arguments", source.span);
+            throw DiagnosticError(DiagnosticKind::Semantic, "cannot infer type parameter " + parameter.name + "; supply explicit type arguments", source.span);
+        }
         arguments.push_back(bindings.at(parameter.name));
+    }
+    for (const auto& [formal, actual] : deferred) {
+        if (actual.array_length) {
+            if (comptime_type(ast_, generics_->substitute(formal, bindings), bindings).array_length != actual.array_length)
+                throw DiagnosticError(DiagnosticKind::Semantic, "generic array length mismatch", actual.span);
+        } else if (comptime_argument(ast_, formal, {actual.value_type, actual.span}, bindings).name != actual.name) {
+            throw DiagnosticError(DiagnosticKind::Semantic, "generic value argument mismatch", actual.span);
+        }
     }
     std::string instance;
     if (function) instance = generics_->instantiate(*function, arguments);
@@ -248,9 +309,9 @@ void Semantic::generic_bounds() {
         for (std::size_t i = 0; i < instance.parameters.size(); ++i) bindings.emplace(instance.parameters[i].name, instance.arguments[i]);
         for (std::size_t i = 0; i < instance.parameters.size(); ++i) {
             const auto& parameter = instance.parameters[i];
-            if (!parameter.bound) continue;
+            if (parameter.comptime || !parameter.bound) continue;
             const auto argument = resolve_type(instance.arguments[i]);
-            const auto bound = generics_->substitute(*parameter.bound, bindings);
+            const auto bound = comptime_type(ast_, generics_->substitute(*parameter.bound, bindings), bindings);
             const auto normalized = generics_->type(bound).value_or(bound.name);
             const auto found = proto_names_.find(normalized);
             if (found == proto_names_.end()) throw DiagnosticError(DiagnosticKind::Semantic, "generic bound must be a proto", parameter.span);

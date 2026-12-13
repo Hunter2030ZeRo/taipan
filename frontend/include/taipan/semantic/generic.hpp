@@ -6,6 +6,12 @@
 
 namespace taipan {
 struct GenericRestart {};
+
+// Return false for dependent expressions that must be checked after inference.
+// Both ordinary specialization and compile-time calls use these length rules.
+bool infer_extent(const Ast& ast, const std::vector<AstGenericParameter>& parameters,
+                  const AstNamedType& formal, std::uint64_t length, Span span,
+                  std::map<std::string, AstNamedType>& bindings);
 struct GenericInstance {
     std::string name;
     std::vector<AstGenericParameter> parameters;
