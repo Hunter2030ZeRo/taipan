@@ -79,6 +79,7 @@ private:
     unsigned loop_depth_{};
     unsigned unsafe_depth_{};
     std::set<std::string> assigned_names_;
+    std::set<SymbolId> read_guards_;
     std::map<SymbolId, AstExprId> constant_initializers_;
     unsigned statements(const std::vector<AstStmtId>& body, TypeId return_type);
     TypeId range(AstExprId id);

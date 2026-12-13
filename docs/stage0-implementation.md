@@ -719,7 +719,7 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   [resources.md](resources.md); see [interop.md](interop.md) for ABI/build limits.
 - [Executor/Task calls](executors.md) in `std.concurrent` support ordinary named
   functions with scalar/None results. Arguments support scalars and scoped
-  read sharing of Buffer, str and nested plain structs. Shared local, pool
+  read sharing of Buffer, Vec, str and nested plain structs. Shared local, pool
   and dedicated-thread executors support a single explicit `job.join()` to
   obtain a scalar result, lexical joins for outstanding tasks and RAII shutdown.
   Hosted bookkeeping allocates and pthread support is selected only by
@@ -727,6 +727,10 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   mutable captures, handle escape and cancellation are not implemented. The
   [private executor core](task-executor.md) remains freestanding and allocation-free;
   that does not make the hosted adapter a freestanding source API.
+- [`std.sync`](specification.md#sync) provides hosted `Mutex[T]` and `RwLock[T]`
+  with scoped read or exclusive access to plain data. Task frames retain
+  shared locks through join. The compiler checks guard exits and rejects
+  nested locking or suspension while a guard is active.
 - Integer arithmetic is checked in all builds. Fixed-width bitwise operations
   and left shifts retain the specified bit-discard behavior.
 - Multiline declarations/expressions, general iterables, stored range values,

@@ -17,6 +17,7 @@ add_library(memprove STATIC
     src/analysis/certificate.cpp
     src/analysis/resource_carriers.cpp
     src/analysis/execution.cpp
+    src/analysis/sync.cpp
     src/analysis/buffer_lifetime.cpp
     src/analysis/buffer_bounds.cpp
 )

@@ -2,6 +2,7 @@
 #include "taipan/semantic/symbols.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "alloc.hpp"
+#include "sync.hpp"
 #include "result.hpp"
 #include <set>
 
@@ -167,6 +168,7 @@ std::vector<AstStmtId> GenericContext::body(const std::vector<AstStmtId>& source
             else if constexpr (std::is_same_v<T, AstWhileStmt>) { expr(value.condition); block(value.body); block(value.otherwise); }
             else if constexpr (std::is_same_v<T, AstForStmt>) { expr(value.iterable); block(value.body); block(value.otherwise); }
             else if constexpr (std::is_same_v<T, AstUnsafeStmt>) block(value.body);
+            else if constexpr (std::is_same_v<T, AstWithStmt>) { expr(value.context); block(value.body); }
             else if constexpr (std::is_same_v<T, AstMatchStmt>) {
                 expr(value.value);
                 for (auto& arm : value.arms) {
@@ -326,6 +328,10 @@ void GenericContext::validate_contracts() const {
                 }
                 if (symbolic_types.contains(owner)) {
                     const auto owner_type = symbolic_types.at(owner);
+                    if (owner_type.arguments.size() == 1 &&
+                        ((owner_type.name == sync::mutex.symbol && member->name == "lock")
+                         || (owner_type.name == sync::rwlock.symbol && (member->name == "read" || member->name == "write"))))
+                        return token(owner_type.arguments.front());
                     for (const auto& structure : source_.structures()) if (structure.name == owner_type.name) {
                         std::map<std::string, AstNamedType> bindings{{"Self", owner_type}};
                         for (std::size_t i = 0; i < structure.generics.size() && i < owner_type.arguments.size(); ++i)
@@ -345,6 +351,8 @@ void GenericContext::validate_contracts() const {
                 const auto& called = source_.expr(call->callee).kind;
                 const auto* application = std::get_if<AstTypeApplyExpr>(&called);
                 const auto* name = std::get_if<AstNameExpr>(application ? &source_.expr(application->object).kind : &called);
+                if (application && name && sync::is_lock(name->name))
+                    result = token({name->name, value.span, application->arguments});
                 std::optional<std::vector<AstNamedType>> method_parameters;
                 if (const auto* member = std::get_if<AstMemberExpr>(&called)) {
                     const auto* type_name = std::get_if<AstNameExpr>(&source_.expr(member->object).kind);
@@ -505,6 +513,13 @@ void GenericContext::validate_contracts() const {
                     body(node.otherwise);
                 }
                 else if constexpr (std::is_same_v<T, AstUnsafeStmt>) body(node.body);
+                else if constexpr (std::is_same_v<T, AstWithStmt>) {
+                    if (parameters.contains(node.name)) fail("with binding shadows a type parameter", source_.stmt(id).span);
+                    const auto before = locals;
+                    locals[node.name] = expression(node.context);
+                    body(node.body);
+                    locals = before;
+                }
                 else if constexpr (std::is_same_v<T, AstMatchStmt>) {
                     const auto matched = expression(node.value);
                     if (parameters.contains(matched)) fail("generic match requires a concrete sum type shape", source_.expr(node.value).span);

@@ -87,6 +87,8 @@ is available. Import [`Task` and `Executor`](docs/executors.md) with
 result or let scope exit wait for outstanding work. The local, pool and
 dedicated-thread executors can share
 Buffer, Vec and str payloads in read-only arguments, including nested plain structs.
+For shared updates, import [`Mutex` or `RwLock`](docs/specification.md#sync) from
+`std.sync`. A `with` block releases its lock on exit. See [sync.tp](examples/sync.tp).
 The [local executor](docs/executors.md#cooperative-local-io) switches tasks on
 explicit yields, timers and supported descriptor waits on one OS thread.
 Import `sleep` or `sleep_ms` from `std.time` with or without an executor. See [local-io.tp](examples/local-io.tp).

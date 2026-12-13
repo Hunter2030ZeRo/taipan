@@ -1,5 +1,6 @@
 add_library(taipan_runtime STATIC
     src/executor.c
+    src/sync.c
     src/timer.c
     src/time.c
     src/random.c

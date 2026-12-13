@@ -53,6 +53,7 @@ See the [memory contracts](specification.md#core-alloc) and [example](../example
 ## Standard modules
 
 [`std.concurrent`](../std/concurrent.hpp) exports `Task`, `Executor`, yield and I/O helpers.
+[`std.sync`](../std/sync.hpp) exports [`Mutex` and `RwLock`](specification.md#sync) for scoped access to shared values.
 [`std.math`](../std/math.hpp) exports [numeric functions and constants](specification.md#math).
 [`std.bits`](../std/bits.hpp) provides [fixed-width bit counts, reversals and rotations](specification.md#bits).
 [`std.statistics`](../std/statistics.hpp) provides [sequence statistics](specification.md#statistics).

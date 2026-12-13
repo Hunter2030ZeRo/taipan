@@ -127,6 +127,7 @@ struct AnalysisOptions {
 [[nodiscard]] bool verify_initialization(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_value_definitions(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_execution_lifetimes(const Tir& tir, const MemoryPlan& plan);
+void check_lock_lifetimes(const Tir& tir);
 [[nodiscard]] bool verify_array_identities(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_managed_identities(const Tir& tir, const MemoryPlan& plan);
 void infer_buffer_bounds(const Tir& tir, MemoryPlan& plan);

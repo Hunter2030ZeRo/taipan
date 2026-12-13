@@ -13,12 +13,12 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
                            const std::function<void(AstStructId)>& layout_struct, Span span) {
     const auto kind = model_.types.get(type).kind;
     if (kind == TypeKind::Struct) { layout_struct(struct_types_.at(type)); return; }
-    if (kind == TypeKind::Box) {
+    if (kind == TypeKind::Box || model_.types.is_lock(type)) {
         // The payload may be a forward-declared struct at resolve_type().
         const auto element = model_.types.get(type).parameters.front();
         enum_layout(element, state, layout_struct, span);
         if (!model_.types.is_plain_data(element))
-            throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element type", span);
+            throw DiagnosticError(DiagnosticKind::Semantic, kind == TypeKind::Box ? "Box requires a plain data element type" : "lock requires a plain data element type", span);
         return;
     }
     if (kind == TypeKind::Vec) {

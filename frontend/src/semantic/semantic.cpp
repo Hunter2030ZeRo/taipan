@@ -1,5 +1,6 @@
 #include "taipan/semantic/semantic.hpp"
 #include "alloc.hpp"
+#include "sync.hpp"
 #include "concurrent.hpp"
 #include "time.hpp"
 
@@ -52,6 +53,14 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
   }
   if (generics_)
     if (const auto instance = generics_->type(type)) return resolve_type(AstNamedType{*instance, type.span});
+  if (sync::is_lock(type.name)) {
+    if (type.arguments.size() != 1)
+      throw DiagnosticError(DiagnosticKind::Semantic, "lock requires exactly one element type", type.span);
+    const auto element = resolve_type(type.arguments.front());
+    if (!model_.types.is_plain_data(element))
+      throw DiagnosticError(DiagnosticKind::Semantic, "lock requires a plain data element type", type.span);
+    return model_.types.lock_type(element, type.name == sync::rwlock.symbol);
+  }
   if (type.name == alloc::box.symbol) {
     if (type.arguments.size() != 1)
       throw DiagnosticError(DiagnosticKind::Semantic, "Box requires exactly one element type", type.span);
@@ -145,7 +154,7 @@ void Semantic::check_runtime_symbols(Span span) const {
   for (const auto& [name, function] : functions_) {
     const auto& declaration = ast_.function(function.id);
     const std::string_view symbol = declaration.foreign ? declaration.foreign->symbol : name;
-    if (symbol.starts_with("__taipan_alloc_") || symbol.starts_with("__taipan_stats_") || symbol.starts_with("__taipan_io_")
+    if (symbol.starts_with("__taipan_sync_") || symbol.starts_with("__taipan_alloc_") || symbol.starts_with("__taipan_stats_") || symbol.starts_with("__taipan_io_")
         || symbol.starts_with("__taipan_fs_") || symbol.starts_with("__taipan_path_")
         || symbol.starts_with("__taipan_random_") || symbol.starts_with("__taipan_time_") || symbol == "__taipan_sleep_ms")
       throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
@@ -233,12 +242,14 @@ std::optional<std::pair<BuiltinId, TypeId>> Semantic::pointer_constructor(AstExp
 }
 
 std::optional<TypeId> Semantic::storage_constructor(AstExprId callee) {
+  if (const auto* name = std::get_if<AstNameExpr>(&ast_.expr(callee).kind); name && sync::is_lock(name->name))
+    throw DiagnosticError(DiagnosticKind::Semantic, "lock requires exactly one element type", ast_.expr(callee).span);
   if (const auto* name = std::get_if<AstNameExpr>(&ast_.expr(callee).kind); name && name->name == alloc::box.symbol)
     throw DiagnosticError(DiagnosticKind::Semantic, "Box requires exactly one element type", ast_.expr(callee).span);
   const auto* applied = std::get_if<AstTypeApplyExpr>(&ast_.expr(callee).kind);
   if (!applied) return {};
   const auto* name = std::get_if<AstNameExpr>(&ast_.expr(applied->object).kind);
-  if (!name || (name->name != "Vec" && name->name != alloc::box.symbol) || locals_.contains(name->name)) return {};
+  if (!name || (name->name != "Vec" && name->name != alloc::box.symbol && !sync::is_lock(name->name)) || locals_.contains(name->name)) return {};
   return resolve_type({name->name, ast_.expr(callee).span, applied->arguments});
 }
 
@@ -390,6 +401,8 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     if (model_.types.get(target).kind == TypeKind::Slice) throw DiagnosticError(DiagnosticKind::Semantic, "Slice addresses await escape contracts", expr.span);
     if (!model_.types.is_copy_value(target)) throw DiagnosticError(DiagnosticKind::Semantic, "address-of currently requires a value type", expr.span);
     const auto place = field_place(pointer->operand);
+    if (place && read_guards_.contains(place->root))
+      throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", expr.span);
     if (place) for (const auto& [name, local] : locals_) {
       (void)name;
       if (local.id == place->root && model_.types.is_resource(local.type))
@@ -653,10 +666,12 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     if (const auto storage = storage_constructor(call.callee)) {
       std::vector<TypeId> parameters;
       auto builtin = BuiltinId::VecCreate;
-      if (model_.types.is_box(*storage)) {
+      if (model_.types.is_box(*storage) || model_.types.is_lock(*storage)) {
+        const bool box = model_.types.is_box(*storage);
         if (call.arguments.size() != 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
-          throw DiagnosticError(DiagnosticKind::Semantic, "Box[T](value) requires one positional argument", expr.span);
-        builtin = BuiltinId::BoxCreate;
+          throw DiagnosticError(DiagnosticKind::Semantic, box ? "Box[T](value) requires one positional argument"
+              : "lock constructor requires one positional argument", expr.span);
+        builtin = box ? BuiltinId::BoxCreate : BuiltinId::SyncCreate;
         parameters.push_back(model_.types.get(*storage).parameters.front());
         expression(call.arguments.front(), parameters.front());
       } else if (!call.arguments.empty())
@@ -682,6 +697,8 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
         return type;
       }
+      if (owner && model_.types.is_lock(*owner))
+        throw DiagnosticError(DiagnosticKind::Semantic, "use lock operations only in a with block", expr.span);
       if (owner && model_.types.is_storage(*owner)) {
         BuiltinId builtin;
         std::vector<TypeId> parameters{*owner};
@@ -991,7 +1008,36 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
       throw DiagnosticError(DiagnosticKind::Semantic,
                             "unreachable statement after control transfer", stmt.span);
     unsigned next = fallthrough;
-    if (const auto* region = std::get_if<AstUnsafeStmt>(&stmt.kind)) {
+    if (const auto* guard = std::get_if<AstWithStmt>(&stmt.kind)) {
+      const auto& context = ast_.expr(guard->context);
+      const auto* call = std::get_if<AstCallExpr>(&context.kind);
+      const auto* member = call ? std::get_if<AstMemberExpr>(&ast_.expr(call->callee).kind) : nullptr;
+      if (!member || !call->arguments.empty())
+        throw DiagnosticError(DiagnosticKind::Semantic, "with requires lock(), read() or write() without arguments", context.span);
+      const auto owner = expression(member->object, known_type(member->object));
+      if (!model_.types.is_lock(owner))
+        throw DiagnosticError(DiagnosticKind::Semantic, "with requires a Mutex or RwLock", context.span);
+      const auto& lock = model_.types.get(owner);
+      const bool read = member->name == "read";
+      if (lock.kind == TypeKind::Mutex ? member->name != "lock" : !read && member->name != "write")
+        throw DiagnosticError(DiagnosticKind::Semantic, "use lock() for Mutex or read()/write() for RwLock", context.span);
+      const auto element = lock.parameters.front();
+      check_runtime_symbols(context.span);
+      check_import_alias(guard->name, stmt.span);
+      if (locals_.contains(guard->name))
+        throw DiagnosticError(DiagnosticKind::Semantic, "duplicate local: " + guard->name, stmt.span);
+      const auto builtin = read ? BuiltinId::SyncRead : BuiltinId::SyncWrite;
+      model_.expressions.emplace(call->callee, ExpressionInfo{model_.types.function_type({owner}, element), {}, {}, builtin, {}, {}, true});
+      model_.expressions.emplace(guard->context, ExpressionInfo{element, {}, {}});
+      const auto outer = locals_;
+      const SymbolId symbol{next_symbol_++};
+      locals_.emplace(guard->name, LocalSymbol{symbol, element});
+      model_.variables.emplace(id, VariableInfo{symbol, element});
+      if (read) read_guards_.insert(symbol);
+      next = statements(guard->body, return_type);
+      locals_ = outer;
+      narrowed_.clear();
+    } else if (const auto* region = std::get_if<AstUnsafeStmt>(&stmt.kind)) {
       const auto outer = locals_;
       ++unsafe_depth_;
       next = statements(region->body, return_type);
@@ -1045,6 +1091,8 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
                               "unknown assignment target: " + assign->name,
                               stmt.span);
       const auto local = found->second;
+      if (read_guards_.contains(local.id))
+        throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", stmt.span);
       if (model_.types.is_scoped_handle(local.type))
         throw DiagnosticError(DiagnosticKind::Semantic, "Task and Executor handles cannot be reassigned", stmt.span);
       if (receiver_ == local.id && model_.types.get(local.type).resource)
@@ -1057,6 +1105,8 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
       if (known) expression(assign->value, known);
       const auto type = expression(assign->target);
       const auto place = field_place(assign->target);
+      if (place && read_guards_.contains(place->root))
+        throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", stmt.span);
       if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(assign->target).kind);
           member && model_.types.get(model_.expressions.at(member->object).type).resource)
         throw DiagnosticError(DiagnosticKind::Semantic, "resource representation is fixed after adoption; rebind the whole resource", stmt.span);
@@ -1120,6 +1170,8 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
           type = model_.types.get(*iterable_type).parameters.front();
         } else type = range(for_loop.iterable);
         if (const auto found = locals_.find(for_loop.name); found != locals_.end()) {
+          if (read_guards_.contains(found->second.id))
+            throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", stmt.span);
           require_type(type, found->second.type, stmt.span);
           model_.assignments.emplace(id, VariableInfo{found->second.id, type});
         } else {
@@ -1219,6 +1271,9 @@ SemanticModel Semantic::analyze() {
         } else if (const auto* match = std::get_if<AstMatchStmt>(&kind)) {
           collect_addresses(match->value);
           for (const auto& arm : match->arms) collect_assignments(arm.body);
+        } else if (const auto* guard = std::get_if<AstWithStmt>(&kind)) {
+          collect_addresses(guard->context);
+          collect_assignments(guard->body);
         } else if (const auto* region = std::get_if<AstUnsafeStmt>(&kind)) collect_assignments(region->body);
       }
     };

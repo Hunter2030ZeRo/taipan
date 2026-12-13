@@ -57,6 +57,90 @@ def inspect(flag: bool) -> u32:
     require(!verify_execution_lifetimes(broken, plan), "mismatched Task result accepted");
 }
 
+void check_lock_scopes() {
+    using namespace taipan;
+    const auto front = analyze_source(R"(from std.sync import RwLock
+def update(lock: RwLock[i32], flag: bool) -> i32:
+    with lock.write() as n:
+        if flag:
+            return n
+        n = n + 1
+    with lock.read() as n:
+        return n
+)");
+    const auto tir = lower_tir(front.ast, front.semantics);
+    (void)plan_memory(tir, analyze_memory(tir));
+    auto reject = [&](const Tir& broken) {
+        try { check_lock_lifetimes(broken); }
+        catch (const DiagnosticError&) { return; }
+        throw std::runtime_error("invalid lock lifetime accepted");
+    };
+    unsigned exits = 0;
+    const auto& function = tir.functions.front();
+    for (const auto& block : function.blocks) for (std::size_t i = 0; i < block.instructions.size(); ++i) {
+        const auto* id = std::get_if<ValueId>(&block.instructions[i]);
+        if (!id) continue;
+        const auto* op = std::get_if<TirBuiltinCall>(&function.values[id->value].kind);
+        if (!op || op->builtin != BuiltinId::SyncUnlock) continue;
+        ++exits;
+        auto broken = tir;
+        auto& instructions = broken.functions.front().blocks[block.id.value].instructions;
+        instructions.erase(instructions.begin() + i);
+        reject(broken);
+        broken = tir;
+        std::get<TirBuiltinCall>(broken.functions.front().values[id->value].kind).arguments[0] = *id;
+        reject(broken);
+    }
+    require(exits == 3, "expected two write exits and one read exit");
+}
+
+void check_task_frame_lifetimes() {
+    using namespace taipan;
+    const auto front = analyze_source(R"(from std.concurrent import Task, Executor
+from alloc import Box
+def observe(a: Box[i32], b: Box[i32]) -> i32:
+    return *a + *b
+def test(flag: bool) -> None:
+    pool: auto = Executor(mode="thread")
+    item: auto = Box[i32](21)
+    job: auto = Task(observe, item, item, executor=pool)
+    item = Box[i32](7)
+    if flag:
+        assert(job.join() == 42)
+    assert(*item == 7)
+)");
+    const auto tir = lower_tir(front.ast, front.semantics);
+    const auto plan = plan_memory(tir, analyze_memory(tir));
+    require(verify_execution_lifetimes(tir, plan) && verify_buffer_lifetimes(tir, plan)
+            && plan.functions[1].buffer_lifetime, "conditional Task capture lifetime not certified");
+    auto forged = plan;
+    auto& lifetime = *forged.functions[1].buffer_lifetime;
+    // The same allocation is in both argument slots after the parent
+    // rebinds. Only the final capture releases it at the explicit join.
+    // The following lexical cleanup sees either an active or a joined task.
+    bool direct = false, guarded = false;
+    for (auto& block : lifetime.drops) for (auto& drop : block) {
+        if (drop.slot + 2 == lifetime.slots)
+            require(drop.action == BufferRelease::Skip, "first duplicate capture released too early");
+        if (drop.slot + 1 != lifetime.slots) continue;
+        guarded |= drop.action == BufferRelease::Guarded;
+        if (drop.action == BufferRelease::Direct) {
+            direct = true;
+            drop.action = BufferRelease::Skip;
+        }
+    }
+    require(direct && guarded, "conditional join lost the definite or path-dependent Task release");
+    require(!verify_buffer_lifetimes(tir, forged), "omitted final capture release accepted");
+    forged = plan;
+    bool removed = false;
+    for (auto& block : forged.functions[1].buffer_lifetime->incoming)
+        for (auto& state : block) if (!state.empty() && state.back()) {
+            state.back() = 0;
+            removed = true;
+        }
+    require(removed && !verify_buffer_lifetimes(tir, forged), "missing frame identity accepted at a CFG edge");
+}
+
 void check_task_borrows() {
     using namespace taipan;
     const auto captures = analyze_source(R"(from std.concurrent import Task, Executor
@@ -79,7 +163,13 @@ def share(pair: Pair, flag: bool) -> None:
     require(verify_execution_lifetimes(shared_tir, shared_plan)
             && verify_managed_identities(shared_tir, shared_plan), "valid nested Task borrow rejected");
     const auto& caller = shared_plan.functions.at(2);
-    require(!caller.buffer_lifetime, "Task frame requires guarded RAII");
+    require(caller.buffer_lifetime && shared_plan.functions[1].buffer_lifetime &&
+            verify_buffer_lifetimes(shared_tir, shared_plan), "nested Task capture not certified");
+    // The task borrows both fields, even if only one is read. Neither
+    // field may be freed by a borrower or a rebind of its argument slot.
+    for (const auto& block : caller.buffer_lifetime->drops)
+        for (const auto& drop : block)
+            require(drop.action == BufferRelease::Skip, "borrowed Task argument released");
     require(shared_plan.functions[1].managed_identity->summary.accesses[0] == managed::Demand{{0}},
             "nested Task lost field demand or included a disjoint field");
     auto damaged = shared_plan;
@@ -111,6 +201,7 @@ def share(pair: Pair, flag: bool) -> None:
     auto unsafe_capture = shared_tir;
     unsafe_capture.functions[1].parameter_access[0] = AccessMode::InOut;
     require(!verify_execution_lifetimes(unsafe_capture, shared_plan), "mutable Task parameter accepted on replay");
+    require(!verify_buffer_lifetimes(unsafe_capture, shared_plan), "physical plan accepted a mutable Task argument");
     unsafe_capture = shared_tir;
     unsafe_capture.functions[1].parameters[0] = unsafe_capture.types.pointer_type(unsafe_capture.types.i32());
     require(!verify_execution_lifetimes(unsafe_capture, shared_plan), "invalid Task argument ABI accepted on replay");
@@ -283,6 +374,8 @@ int main() {
             for (auto& point : block) point.executors.clear();
         require(!verify_execution_lifetimes(execution_tir, bad_execution), "executor closure obligation lost");
         check_task_borrows();
+        check_task_frame_lifetimes();
+        check_lock_scopes();
         check_explicit_joins();
         // Enumerate small carrier sequences independently of the guard code.
         // Exactly one release is expected for any nonempty active group only

@@ -1,0 +1,115 @@
+from std.sync import Mutex, RwLock as Shared
+from std.concurrent import Task, Executor
+import std.sync as sync
+from alloc import Box
+
+struct Counts:
+    a: i32
+    b: i32
+
+struct Handles:
+    first: Mutex[i32]
+    second: Shared[i32]
+
+def increment(h: Handles) -> None:
+    for _ in range(500):
+        with h.first.lock() as value:
+            value = value + 1
+        with h.second.write() as value:
+            value = value + 1
+
+@no_alloc
+def load[T](cell: Shared[T]) -> T:
+    with cell.read() as value:
+        return value
+
+def next(cell: Mutex[i32]) -> i32:
+    with cell.lock() as value:
+        value = value + 1
+        return value
+
+def decide(ok: bool) -> Result[i32, i32]:
+    if ok:
+        return Result.Ok(4)
+    return Result.Err(7)
+
+def change(cell: Mutex[i32], ok: bool) -> Result[i32, i32]:
+    with cell.lock() as value:
+        value = value + 1
+        step: auto = try decide(ok)
+        value = value + step
+        return Result.Ok(value)
+
+def worker(cell: Mutex[i32]) -> None:
+    with cell.lock() as n:
+        n = n + 1
+
+def present(cell: Shared[i32]) -> i32:
+    with cell.read() as n:
+        return n
+
+def main() -> None:
+    m: auto = Mutex[i32](0)
+    r: auto = sync.RwLock[i32](0)
+    h: auto = Handles(m, r)
+    pool: auto = Executor(mode="pool", workers=3)
+    a: auto = Task(increment, h, executor=pool)
+    b: auto = Task(increment, h, executor=pool)
+    c: auto = Task(increment, h, executor=pool)
+    a.join()
+    b.join()
+    c.join()
+    assert(load(r) == 1500)
+    assert(next(m) == 1501)
+    readers: auto = Executor(mode="thread")
+    left: auto = Task(present, r, executor=readers)
+    right: auto = Task(present, r, executor=readers)
+    assert(left.join() == 1500)
+    assert(right.join() == 1500)
+    local: auto = Executor(mode="local")
+    job: auto = Task(worker, m, executor=local)
+    job.join()
+    assert(next(m) == 1503)
+    for i in range(10):
+        with m.lock() as n:
+            n = n + 1
+            if i < 3:
+                continue
+            break
+    assert(next(m) == 1508)
+    match change(m, False):
+        case Result.Err(e):
+            assert(e == 7)
+        case Result.Ok(_v):
+            assert(False)
+    assert(next(m) == 1510)
+    match change(m, True):
+        case Result.Err(_e):
+            assert(False)
+        case Result.Ok(v):
+            assert(v == 1515)
+    assert(next(m) == 1516)
+    pair: auto = Shared[Counts](Counts(0, 9))
+    with pair.write() as x:
+        x.a = x.b
+    assert(load(pair).a == 9)
+    numbers: auto = Mutex[Array[i32, 2]]([2, 3])
+    with numbers.lock() as xs:
+        xs[0] = xs[0] + xs[1]
+    with numbers.lock() as xs:
+        assert(xs[0] == 5)
+    saved: auto = m
+    with m.lock() as x:
+        m = Mutex[i32](30)
+        x = 42
+    assert(next(saved) == 43)
+    assert(next(m) == 31)
+    other: auto = Box[i32](11)
+    with Mutex[i32](5).lock() as temp:
+        *other = temp
+    assert(*other == 5)
+    retained: auto = Mutex[i32](9)
+    pending: auto = Task(next, retained, executor=local)
+    retained = Mutex[i32](41)
+    assert(pending.join() == 10 and next(retained) == 42)
+    print("ok")

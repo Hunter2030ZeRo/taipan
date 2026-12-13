@@ -49,6 +49,7 @@ void Semantic::buffer_access() {
             for (const auto id : statements) {
                 const auto& kind = ast_.stmt(id).kind;
                 if (const auto* region = std::get_if<AstUnsafeStmt>(&kind)) body(region->body);
+                else if (const auto* guard = std::get_if<AstWithStmt>(&kind)) { expression(guard->context); body(guard->body); }
                 else if (const auto* store = std::get_if<AstPointerAssignStmt>(&kind)) {
                     expression(store->pointer);
                     expression(store->value);

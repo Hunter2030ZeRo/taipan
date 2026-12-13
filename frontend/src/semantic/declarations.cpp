@@ -296,6 +296,7 @@ void Semantic::receiver_effects() {
             for (const auto id : body) {
                 const auto& kind = ast_.stmt(id).kind;
                 if (const auto* region = std::get_if<AstUnsafeStmt>(&kind)) visit(region->body);
+                else if (const auto* guard = std::get_if<AstWithStmt>(&kind)) { visit_expression(guard->context); visit(guard->body); }
                 else if (const auto* store = std::get_if<AstPointerAssignStmt>(&kind)) { visit_expression(store->pointer); visit_expression(store->value); }
                 else if (const auto* variable = std::get_if<AstVariableStmt>(&kind)) visit_expression(variable->initializer);
                 else if (const auto* assign = std::get_if<AstAssignStmt>(&kind)) {
@@ -355,6 +356,8 @@ void Semantic::receiver_effects() {
             throw DiagnosticError(DiagnosticKind::Semantic, "mutating method requires a local or parameter receiver", ast_.expr(object).span);
         if (captures.contains(place->root))
             throw DiagnosticError(DiagnosticKind::Semantic, "lambda captures are read-only", ast_.expr(object).span);
+        if (read_guards_.contains(place->root))
+            throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", ast_.expr(object).span);
         model_.receiver_writes.emplace(id, *place);
     }
     auto check_overlapping = [&](const FieldPlaceInfo& target, AstExprId expression) {

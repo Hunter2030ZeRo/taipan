@@ -1,11 +1,13 @@
 #include "analysis/memory.hpp"
 #include "buffer_lifetime_rules.hpp"
 #include "operands.hpp"
+#include "task.hpp"
 #include "taipan/support/diagnostic.hpp"
 
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <map>
 #include <numeric>
 
 namespace taipan {
@@ -45,7 +47,7 @@ bool flatten(const TypeStore& types, TypeId id, Path& path, Slot& leaves) {
 
 // Sources and destinations follow the same depth-first field order as LLVM.
 // A call replaces the result and then the changed receiver as a single outcome.
-enum class Kind { Use, Acquire, Copy, Call, Return, Drop };
+enum class Kind { Use, Acquire, Copy, Capture, Call, Return, Drop };
 struct Event {
     Kind kind;
     Indices targets{};
@@ -105,7 +107,6 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
     Indices places(f.places.size(), absent), values(f.values.size(), absent);
     Index total = 0;
     auto add_slot = [&](TypeId type, Index& slot, std::optional<Index> parameter = {}) {
-        if (types.is_scoped_handle(type)) return false;
         if (!types.is_resource(type)) return true;
         Slot fields;
         if (!flatten(types, type, path, fields) || (total += fields.size()) > max_leaves) return false;
@@ -128,6 +129,22 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
         if (!add_slot(f.places[i].type, places[i], f.places[i].parameter)) return {};
     for (Index i = 0; i < values.size(); ++i)
         if (!add_slot(f.values[i].type, values[i])) return {};
+    // LLVM appends the managed fields of each Task frame after places and
+    // values. Each argument is a separate slot, including repeated inputs.
+    // The execution certificate separately covers the Task and Executor
+    // handles, which are not managed payloads.
+    std::map<Index, Indices> captures;
+    for (Index i = 0; i < values.size(); ++i) {
+        const auto* task = std::get_if<TirTaskCreate>(&f.values[i].kind);
+        if (!task) continue;
+        if (!analysis_detail::valid_task_signature(tir, f, f.values[i].type, *task)) return {};
+        auto& frame = captures[i];
+        for (auto argument : task->arguments) {
+            Index slot = absent;
+            if (!add_slot(f.values.at(argument.value).type, slot)) return {};
+            if (slot != absent) frame.push_back(slot);
+        }
+    }
     if (flow.cells.size() == flow.inputs.size() || f.blocks.size() > max_total_states) return {};
     flow.cfg = analyze_control_flow(f);
     flow.events.resize(f.blocks.size());
@@ -142,10 +159,18 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
         auto& events = flow.events.at(block.id.value);
         const auto& cleanups = plan.cleanups.at(block.id.value);
         Index next = 0;
+        auto join = [&](ValueId id) {
+            const auto frame = captures.find(id.value);
+            if (frame == captures.end()) return false;
+            for (auto slot : frame->second) events.push_back({Kind::Drop, {slot}});
+            return true;
+        };
         auto cleanup = [&](Index position) {
             while (next < cleanups.size() && cleanups[next].before_instruction == position) {
                 const auto& point = cleanups[next++];
-                if (!point.tasks.empty() || !point.executors.empty()) return false;
+                // Execution cleanup joins tasks before releasing temporaries
+                // and bindings. A prior explicit join leaves inactive slots.
+                for (auto id : point.tasks) if (!join(id)) return false;
                 for (auto id : point.values) {
                     if (value_slot(id) == absent) return false;
                     events.push_back({Kind::Drop, {value_slot(id)}});
@@ -180,6 +205,15 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
             Event use{Kind::Use};
             analysis_detail::reads(kind, [&](ValueId v) { flow.append(use.sources, value_slot(v)); return true; },
                 [&](PlaceId p) { flow.append(use.sources, places.at(p.value)); return true; });
+            if (std::holds_alternative<TirTaskCreate>(kind)) {
+                const auto& frame = captures.at(id->value);
+                if (!frame.empty()) events.push_back({Kind::Capture, frame, std::move(use.sources)});
+                continue;
+            }
+            if (const auto* finish = std::get_if<TirTaskJoin>(&kind)) {
+                if (!analysis_detail::valid_task_join(tir, f, value.type, *finish) || !join(finish->task)) return {};
+                continue;
+            }
             if (const auto* call = std::get_if<TirCall>(&kind)) {
                 const auto& callee = tir.functions.at(call->function.value);
                 if (callee.return_type != value.type || callee.parameters.size() != call->arguments.size()) return {};
@@ -213,6 +247,7 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
             const auto* builtin = std::get_if<TirBuiltinCall>(&kind);
             if ((builtin && builtin->builtin == BuiltinId::BufferCreate && value.type == types.buffer())
                 || (builtin && builtin->builtin == BuiltinId::BoxCreate && types.is_box(value.type))
+                || (builtin && builtin->builtin == BuiltinId::SyncCreate && types.is_lock(value.type))
                 || acquires_vector(types, value)
                 || (construct && types.get(value.type).resource)) {
                 events.push_back({Kind::Acquire, {target}});
@@ -329,6 +364,9 @@ bool replace(const Flow& flow, State& state, const Event& event, const State& re
             auto decision = BufferRelease::Guarded;
             if (cell != absent) {
                 const auto old = state[cell];
+                // Submission writes a fresh or already joined frame. LLVM
+                // stores into it directly, with no implicit discard.
+                if (event.kind == Kind::Capture && old) return false;
                 std::uint16_t next = 0;
                 if (event.kind != Kind::Drop) {
                     if (cursor >= replacement.size()) return false;
@@ -383,7 +421,8 @@ bool replay(const Flow& flow, BlockId block, States states, const Summaries& sum
             }
             auto apply = [&](const State& replacement) {
                 auto result = entry;
-                if (!replace(flow, result, event, replacement, drops ? &actions : nullptr, first)) return false;
+                auto* releases = drops && event.kind != Kind::Capture ? &actions : nullptr;
+                if (!replace(flow, result, event, replacement, releases, first)) return false;
                 first = false;
                 canonicalize(result);
                 next.insert(std::move(result));

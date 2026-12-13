@@ -1,0 +1,25 @@
+from std.sync import Mutex, RwLock
+from std.concurrent import Executor, Task
+
+def increment(counter: Mutex[i32]) -> None:
+    for _ in range(1000):
+        with counter.lock() as value:
+            value = value + 1
+
+def main() -> None:
+    counter: auto = Mutex[i32](0)
+    pool: auto = Executor(mode="pool", workers=2)
+    first: auto = Task(increment, counter, executor=pool)
+    second: auto = Task(increment, counter, executor=pool)
+    first.join()
+    second.join()
+
+    total: i32 = 0
+    with counter.lock() as value:
+        total = value
+
+    result: auto = RwLock[i32](0)
+    with result.write() as value:
+        value = total
+    with result.read() as value:
+        print(value)

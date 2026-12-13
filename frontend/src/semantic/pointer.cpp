@@ -148,6 +148,7 @@ void Semantic::pointer_access() {
                         body(node.body); body(node.otherwise);
                     }
                     else if constexpr (std::is_same_v<T, AstUnsafeStmt>) body(node.body);
+                    else if constexpr (std::is_same_v<T, AstWithStmt>) { (void)expression(node.context); body(node.body); }
                     else if constexpr (std::is_same_v<T, AstMatchStmt>) { (void)expression(node.value); for (const auto& arm : node.arms) body(arm.body); }
                 }, ast_.stmt(id).kind);
             };

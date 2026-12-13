@@ -399,6 +399,23 @@ std::vector<AstParameter> Parser::parse_parameters(bool member) {
 }
 
 AstStmtId Parser::parse_statement() {
+  // Keep `with` available as a local or function name outside a block header.
+  if (at(TokenKind::Identifier) && current().text == "with") {
+    std::size_t next = 1;
+    while (!at(TokenKind::As, next) && !at(TokenKind::Newline, next) && !at(TokenKind::Eof, next)) ++next;
+    if (at(TokenKind::Identifier, 1) || at(TokenKind::As, next)) {
+      const auto start = advance();
+      const auto context = parse_expression();
+      expect(TokenKind::As, "expected `as` after with expression");
+      const auto name = expect(TokenKind::Identifier, "expected binding after `as`");
+      expect(TokenKind::Colon, "expected `:` after with binding");
+      const bool inserted = value_names_.insert(name.text).second;
+      auto body = parse_block();
+      if (inserted) value_names_.erase(name.text);
+      return ast_.add_stmt({AstWithStmt{context, name.text, std::move(body)},
+                            {start.span.start, tokens_.at(position_ - 1).span.end}});
+    }
+  }
   if (at(TokenKind::Unsafe)) {
     const auto start = advance();
     expect(TokenKind::Colon, "expected `:` after unsafe");

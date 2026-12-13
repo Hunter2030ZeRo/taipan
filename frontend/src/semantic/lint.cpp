@@ -21,6 +21,13 @@ std::vector<LintDiagnostic> lint_source(std::string_view source, const ForeignRe
         std::string name;
         if (const auto* declaration = std::get_if<AstVariableStmt>(&statement.kind)) name = declaration->name;
         else if (const auto* loop = std::get_if<AstForStmt>(&statement.kind)) name = loop->name;
+        else if (const auto* guard = std::get_if<AstWithStmt>(&statement.kind)) {
+            // A write-only binding still publishes its value when the guard exits.
+            if (std::ranges::any_of(frontend.semantics.assignments, [&](const auto& item) {
+                    return item.second.symbol == variable.symbol;
+                })) continue;
+            name = guard->name;
+        }
         if (!name.empty() && name[0] != '_' && !read.contains(variable.symbol))
             result.push_back({"TP1001", "unused local: " + name, statement.span});
     }

@@ -140,31 +140,21 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       tir.functions.push_back(std::move(function));
       continue;
     }
+    struct LockScope {
+      ValueId handle;
+      PlaceId binding;
+      bool write;
+      Span span;
+    };
     struct CleanupScope {
       bool bindings;
       std::vector<ValueId> values;
       std::vector<PlaceId> places;
       std::vector<ValueId> tasks{};
       std::vector<ValueId> executors{};
+      std::optional<LockScope> lock{};
     };
     std::vector<CleanupScope> scopes{{true, {}, {}}};
-    auto cleanup_to = [&](std::size_t depth) {
-      if (!current) return;
-      auto& block = function.blocks.at(current->value);
-      for (std::size_t i = scopes.size(); i > depth; --i) {
-        const auto& scope = scopes[i - 1];
-        if (scope.values.empty() && scope.places.empty() && scope.tasks.empty() && scope.executors.empty()) continue;
-        block.cleanups.push_back({block.instructions.size(),
-            {scope.values.rbegin(), scope.values.rend()},
-            {scope.places.rbegin(), scope.places.rend()},
-            {scope.tasks.rbegin(), scope.tasks.rend()},
-            {scope.executors.rbegin(), scope.executors.rend()}});
-      }
-    };
-    auto end_scope = [&] {
-      cleanup_to(scopes.size() - 1);
-      scopes.pop_back();
-    };
     auto local_place = [&](TirPlace local, bool binding = true) {
       const PlaceId place{static_cast<std::uint32_t>(function.places.size())};
       function.places.push_back(local);
@@ -188,6 +178,30 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         else scope->executors.push_back(result);
       }
       return result;
+    };
+    auto cleanup_to = [&](std::size_t depth) {
+      if (!current) return;
+      auto& block = function.blocks.at(current->value);
+      for (std::size_t i = scopes.size(); i > depth; --i) {
+        const auto& scope = scopes[i - 1];
+        if (scope.lock) {
+          const auto& lock = *scope.lock;
+          std::vector<ValueId> args{lock.handle};
+          if (lock.write)
+            args.push_back(emit_value(TirRead{lock.binding}, function.places.at(lock.binding.value).type, lock.span));
+          emit_value(TirBuiltinCall{BuiltinId::SyncUnlock, std::move(args)}, tir.types.void_type(), lock.span);
+        }
+        if (scope.values.empty() && scope.places.empty() && scope.tasks.empty() && scope.executors.empty()) continue;
+        block.cleanups.push_back({block.instructions.size(),
+            {scope.values.rbegin(), scope.values.rend()},
+            {scope.places.rbegin(), scope.places.rend()},
+            {scope.tasks.rbegin(), scope.tasks.rend()},
+            {scope.executors.rbegin(), scope.executors.rend()}});
+      }
+    };
+    auto end_scope = [&] {
+      cleanup_to(scopes.size() - 1);
+      scopes.pop_back();
     };
     auto write_place = [&](const FieldPlaceInfo& target, ValueId value, Span span) {
       const auto place = places.at(target.root);
@@ -500,6 +514,16 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         const auto &stmt = ast.stmt(id);
         if (const auto* region = std::get_if<AstUnsafeStmt>(&stmt.kind)) {
           statements(region->body);
+        } else if (const auto* guard = std::get_if<AstWithStmt>(&stmt.kind)) {
+          const auto& local = semantics.variables.at(id);
+          const auto payload = expression(guard->context);
+          const auto binding = local_place({local.symbol, local.type, {}, stmt.span});
+          places.emplace(local.symbol, binding);
+          assign_place(binding, payload, stmt.span);
+          // Keep the original receiver alive even if its source binding is replaced.
+          const auto& acquire = std::get<TirBuiltinCall>(function.values.at(payload.value).kind);
+          scopes.back().lock = LockScope{acquire.arguments.at(0), binding, acquire.builtin == BuiltinId::SyncWrite, stmt.span};
+          statements(guard->body);
         } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
           const auto pointer = expression(store->pointer);
           const auto value = expression(store->value);

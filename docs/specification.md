@@ -25,6 +25,7 @@ Taipan은 Python의 익숙한 문법으로 네이티브 시스템 프로그램�
 | [파일, 경로, 난수와 시간은 어떻게 다루는가](#hosted) | `std.io`, `std.fs`, `std.path`, `std.random`, `std.time` | `Result`로 입출력 오류를 처리한다. |
 | [수학 함수는 어디에 있는가](#math) | `std.math`의 함수와 상수, [`std.statistics`](#statistics)의 통계 연산 | 호스트는 필요할 때 `libm`을 링크한다. |
 | [대입하면 복사되는가](#bindings) | 이전 논리적 값 보존, 변경 추론, 충돌 검사, RAII | 표현에 필요한 저장 공간은 컴파일러가 선택한다. GC와 숨은 RC는 금지한다. |
+| [여러 작업이 같은 값을 바꾸려면](#sync) | `std.sync`의 `Mutex[T]`, `RwLock[T]` | `with` 블록을 나갈 때 잠금을 해제한다. |
 | [작업은 언제 끝나는가](#tasks) | `std.concurrent`, `job.join()`, 자동 합류 경고 | 스코프를 나가기 전에 합류한다. [채널](#channels)은 설계 단계다. |
 | [어디에서 실행할 수 있는가](#targets) | `--list-targets`, `--target`, Linux ELF | x86-64 호스트에서 AArch64·RISC-V 64용 정적 ELF를 만들 수 있다. 크로스 런타임은 제한적이다. |
 
@@ -181,7 +182,7 @@ def main() -> None:
 `--module-path DIR`로 추가한 경로를 순서대로 검색한다. 한 파일은 여러 경로로
 불러와도 한 번만 분석한다. 가져온 모듈의 `main`은 일반 함수다.
 순환 import는 진단한다. 상대·와일드카드 import와 패키지 초기화 코드는 미지원이다.
-`std.concurrent`, `std.math`, `std.bits`, `std.statistics`, `std.io`, `std.fs`, `std.path`,
+`std.concurrent`, `std.sync`, `std.math`, `std.bits`, `std.statistics`, `std.io`, `std.fs`, `std.path`,
 `std.random`, `std.time`, [`core.ptr`, `core.mem`, `alloc`](#core-alloc)은 컴파일러가 제공하는 모듈이다. 외부 헤더는 17절을 따른다.
 
 ---
@@ -1409,6 +1410,7 @@ def main() -> None:
 worker 수는 실행기의 처리 용량이며 작업 개수나 함수의 자동 분할을 뜻하지 않는다.
 현재 [hosted Executor/Task 구현](executors.md)은 일반 함수의 스칼라 인자와
 `Buffer`, `Vec`, `str`, 이들로 구성한 중첩 구조체의 읽기 공유를 지원한다.
+[잠금](#sync)은 작업에 전달해 같은 보호 대상에 접근할 수 있다.
 자식이 읽을 수 있는 버퍼와 벡터는 합류 전까지 별칭을 통한 쓰기도 금지한다.
 부모가 새 값으로 재대입하면 자식이 참조하는 이전 값은 합류까지 유지한다.
 외부 자원의 스레드 안전성은 `@resource`만으로 판단할 수 없어 캡처를 허용하지 않는다.
@@ -1463,6 +1465,43 @@ def main() -> None:
 해당 OS 스레드를 사용한다. `async def`와 `await`는 추가하지 않았다.
 현재 Linux hosted 구현은 시작한 `local` 작업마다 보호 페이지를 둔 1 MiB 가상 스택을
 예약하고 완료 시 해제한다. 실행기 코드는 사용하는 프로그램에만 링크한다.
+
+<a id="sync"></a>
+
+### 잠금으로 보호하는 공유 값
+
+**구현** · `std.sync`에서 `Mutex`와 `RwLock`을 가져온다.
+`Mutex`는 한 번에 한 작업만 진입할 수 있다. `RwLock`은 여러 작업이 함께 읽거나
+한 작업이 단독으로 쓸 수 있다. [두 작업으로 카운터를 증가시키는 예제](../examples/sync.tp)도 참고한다.
+
+```python
+from std.sync import Mutex, RwLock
+
+def main() -> None:
+    counter: auto = Mutex[i32](0)
+    with counter.lock() as value:
+        value = value + 1
+
+    data: auto = RwLock[i32](0)
+    with data.write() as value:
+        value = 42
+    with data.read() as value:
+        print(value)
+```
+
+- `T`는 수, `bool`, `char` 또는 이들로 구성한 고정 길이 배열과 일반 구조체다.
+  포인터, 슬라이스와 별도의 수명 관리가 필요한 값은 아직 보호 대상으로 쓸 수 없다.
+- 잠금 변수를 대입하거나 작업에 전달하면 같은 잠금을 공유한다. 진입할 때 대상은 한 번만
+  평가한다. 블록 안에서 원래 변수에 다른 잠금을 대입해도 진입한 잠금이 유지된다.
+- `as`로 선언한 지역 변수에는 잠금을 획득한 직후의 값이 들어간다. `read()`에서는
+  이 변수를 바꿀 수 없다. `lock()`과 `write()`에서는 블록을 나가기 직전에 최종 값을
+  반영하고 잠금을 해제한다. 블록을 벗어나는 `return`, `break`, `continue`, `try` 실패에도
+  적용하며 오류 전파가 그동안의 변경을 되돌리지는 않는다.
+- 잠금을 보유한 동안 다른 잠금 획득, 실행기 생성, 작업 제출·합류, 양보와 타이머 대기 등
+  작업 전환이 가능한 연산을 금지한다. 컴파일러는 호출한 Taipan 함수까지 검사한다.
+  임의의 외부 함수가 블로킹하는지는 판단하지 못한다.
+- 현재 hosted 구현은 pthread를 사용하며 획득 대기는 OS 스레드를 막을 수 있다.
+  잠금은 힙에 생성하고 마지막 사용자와 작업이 끝나면 자동 해제한다.
 
 <a id="channels"></a>
 

@@ -5,6 +5,7 @@
 #include "taipan/semantic/hosted.hpp"
 #include "concurrent.hpp"
 #include "time.hpp"
+#include "sync.hpp"
 #include "math.hpp"
 #include "mem.hpp"
 #include "statistics.hpp"
@@ -219,6 +220,7 @@ struct Composer {
         if (item.module == ptr::module) exports = ptr::exports;
         if (item.module == bits::module) exports = bits::exports;
         if (item.module == concurrent::module) exports = concurrent::exports;
+        if (item.module == sync::module) exports = sync::exports;
         if (item.module == "std.timer")
             throw DiagnosticError(DiagnosticKind::Semantic, "use std.time instead of std.timer", item.span);
         if (item.module == mem::module) exports = mem::exports;
@@ -518,6 +520,9 @@ struct Composer {
                 else if constexpr (std::is_same_v<T, AstForStmt>) {
                     expr(value.iterable); auto loop = scope; local(unit, loop, value.name, statement.span);
                     value.body = body(unit, value.body, loop); value.otherwise = body(unit, value.otherwise, scope);
+                } else if constexpr (std::is_same_v<T, AstWithStmt>) {
+                    expr(value.context); auto inner = scope; local(unit, inner, value.name, statement.span);
+                    value.body = body(unit, value.body, inner);
                 } else if constexpr (std::is_same_v<T, AstUnsafeStmt>) value.body = body(unit, value.body, scope);
                 else if constexpr (std::is_same_v<T, AstMatchStmt>) {
                     expr(value.value);

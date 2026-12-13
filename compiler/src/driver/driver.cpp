@@ -177,7 +177,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
     report << "libmemprove release guard: last-alias rule checked; allocation identity and lowering remain trusted\n";
     report << "libmemprove array identity certificate: checked reaching versions and stable backing roots\n";
     report << "libmemprove managed identity certificate: checked field origins, alias/liveness facts and call summaries\n";
-    report << "libmemprove physical Buffer lifetime: checked input, return, receiver and @resource field transfers where certified\n";
+    report << "libmemprove physical Buffer lifetime: checked inputs, returns, receivers, Task captures and @resource fields where certified\n";
   for (std::size_t i = 0; i < tir.functions.size(); ++i) {
     const auto &function = tir.functions[i];
     const auto &facts = analysis.functions.at(i);
@@ -207,6 +207,13 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
              << "; written parameter leaves=" << writes << '\n';
     }
     for (std::size_t site = 0; site < function.values.size(); ++site) {
+      if (const auto* op = std::get_if<TirBuiltinCall>(&function.values[site].kind);
+          op && (op->builtin == BuiltinId::SyncRead || op->builtin == BuiltinId::SyncWrite)) {
+        const auto owner = function.values.at(op->arguments.front().value).type;
+        report << "  lock " << tir.types.name(owner) << " at value " << site
+               << (op->builtin == BuiltinId::SyncRead ? " shared read" : " exclusive write")
+               << "; unlock checked on every exit\n";
+      }
       if (const auto* join = std::get_if<TirTaskJoin>(&function.values[site].kind)) {
         report << "  explicit join of Task " << join->task.value << " at value " << site
                << " -> " << tir.types.name(function.values[site].type) << "; releases this Task's captures\n";
@@ -222,7 +229,9 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
         report << "  Task " << site << " -> " << target.name << " argument " << arg
                << " (" << tir.types.name(type) << ") retained until join";
         if (identity) for (const auto& path : identity->summary.accesses.at(arg)) {
-          report << "; shared read of Buffer";
+          auto leaf = type;
+          for (const auto field : path) leaf = tir.types.get(leaf).parameters.at(field);
+          report << (tir.types.is_lock(leaf) ? "; synchronized access to " : "; shared read of ") << tir.types.name(leaf);
           for (const auto field : path) report << '.' << field;
         }
         report << '\n';

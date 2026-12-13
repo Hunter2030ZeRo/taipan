@@ -136,7 +136,8 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     borrowed = state.readonly.at(read->place.value);
                 } else if (acquires_vector(tir.types, value)) origin.insert(id.value);
                 else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call
-                    && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate)) origin.insert(id.value);
+                    && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate
+                        || call->builtin == BuiltinId::SyncCreate)) origin.insert(id.value);
                 else if (std::holds_alternative<TirCall>(value.kind)) origin.insert(id.value);
                 else if (std::holds_alternative<TirField>(value.kind)) origin.insert(id.value);
                 else throw DiagnosticError(DiagnosticKind::Internal, "invalid Buffer value producer", value.span);

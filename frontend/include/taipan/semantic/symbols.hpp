@@ -22,6 +22,7 @@ enum class SymbolKind {
 enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, BufferRead, BufferWrite, BufferLength,
   VecCreate, VecAppend, VecPop, VecRead, VecWrite, VecLength,
   BoxCreate, BoxGet, BoxSet, AllocAllocate, AllocDeallocate,
+  SyncCreate, SyncRead, SyncWrite, SyncUnlock,
   Float32, Float64, IntegerConvert, CharConvert, StringFromChar, Length, StringConcat, StringRepeat, StringIndex, StringSlice,
   StringSplit, StringRSplit, StringSplitLines, StringJoin,
   StringFind, StringRFind, StringCount, StringStartsWith, StringEndsWith,

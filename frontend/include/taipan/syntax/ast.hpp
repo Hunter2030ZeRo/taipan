@@ -176,11 +176,12 @@ struct AstPattern {
 struct AstMatchArm { AstPattern pattern; std::vector<AstStmtId> body; Span span; };
 struct AstMatchStmt { AstExprId value; std::vector<AstMatchArm> arms; };
 struct AstUnsafeStmt { std::vector<AstStmtId> body; };
+struct AstWithStmt { AstExprId context; std::string name; std::vector<AstStmtId> body; };
 struct AstPointerAssignStmt { AstExprId pointer, value; };
 
 using AstStmtKind =
     std::variant<AstVariableStmt, AstAssignStmt, AstFieldAssignStmt, AstReturnStmt, AstExprStmt, AstIfStmt,
-                 AstWhileStmt, AstForStmt, AstBreakStmt, AstContinueStmt, AstMatchStmt, AstUnsafeStmt, AstPointerAssignStmt>;
+                 AstWhileStmt, AstForStmt, AstBreakStmt, AstContinueStmt, AstMatchStmt, AstUnsafeStmt, AstWithStmt, AstPointerAssignStmt>;
 
 struct AstStmt {
   AstStmtKind kind;

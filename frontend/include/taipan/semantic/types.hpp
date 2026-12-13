@@ -30,6 +30,8 @@ enum class TypeKind {
   Buffer,
   Vec,
   Box,
+  Mutex,
+  RwLock,
   Function,
   Range,
   Struct,
@@ -189,7 +191,14 @@ public:
   bool is_float(TypeId id) const { return id == f32_ || id == f64_; }
   bool is_vec(TypeId id) const { return get(id).kind == TypeKind::Vec; }
   bool is_box(TypeId id) const { return get(id).kind == TypeKind::Box; }
-  bool is_storage(TypeId id) const { return id == buffer_ || is_vec(id) || is_box(id); }
+  bool is_lock(TypeId id) const { return get(id).kind == TypeKind::Mutex || get(id).kind == TypeKind::RwLock; }
+  bool is_storage(TypeId id) const { return id == buffer_ || is_vec(id) || is_box(id) || is_lock(id); }
+  TypeId lock_type(TypeId element, bool readers) {
+    const Type value{readers ? TypeKind::RwLock : TypeKind::Mutex, {element}, {},
+                     std::string(readers ? "RwLock[" : "Mutex[") + std::string(name(element)) + "]"};
+    for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(value);
+  }
   TypeId box_type(TypeId element) {
     const Type value{TypeKind::Box, {element}, {}, "Box[" + std::string(name(element)) + "]"};
     for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
@@ -296,6 +305,8 @@ public:
     case TypeKind::Slice:
     case TypeKind::Vec:
     case TypeKind::Box:
+    case TypeKind::Mutex:
+    case TypeKind::RwLock:
       return get(id).nominal_name;
     case TypeKind::Void:
       return "None";

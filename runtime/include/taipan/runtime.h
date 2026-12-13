@@ -76,6 +76,15 @@ void *__taipan_buffer_alloc(int64_t size);
 void __taipan_buffer_free(void *data);
 void *__taipan_alloc_zeroed(int64_t count, uint64_t stride, uint64_t offset);
 void __taipan_alloc_free(void *data);
+
+/* Hosted std.sync handles own the protected value. Only initialization may
+ * access it without locking. Lock and unlock use the same handle and thread. */
+void *__taipan_sync_create(uint64_t size, int32_t rw, uint64_t offset);
+void *__taipan_sync_data(void *handle);
+void *__taipan_sync_lock(void *handle, int32_t write, uint64_t offset);
+void __taipan_sync_unlock(void *handle);
+void __taipan_sync_free(void *handle);
+
 uint32_t __taipan_buffer_read(const void *data, int64_t size, int64_t index);
 void __taipan_buffer_write(void *data, int64_t size, int64_t index, uint32_t value);
 void __taipan_str_free(void *data);

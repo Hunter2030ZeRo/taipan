@@ -1,6 +1,7 @@
 #include "taipan/semantic/semantic.hpp"
 #include "taipan/semantic/generic.hpp"
 #include "alloc.hpp"
+#include "sync.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include <functional>
 
@@ -13,6 +14,9 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
         return result;
     }
     if (value.kind == TypeKind::Optional) return {"Optional", span, {type_argument(value.parameters.front(), span)}};
+    if (model_.types.is_lock(type))
+        return {value.kind == TypeKind::Mutex ? sync::mutex.symbol : sync::rwlock.symbol, span,
+                {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Box) return {alloc::box.symbol, span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Vec) return {"Vec", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Slice) return {"Slice", span, {type_argument(value.parameters.front(), span)}};
@@ -26,7 +30,7 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
 }
 
 void Semantic::check_lambda_capture(TypeId type, Span span) const {
-    // Buffer, Vec and Box are borrowed as managed handles. Their read-only
+    // Storage parameters are borrowed as managed handles. Their read-only
     // access is checked again using libmemprove's interprocedural effects.
     const auto& types = model_.types;
     std::set<TypeId> visited;
@@ -125,7 +129,7 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     if (applied && layout_query(callee_id)) return;
     if (applied && name && !locals_.contains(name->name)
         && (name->name == "Vec" || name->name == alloc::box.symbol
-            || name->name == alloc::allocate.symbol || name->name == "core.ptr::null")) return;
+            || sync::is_lock(name->name) || name->name == alloc::allocate.symbol || name->name == "core.ptr::null")) return;
     if (!function && applied) { specialize(callee_id); return; }
     const AstEnum* enumeration = nullptr;
     std::vector<AstField> fields;

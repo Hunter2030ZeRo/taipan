@@ -203,9 +203,9 @@ The callback stores scalar results in the submitting function's frame
 when the site has an explicit join. The caller waits before loading that
 field and releases the frame's managed arguments afterwards.
 
-### Read-only Task captures
+### Task captures and synchronized access
 
-The hosted [Task subset](executors.md) shares Buffer and str payloads and
+The hosted [Task subset](executors.md) shares Buffer, Vec and str payloads and
 supports nested plain structs. The execution checker revalidates argument
 and result types and rejects mutable and consuming parameters. The managed
 checker also checks the target's transitive write summary. For example, a
@@ -222,11 +222,26 @@ Before a write, the checker requires the target to have no reader edge.
 Task reads also feed the enclosing function's access summary, so the caller
 must check whether separate parameters can refer to the same object.
 
-The LLVM frame's managed argument fields participate in guarded RAII.
-They retain even temporary arguments across statement cleanup. Dropping a
-frame field after join excludes still-live siblings, bindings, borrowed inputs
-and returned values from release. Immutable strings require retention only.
-Physical release specialization stays disabled for routines with Task handles.
+The physical lifetime checker projects a separate frame slot for each
+managed argument, even if several arguments refer to the same allocation.
+Submission copies identities into inactive slots. Each explicit or lexical
+join drops that frame's slots after completion, before ordinary scope
+cleanup. A previously joined slot is empty. This retains temporary arguments
+and old values across parent rebindings. A release is direct only if all
+incoming states agree that the slot holds the last reference. Otherwise the
+backend keeps the required runtime checks. Executor and Task handles still
+follow their separate execution plan.
+
+[`Mutex` and `RwLock`](specification.md#sync) share the identity of the
+lock across aliases and Task frames. The protected value is plain data.
+The TIR checker tracks the acquisition site, original owner, binding and
+access mode on each reachable edge. Incoming states must agree. A write
+exit must read the matching binding immediately before unlock, and no
+return may retain a guard. The checker propagates possible suspension,
+Task operations and lock acquisition through the Taipan call graph to
+exclude these operations inside a guard. This is a C++ check. The Lean
+identity and release results below do not prove pthread behavior, foreign
+code, progress or the correctness of TIR projection.
 
 `ManagedIdentity.lean` proves abstract reader coverage for submission,
 reference propagation, fresh rebindings and join, and proves that excluding
@@ -349,7 +364,8 @@ For a complete normal trace starting and ending with no carrier, one
 allocation implies exactly one release. The generated release truth table
 is checked against the native table in proof-enabled builds.
 
-Each C++ certificate records which live Buffer or native `@resource` fields
+Each C++ certificate records which live managed fields (including Buffer,
+Vec, Box, locks and native `@resource` wrappers)
 refer to the same identity at each block entry. Structs are traversed in
 field order, including nested structs. A native wrapper is one identity
 regardless of how many fields represent its handle. Allocating or adopting
@@ -390,7 +406,7 @@ foreign libraries, allocator and LLVM lowering remain trusted.
 The checker limits each routine to 128 resource leaves across carrier slots,
 128 partitions per block or intermediate step, 128 return rows and 4096
 total entry partitions. Unsupported transfers, including indirect memory
-operations, scoped execution handles and tagged managed carriers, keep
+operations and tagged managed carriers, keep
 guarded RAII. The same applies to callers that require an unavailable
 summary and recursive calls with no established returning path. Raw handle
 projections and external calls still rely on the existing unsafe contracts.

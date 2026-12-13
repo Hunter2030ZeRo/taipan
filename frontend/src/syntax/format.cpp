@@ -37,7 +37,8 @@ bool unary(const std::vector<Token>& tokens, std::size_t index, const std::set<s
     return operation(previous) || keyword(previous) || previous == TokenKind::LParen
         || previous == TokenKind::Comma || previous == TokenKind::Colon || previous == TokenKind::LBracket;
 }
-std::string line_text(const std::vector<Token>& tokens, const std::set<std::size_t>& type_stars, const std::set<std::size_t>& bound_colons) {
+std::string line_text(const std::vector<Token>& tokens, const std::set<std::size_t>& type_stars,
+                      const std::set<std::size_t>& bound_colons, bool with_header) {
     std::string result;
     unsigned parentheses = 0, brackets = 0;
     for (std::size_t i = 0; i < tokens.size(); ++i) {
@@ -50,7 +51,7 @@ std::string line_text(const std::vector<Token>& tokens, const std::set<std::size
             else if (type_stars.contains(tokens[i].span.start)) space = false;
             else if (previous == TokenKind::LParen || previous == TokenKind::LBracket
                     || previous == TokenKind::Dot || previous == TokenKind::At) space = false;
-            else if (kind == TokenKind::LParen) space = keyword(previous) || previous == TokenKind::Colon
+            else if (kind == TokenKind::LParen) space = (i == 1 && with_header) || keyword(previous) || previous == TokenKind::Colon
                 || (operation(previous) && !unary(tokens, i - 1, type_stars)
                     && !(parentheses && previous == TokenKind::Equal));
             else if (kind == TokenKind::LBracket) space = operation(previous) || keyword(previous) || previous == TokenKind::Comma || previous == TokenKind::Colon;
@@ -72,7 +73,7 @@ std::string line_text(const std::vector<Token>& tokens, const std::set<std::size
 std::string format_source(std::string_view source) {
     const auto lexed = Lexer(source).lex_with_trivia();
     const auto ast = Parser(lexed.tokens).parse();
-    std::set<std::size_t> type_stars, bound_colons;
+    std::set<std::size_t> type_stars, bound_colons, with_headers;
     auto type = [&](const AstNamedType& type) {
         for (const auto& token : lexed.tokens)
             if (token.kind == TokenKind::Star && token.span.start >= type.span.start && token.span.end <= type.span.end) type_stars.insert(token.span.start);
@@ -92,7 +93,10 @@ std::string format_source(std::string_view source) {
     for (const auto& value : ast.structures()) { generics(value.generics); for (const auto& field : value.fields) type(field.type); }
     for (const auto& value : ast.enums()) { generics(value.generics); for (const auto& variant : value.variants) for (const auto& field : variant.fields) type(field.type); }
     for (const auto& value : ast.protocols()) { generics(value.generics); for (const auto& requirement : value.requirements) function(requirement); }
-    for (const auto& value : ast.statements()) if (const auto* variable = std::get_if<AstVariableStmt>(&value.kind)) type(variable->type);
+    for (const auto& value : ast.statements()) {
+        if (const auto* variable = std::get_if<AstVariableStmt>(&value.kind)) type(variable->type);
+        if (std::holds_alternative<AstWithStmt>(value.kind)) with_headers.insert(value.span.start);
+    }
     for (const auto& value : ast.expressions()) if (const auto* application = std::get_if<AstTypeApplyExpr>(&value.kind))
         for (const auto& argument : application->arguments) type(argument);
     struct Line {
@@ -157,7 +161,8 @@ std::string format_source(std::string_view source) {
             if (distance == std::numeric_limits<std::size_t>::max()) line.depth = (line.width + 3) / 4;
         }
         if (!line.tokens.empty() || !line.comment.empty()) result.append(line.depth * 4, ' ');
-        result += line_text(line.tokens, type_stars, bound_colons);
+        result += line_text(line.tokens, type_stars, bound_colons,
+                            !line.tokens.empty() && with_headers.contains(line.tokens.front().span.start));
         if (!line.comment.empty()) {
             if (!line.tokens.empty()) result += "  ";
             result += line.comment;

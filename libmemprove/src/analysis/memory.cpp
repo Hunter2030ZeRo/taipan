@@ -34,6 +34,8 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         const auto& type = tir.types.get(id);
         if (type.kind == TypeKind::Array && !tir.types.is_copy_value(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Internal, "managed array element in TIR", {});
+        if (tir.types.is_lock(id) && (type.parameters.size() != 1 || !tir.types.is_plain_data(type.parameters.front())))
+            throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR lock payload", {});
         if (type.kind == TypeKind::Box && !tir.types.is_plain_data(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box payload", {});
         if (!type.resource) continue;
@@ -432,6 +434,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             analysis.effects.may_suspend = true;
                             [[fallthrough]];
                         case BuiltinId::Print:
+                        case BuiltinId::SyncCreate:
                         case BuiltinId::BoxCreate:
                         case BuiltinId::VecCreate:
                         case BuiltinId::VecAppend:
@@ -477,6 +480,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             break;
                         case BuiltinId::VecLength:
                         case BuiltinId::VecPop:
+                        case BuiltinId::SyncRead:
+                        case BuiltinId::SyncWrite:
+                        case BuiltinId::SyncUnlock:
                         case BuiltinId::BoxGet:
                         case BuiltinId::BoxSet:
                         case BuiltinId::BufferRead:
@@ -664,6 +670,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         for (auto& thread : threads) thread.join();
         for (const auto& error : errors) if (error) std::rethrow_exception(error);
     }
+    check_lock_lifetimes(tir);
     analyze_pointers(tir, result);
     analyze_array_backings(tir, result);
     analyze_slices(tir, result);

@@ -116,7 +116,7 @@ them run concurrently; putting a single task inside each iteration does not
 create a group that outlives those iterations.
 
 Task accepts direct, non-generic Taipan functions with a scalar or None return.
-Arguments may be integers, floats, bool, char, Buffer, Vec, str or plain structs
+Arguments may be integers, floats, bool, char, Buffer, Vec, str, Mutex, RwLock or plain structs
 composed recursively of these types. The frame stores scalar values and
 descriptors for shared data. Buffer and Vec captures share the original allocation.
 
@@ -145,8 +145,14 @@ An unrelated field can still be written. Rebinding to a fresh Buffer permits
 writes to the new storage while the frame retains the old storage.
 `taipanc --explain-memory` shows managed arguments, Buffer paths and join sites.
 
+For shared updates, pass a [Mutex or RwLock](specification.md#sync) and use
+`with` in the worker. All tasks share the same lock. A guard must end before
+a yield, sleep, new task, join or another acquisition. Waiting for the lock
+can block the OS thread, including the thread running a local executor.
+See [sync.tp](../examples/sync.tp).
+
 Mutable parameter access, receivers, direct FFI targets, pointers, views,
-arrays, sum types, handles and `@resource` wrappers are excluded. A releaser
+arrays, sum types, Task and Executor handles and `@resource` wrappers are excluded. A releaser
 does not establish whether concurrent reads of an external handle are safe.
 Functions may still use ordinary local resources and explicitly unsafe FFI
 internally. The unsafe binding author remains responsible for foreign thread

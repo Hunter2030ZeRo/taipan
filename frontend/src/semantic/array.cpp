@@ -103,6 +103,8 @@ void Semantic::indexed_assignment(AstStmtId id, AstExprId target) {
     project(target);
     const auto root = field_place(info.root);
     if (!root) throw DiagnosticError(DiagnosticKind::Semantic, "array assignment requires stable storage", ast_.expr(target).span);
+    if (read_guards_.contains(root->root))
+        throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", ast_.expr(target).span);
     model_.field_assignments.emplace(id, *root);
     model_.array_assignments.emplace(id, std::move(info));
 }

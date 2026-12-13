@@ -88,6 +88,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the value definition certificate in LLVM lowering", {});
     if (!verify_resource_carriers(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the resource carrier certificate in LLVM lowering", {});
+    check_lock_lifetimes(tir);
     if (!verify_execution_lifetimes(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the execution lifetime certificate in LLVM lowering", {});
     if (!verify_array_identities(tir, plan))
@@ -171,6 +172,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         case TypeKind::String: return managed_string_type;
         case TypeKind::Void: return builder.getVoidTy();
         case TypeKind::StringLiteral: return string_type;
+        case TypeKind::Mutex:
+        case TypeKind::RwLock:
         case TypeKind::Box:
         case TypeKind::Vec: return builder.getPtrTy();
         case TypeKind::Buffer: return buffer_type;
@@ -242,6 +245,10 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             const auto op = call->builtin;
             if (op == BuiltinId::BoxCreate || op == BuiltinId::AllocAllocate || op == BuiltinId::AllocDeallocate)
                 runtime_symbols.insert({"calloc", "free", "strlen", "write", "_Exit"});
+            if (op == BuiltinId::SyncCreate || op == BuiltinId::SyncRead || op == BuiltinId::SyncWrite)
+                runtime_symbols.insert({"calloc", "free", "strlen", "write", "_Exit", "pthread_mutex_init",
+                    "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_mutex_destroy", "pthread_rwlock_init",
+                    "pthread_rwlock_rdlock", "pthread_rwlock_wrlock", "pthread_rwlock_unlock", "pthread_rwlock_destroy"});
             if (op == BuiltinId::MemCopy) runtime_symbols.insert("memmove");
             if (op == BuiltinId::MemFill) runtime_symbols.insert("memset");
             if (const auto* math = math_function(op)) runtime_symbols.insert(math->name());
@@ -398,13 +405,13 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             TypeId source_type;
             std::size_t leaf_count;
         };
-        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; bool box{}; };
+        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; bool box{}; bool lock{}; };
         // Guards describe the active variant; inactive fields are initialized to zero.
         std::function<void(TypeId, llvm::Value*, llvm::Value*, std::vector<ResourceLeaf>&)> leaves;
         leaves = [&](TypeId id, llvm::Value* value, llvm::Value* active, std::vector<ResourceLeaf>& output) {
             if (!tir.types.is_resource(id)) return;
-            if (tir.types.is_vec(id) || tir.types.is_box(id)) {
-                output.push_back({value, active, builder.getTrue(), false, {}, tir.types.is_vec(id), tir.types.is_box(id)});
+            if (tir.types.is_vec(id) || tir.types.is_box(id) || tir.types.is_lock(id)) {
+                output.push_back({value, active, builder.getTrue(), false, {}, tir.types.is_vec(id), tir.types.is_box(id), tir.types.is_lock(id)});
                 return;
             }
             if (id == tir.types.string() || id == tir.types.buffer()) {
@@ -491,8 +498,6 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             for (unsigned k = 0; k < task->arguments.size(); ++k) {
                 const auto argument = function.values.at(task->arguments[k].value).type;
                 if (!tir.types.is_resource(argument)) continue;
-                if (memory.buffer_lifetime)
-                    throw DiagnosticError(DiagnosticKind::Internal, "Task capture requires guarded resource cleanup", function.values[j].span);
                 frame.captures.push_back(add_slot(argument, builder.CreateStructGEP(frame.type, frame.storage, k)));
             }
         }
@@ -502,7 +507,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             if (leaf.native) {
                 builder.CreateCall(functions.at(tir.types.get(*leaf.native).releaser->value), {leaf.data});
             } else {
-                const auto runtime = module.getOrInsertFunction(leaf.box ? "__taipan_alloc_free" :
+                const auto runtime = module.getOrInsertFunction(leaf.lock ? "__taipan_sync_free" :
+                    leaf.box ? "__taipan_alloc_free" :
                     leaf.vec ? "__taipan_vec_free" :
                     leaf.string ? "__taipan_str_free" : "__taipan_buffer_free",
                     llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
@@ -554,7 +560,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 }
                 llvm::Value* release = taipan::release::candidate(leaf.active, leaf.heap, conjunction);
                 auto retain = [&](const ResourceLeaf& other) {
-                    if (leaf.native != other.native || leaf.vec != other.vec || leaf.box != other.box) return;
+                    if (leaf.native != other.native || leaf.vec != other.vec || leaf.box != other.box || leaf.lock != other.lock) return;
                     llvm::Value* same = builder.getTrue();
                     if (leaf.native) {
                         const auto& fields = tir.types.get(*leaf.native).parameters;
@@ -693,7 +699,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     for (const auto id : cleanup.tasks) {
                         release_execution(task_slots.at(id.value), true);
                         for (const auto slot : task_frames.at(id.value).captures)
-                            discard_slot(slot, retained, {});
+                            discard_slot(slot, retained, release_actions(slot));
                     }
                     for (const auto id : cleanup.values) {
                         const auto slot = *value_slots.at(id.value);
@@ -768,7 +774,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     if (frame.result)
                         emitted = builder.CreateLoad(type(value.type),
                             builder.CreateStructGEP(frame.type, frame.storage, *frame.result), "task.result");
-                    for (const auto capture : frame.captures) discard_slot(capture, {}, {});
+                    for (const auto capture : frame.captures) discard_slot(capture, {}, release_actions(capture));
                 } else if (const auto* address = std::get_if<TirAddress>(&value.kind)) {
                     emitted = addressed.at(address->place.value);
                     auto element = function.places.at(address->place.value).type;
@@ -1025,6 +1031,35 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     if (auto* core = lower_core_builtin(builder, module, tir.types, function, *builtin, value,
                             type, definition, materialize_array, checked_integer)) {
                         emitted = core;
+                    } else if (builtin->builtin == BuiltinId::SyncCreate || builtin->builtin == BuiltinId::SyncUnlock
+                            || builtin->builtin == BuiltinId::SyncRead || builtin->builtin == BuiltinId::SyncWrite) {
+                        if (cross) require_cross_runtime("__taipan_sync_lock", value.span);
+                        auto* ptr = builder.getPtrTy();
+                        auto* i32 = builder.getInt32Ty();
+                        auto* i64 = builder.getInt64Ty();
+                        auto* first = definition(builtin->arguments.at(0), value.span);
+                        const auto data = module.getOrInsertFunction("__taipan_sync_data", llvm::FunctionType::get(ptr, {ptr}, false));
+                        if (builtin->builtin == BuiltinId::SyncCreate) {
+                            const auto& lock = tir.types.get(value.type);
+                            const auto size = module.getDataLayout().getTypeAllocSize(type(lock.parameters.front())).getFixedValue();
+                            const auto create = module.getOrInsertFunction("__taipan_sync_create",
+                                llvm::FunctionType::get(ptr, {i64, i32, i64}, false));
+                            emitted = builder.CreateCall(create, {builder.getInt64(size),
+                                builder.getInt32(lock.kind == TypeKind::RwLock), builder.getInt64(value.span.start)});
+                            builder.CreateStore(first, builder.CreateCall(data, {emitted}));
+                        } else if (builtin->builtin == BuiltinId::SyncUnlock) {
+                            if (builtin->arguments.size() == 2)
+                                builder.CreateStore(definition(builtin->arguments.at(1), value.span), builder.CreateCall(data, {first}));
+                            const auto unlock = module.getOrInsertFunction("__taipan_sync_unlock",
+                                llvm::FunctionType::get(builder.getVoidTy(), {ptr}, false));
+                            emitted = builder.CreateCall(unlock, {first});
+                        } else {
+                            const auto acquire = module.getOrInsertFunction("__taipan_sync_lock",
+                                llvm::FunctionType::get(ptr, {ptr, i32, i64}, false));
+                            auto* payload = builder.CreateCall(acquire, {first, builder.getInt32(builtin->builtin == BuiltinId::SyncWrite),
+                                builder.getInt64(value.span.start)});
+                            emitted = builder.CreateLoad(type(value.type), payload);
+                        }
                     } else if (builtin->builtin == BuiltinId::BoxCreate || builtin->builtin == BuiltinId::AllocAllocate) {
                         if (cross) require_cross_runtime("__taipan_alloc_zeroed", value.span);
                         const auto element = tir.types.get(value.type).parameters.front();

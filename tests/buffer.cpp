@@ -56,6 +56,27 @@ int main() {
                 stale.functions[0].values[op->arguments[2].value].kind = TirInteger{256};
         require(!verify_buffer_bounds(stale, plan), "stale byte value evidence accepted");
 
+        const auto frames = analyze_source(R"(from std.concurrent import Task, Executor
+from alloc import Box
+def observe(a: Box[i32], b: Box[i32]) -> i32:
+    return *a + *b
+def main() -> None:
+    local: auto = Executor(mode="local")
+    item: auto = Box[i32](21)
+    job: auto = Task(observe, item, item, executor=local)
+    item = Box[i32](7)
+    assert(job.join() == 42)
+    assert(*item == 7)
+)");
+        const auto task_ir = lower_tir(frames.ast, frames.semantics);
+        auto task_memory = plan_memory(task_ir, analyze_memory(task_ir));
+        require(task_memory.functions[1].buffer_lifetime.has_value()
+                && emit_llvm(task_ir, task_memory).find("resource.drop") == std::string::npos,
+                "straight-line Task join retained dynamic alias guards");
+        task_memory.functions[1].buffer_lifetime.reset();
+        require(emit_llvm(task_ir, task_memory).find("resource.drop") != std::string::npos,
+                "missing Task frame certificate did not restore guarded cleanup");
+
         const auto uncertain = analyze_source(
             "def read(i: i64) -> u32:\n    b: auto = Buffer(3)\n    return b.read(i)\n");
         const auto dynamic = lower_tir(uncertain.ast, uncertain.semantics);
