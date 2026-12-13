@@ -274,7 +274,7 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
                 || (builtin && (builtin->builtin == BuiltinId::SyncRead || builtin->builtin == BuiltinId::SyncWrite
                                 || builtin->builtin == BuiltinId::SyncReplace)
                     && types.is_storage(value.type))
-                || acquires_vector(types, value)
+                || acquires_vector_result(types, value)
                 || (construct && types.get(value.type).resource)) {
                 events.push_back({Kind::Acquire, {target}});
                 continue;

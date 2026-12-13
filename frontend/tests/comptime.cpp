@@ -421,9 +421,72 @@ comptime Frozen: auto = make()
 def bad() -> None:
     Frozen[0].append(1)
 )", "cannot modify");
-        reject("comptime invalid: auto = Vec[Vec[Buffer]]()\n", "Vec");
+        (void)analyze_source(R"tp(from alloc import Box
+
+def wrap[T](value: T) -> Box[T]:
+    return Box[T](value)
+
+def packet() -> Buffer:
+    data: auto = Buffer(4)
+    data.write(1, 255)
+    data.write(2, 128)
+    return data
+
+comptime Seed: Buffer = packet()
+comptime Cell: Box[i32] = wrap[i32](42)
+comptime:
+    b: auto = Seed
+    assert(b.length() == 4 and len(b) == 4 and bool(b))
+    assert(b.read(0) == 0 and b.read(1) == 255 and b.read(2) == 128)
+    saved: auto = b
+    b = Buffer(0)
+    assert(not bool(b) and saved.read(1) == 255)
+    rows: auto = Vec[Vec[Buffer]]()
+    rows.append(Vec[Buffer]())
+    rows[0].append(saved)
+    rows[0][0].write(1, 11)
+    assert(saved.read(1) == 255 and rows[0][0].read(1) == 11)
+    taken: auto = rows[0].pop()
+    taken.write(0, 99)
+    assert(taken.read(0) == 99)
+    boxes: auto = Vec[Box[i32]]()
+    boxes.append(Cell)
+    old: auto = boxes[0]
+    *boxes[0] = *boxes[0] + 1
+    assert(*old == 42 and *Cell == 42 and *boxes[0] == 43)
+    array: auto = Box[Array[u8, 2]]([1, 4])
+    *array = [42, 0]
+    assert((*array)[0] == 42)
+    page: auto = Buffer(4096)
+    total: u32 = 0
+    for i in range(page.length()):
+        page.write(i, 1)
+        total = total + page.read(i)
+    assert(total == 4096)
+)tp");
+        reject("comptime invalid: auto = Vec[Vec[Slice[i32]]]()\n", "Vec");
         reject("comptime invalid: auto = \"\".join(Vec[i32]())\n", "Vec");
-        reject("comptime a: auto = Buffer(2)\n", "Buffer");
+        reject("comptime a: auto = Buffer(-1)\n", "negative");
+        reject("comptime a: auto = Buffer(1000001)\n", "limit");
+        reject("comptime a: auto = Buffer(0).read(0)\n", "bounds");
+        reject("comptime a: auto = Buffer(1).read(-1)\n", "bounds");
+        reject("comptime:\n    a: auto = Buffer(1)\n    a.write(0, 256)\n", "255");
+        reject("comptime A: auto = Buffer(1)\ndef f() -> None:\n    A.write(0, 42)\n", "cannot modify");
+        reject("from alloc import Box\ncomptime B: auto = Box[u8](1)\ndef f() -> None:\n    *B = 2\n", "cannot modify");
+        reject("from alloc import Box\ncomptime bad: auto = Box[Buffer](Buffer(1))\n", "plain data");
+        reject("from alloc import Box\ncomptime:\n    a: auto = Box[i32](1)\n    b: auto = a\n    *b = 2\n", "read-only");
+        reject(R"(comptime:
+    data: auto = Vec[Buffer]()
+    data.append(Buffer(1))
+    view: auto = data[:]
+    data[0].write(0, 5)
+    assert(view[0].read(0) == 0)
+)", "after mutation");
+        reject(R"(def change(data: Buffer) -> None:
+    data.write(0, 1)
+comptime:
+    change(Buffer(1))
+)", "borrowed");
         reject("comptime a: auto = \"가\"[1]\n", "bounds");
         reject("comptime a: auto = \"🙂\"[::0]\n", "zero");
         reject(R"(struct Counter:

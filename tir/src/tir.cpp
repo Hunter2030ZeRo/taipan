@@ -256,6 +256,18 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       for (auto it = indices.rbegin(); it != indices.rend(); ++it) path.push_back(expression(*it));
       return path;
     };
+    // Buffer and Box elements are owned snapshots. For direct writes keep
+    // the root and evaluated indices, never an address into a growing Vec.
+    auto update_target = [&](AstExprId id, std::vector<ValueId>& path) {
+      const auto* index = std::get_if<AstIndexExpr>(&ast.expr(id).kind);
+      if (!index || !tir.types.is_vec(semantics.expressions.at(index->object).type)) return expression(id);
+      path = vector_path(id);
+      return emit_value(TirBuiltinCall{BuiltinId::VecRead, path}, semantics.expressions.at(id).type, ast.expr(id).span);
+    };
+    auto store_element = [&](std::vector<ValueId> path, ValueId item, Span span) {
+      path.push_back(item);
+      return emit_value(TirBuiltinCall{BuiltinId::VecWrite, std::move(path)}, tir.types.void_type(), span);
+    };
     expression = [&](AstExprId id) {
       const auto &expr = ast.expr(id);
       const auto &resolved = semantics.expressions.at(id);
@@ -329,9 +341,13 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         else kind = TirInteger{semantics.integer_literals.at(id)};
       } else if (const auto *value = std::get_if<AstCharExpr>(&expr.kind))
         kind = TirChar{value->value};
-      else if (const auto *value = std::get_if<AstStringExpr>(&expr.kind))
-        kind = TirStringLiteral{value->value};
-      else if (const auto* value = std::get_if<AstFloatExpr>(&expr.kind))
+      else if (const auto* value = std::get_if<AstStringExpr>(&expr.kind)) {
+        if (resolved.type == tir.types.buffer()) {
+          const auto size = emit_value(TirInteger{value->value.size()}, tir.types.i64(), expr.span);
+          const auto bytes = emit_value(TirStringLiteral{value->value}, tir.types.string_literal(), expr.span);
+          kind = TirBuiltinCall{BuiltinId::BufferCreate, {size, bytes}};
+        } else kind = TirStringLiteral{value->value};
+      } else if (const auto* value = std::get_if<AstFloatExpr>(&expr.kind))
         kind = TirFloat{value->text};
       else if (const auto* value = std::get_if<AstNegateExpr>(&expr.kind))
         kind = TirNegate{expression(value->operand)};
@@ -345,7 +361,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
           for (auto item : array->elements) {
             // The store copies static bytes, so literals need no cleanup slot.
             const auto* text = std::get_if<AstStringExpr>(&ast.expr(item).kind);
-            const auto field = text
+            const auto field = text && semantics.expressions.at(item).type == tir.types.string()
                 ? emit_value(TirStringLiteral{text->value}, tir.types.string_literal(), expr.span)
                 : expression(item);
             emit_value(TirBuiltinCall{BuiltinId::VecAppend, {vec, field}}, tir.types.void_type(), expr.span);
@@ -455,10 +471,13 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       } else if (const auto *value = std::get_if<AstCallExpr>(&expr.kind)) {
         const auto &callee = semantics.expressions.at(value->callee);
         std::vector<ValueId> arguments;
+        std::vector<ValueId> write_back;
         if (callee.receiver_call) {
           const auto object = std::get<AstMemberExpr>(ast.expr(value->callee).kind).object;
           if (callee.builtin == BuiltinId::VecAppend || callee.builtin == BuiltinId::VecPop)
             arguments = vector_path(object);
+          else if (callee.builtin == BuiltinId::BufferWrite)
+            arguments.push_back(update_target(object, write_back));
           else arguments.push_back(expression(object));
         }
         const auto* hosted = callee.builtin ? hosted_function(*callee.builtin) : nullptr;
@@ -507,6 +526,11 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         // Normalize s.remove(sub) to s.replace(sub, "") before memory analysis.
         if (callee.builtin == BuiltinId::StringReplace && arguments.size() == 2)
           arguments.push_back(emit_value(TirStringLiteral{""}, tir.types.string(), expr.span));
+        if (!write_back.empty()) {
+          const auto buffer = arguments.front();
+          emit_value(TirBuiltinCall{BuiltinId::BufferWrite, std::move(arguments)}, resolved.type, expr.span);
+          return store_element(std::move(write_back), buffer, expr.span);
+        }
         if (callee.constructor)
           kind = TirConstruct{std::move(arguments), semantics.constructors.at(id).fields};
         else if (callee.builtin)
@@ -573,11 +597,14 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
           }
           statements(guard->body);
         } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
-          const auto pointer = expression(store->pointer);
+          std::vector<ValueId> write_back;
+          const auto pointer = tir.types.is_box(semantics.expressions.at(store->pointer).type)
+              ? update_target(store->pointer, write_back) : expression(store->pointer);
           const auto value = expression(store->value);
-          if (tir.types.is_box(function.values.at(pointer.value).type))
+          if (tir.types.is_box(function.values.at(pointer.value).type)) {
             emit_value(TirBuiltinCall{BuiltinId::BoxSet, {pointer, value}}, tir.types.void_type(), stmt.span);
-          else
+            if (!write_back.empty()) store_element(std::move(write_back), pointer, stmt.span);
+          } else
             function.blocks.at(current->value).instructions.push_back(TirStore{pointer, value, stmt.span});
         } else if (const auto *variable = std::get_if<AstVariableStmt>(&stmt.kind)) {
           const auto &local = semantics.variables.at(id);
@@ -595,9 +622,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
           auto value = expression(assign->value);
           if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(assign->target).kind);
               index && tir.types.is_vec(semantics.expressions.at(index->object).type)) {
-            auto path = vector_path(assign->target);
-            path.push_back(value);
-            emit_value(TirBuiltinCall{BuiltinId::VecWrite, std::move(path)}, tir.types.void_type(), stmt.span);
+            store_element(vector_path(assign->target), value, stmt.span);
             end_scope();
             continue;
           }

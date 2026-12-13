@@ -473,11 +473,14 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             }
                             break;
                         case BuiltinId::VecRead:
-                        case BuiltinId::VecWrite:
-                            // A detached row or string owns its storage.
-                            analysis.effects.may_allocate |= tir.types.is_resource(value.type)
-                                || tir.types.is_resource(use(call->arguments.back(), value.span).type);
+                        case BuiltinId::VecWrite: {
+                            // Reading or replacing an owned element copies its storage.
+                            // Pop transfers the existing allocation instead.
+                            const auto element = call->builtin == BuiltinId::VecRead ? value.type
+                                : use(call->arguments.back(), value.span).type;
+                            analysis.effects.may_allocate |= tir.types.is_resource(element);
                             break;
+                        }
                         case BuiltinId::VecLength:
                         case BuiltinId::VecPop:
                         case BuiltinId::SyncRead:

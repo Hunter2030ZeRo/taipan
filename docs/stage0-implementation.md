@@ -733,9 +733,15 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   in-place updates. A later use of a stale alias or slice is diagnosed.
   `sum`, `min`, `max`, `any` and `all` accept typed vectors and slices.
   Each runtime read of a folded vector reconstructs its elements through
-  ordinary Vec creation, append and cleanup. Intermediate collections used only by
-  the evaluator require no runtime storage. Unsafe operations, FFI, external
-  effects and other managed storage such as Buffer or Box remain excluded.
+  ordinary Vec creation, append and cleanup.
+- [Buffer and Box evaluation](../examples/comptime-storage.tp) uses byte strings
+  and typed payloads with compiler-local identities. Folded Buffer reads initialize
+  independent storage from length-checked raw bytes. Box retains its plain-data
+  restriction. Vectors copy either payload on insertion, replacement and indexed
+  reads, including slice reads. Pop transfers ownership. Indexed writes update
+  the element by copying, modifying and storing it back. Storage used only by
+  the evaluator needs no runtime allocation. Unsafe operations, FFI, external
+  resources and side effects remain excluded.
   Expression depth and evaluation work are bounded. See section 9 of the
   [specification](specification.md) for details.
 - Semantic annotations include lifetime dependency metadata and an `Inferred` access mode.

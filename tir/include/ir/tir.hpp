@@ -98,16 +98,17 @@ struct TirValue {
   TypeId type;
   Span span;
 };
-// Indexed reads detach a child vector and pop transfers it. Neither result
-// borrows the container. Only operations returning Vec acquire a new root.
-inline bool acquires_vector(const TypeStore& types, const TirValue& value) {
-  if (!types.is_vec(value.type)) return false;
+// Indexed reads copy owned elements and pop transfers them. In both cases
+// the result has an independent lifetime, including reads through a slice.
+inline bool acquires_vector_result(const TypeStore& types, const TirValue& value) {
+  if (!types.is_owned_storage(value.type)) return false;
   if (std::holds_alternative<TirSliceIndex>(value.kind)) return true;
   const auto* call = std::get_if<TirBuiltinCall>(&value.kind);
   if (!call) return false;
   const auto op = call->builtin;
-  return op == BuiltinId::VecCreate || op == BuiltinId::VecRead || op == BuiltinId::VecPop
-      || op == BuiltinId::StringSplit || op == BuiltinId::StringRSplit || op == BuiltinId::StringSplitLines;
+  if (op == BuiltinId::VecRead || op == BuiltinId::VecPop) return true;
+  return types.is_vec(value.type) && (op == BuiltinId::VecCreate || op == BuiltinId::StringSplit
+      || op == BuiltinId::StringRSplit || op == BuiltinId::StringSplitLines);
 }
 struct TirPlace {
   SymbolId symbol;

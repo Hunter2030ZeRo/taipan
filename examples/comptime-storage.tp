@@ -1,0 +1,33 @@
+from alloc import Box
+
+def packet(tag: u32) -> Buffer:
+    data: auto = Buffer(3)
+    data.write(0, 255)
+    data.write(2, tag)
+    return data
+
+def packets() -> Vec[Buffer]:
+    result: auto = Vec[Buffer]()
+    result.append(packet(10))
+    result.append(packet(20))
+    result[0].write(2, 12)
+    return result
+
+def scores(items: Vec[Buffer]) -> Vec[Box[u32]]:
+    result: auto = Vec[Box[u32]]()
+    for item in items:
+        result.append(Box[u32](item.read(2)))
+    *result[-1] = *result[-1] + 10
+    return result
+
+comptime Packets: auto = packets()
+comptime Scores: auto = scores(Packets)
+comptime Total: u32 = *Scores[0] + *Scores[1]
+
+def main() -> None:
+    print(Total)
+    current: auto = Scores
+    previous: auto = current[0]
+    *current[0] = 99
+    assert(*previous == 12 and *current[0] == 99)
+    assert(Packets[0].read(0) == 255 and Packets[0].read(1) == 0)

@@ -37,6 +37,7 @@ with tempfile.TemporaryDirectory(prefix="vector space ", dir=work) as d:
     assert run(binary) == "ok\n"
 
     prefix = '''from std.concurrent import Task, Executor
+from alloc import Box
 
 def last(xs: Vec[i32]) -> i32:
     return xs[-1]
@@ -77,7 +78,11 @@ def main() -> None:
         ("a: auto = lambda: v.pop()\n    print(a())", "read-only"),
         ("a: auto = lambda: v[0]\n    v[0] = 4\n    print(a())", "live read"),
         ("a: auto = lambda: v\n    print(a()[0])", "borrowed"),
-        ("x: auto = Vec[Buffer]()", "Vec elements"),
+        ("x: auto = Vec[Slice[i32]]()", "Vec elements"),
+        ("x: auto = Vec[Buffer]()\n    x.append(Buffer(1))\n    a: auto = x\n    a[0].write(0, 2)", "read-only"),
+        ("x: auto = Vec[Buffer]()\n    x.append(Buffer(1))\n    x[:][0].write(0, 2)", "read-only"),
+        ("x: auto = Vec[Box[i32]]()\n    x.append(Box[i32](1))\n    *x[:][0] = 2", "read-only"),
+        ("x: auto = Vec[Box[i32]]()\n    x.append(Box[i32](1))\n    s: auto = x[:]\n    *x[0] = 2\n    print(*s[0])", "live"),
         ("sl: auto = v[:]\n    v.append(2)\n    print(sl[0])", "live"),
         ("sl: auto = v[::-1]\n    change(v)\n    print(sl[0])", "live"),
         ("sl: auto = tail(v[:])\n    ident(v).pop()\n    print(len(sl))", "live"),
@@ -96,7 +101,9 @@ def main() -> None:
         ("m: auto = Vec[Vec[i32]]()\n    m.append(v)\n    e: auto = Executor(mode=\"pool\", workers=2)\n"
          "    job: auto = Task(read_row, m, executor=e)\n    m[0].pop()\n    print(job.join())", "live Task"),
         ("print(1)\n\n@no_alloc\ndef bad(rows: Vec[Vec[i32]]) -> Vec[i32]:\n    return rows[0]", "may allocate"),
-        ("x: auto = Vec[Vec[Buffer]]()", "Vec elements"),
+        ("x: auto = Vec[Vec[Slice[i32]]]()", "Vec elements"),
+        ("print(1)\n\n@no_alloc\ndef bad(xs: Vec[Buffer]) -> Buffer:\n    return xs[0]", "may allocate"),
+        ("print(1)\n\n@no_alloc\ndef bad(xs: Slice[Box[i32]]) -> Box[i32]:\n    return xs[0]", "may allocate"),
         ("x: auto = Vec[str](1)", "takes no arguments"),
         ("a: auto = lambda: ident(v).pop()\n    print(a())", "read-only"),
         ("alias: auto = v\n    change(v)\n    print(alias[0])", "live read"),

@@ -166,6 +166,10 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
     if (std::holds_alternative<AstStringExpr>(expr.kind)) return named("str");
     if (std::holds_alternative<AstNoneExpr>(expr.kind)) return named("None");
     if (std::holds_alternative<AstIsNoneExpr>(expr.kind)) return named("bool");
+    if (const auto* load = std::get_if<AstDereferenceExpr>(&expr.kind)) {
+        const auto source = type_hint(frame, load->operand);
+        if (source.name == alloc::box.symbol && source.arguments.size() == 1) return source.arguments.front();
+    }
     if (const auto* slice = std::get_if<AstSliceExpr>(&expr.kind)) {
         const auto owner = type_hint(frame, slice->object);
         if (owner.name == "Vec" || owner.name == "Slice") return AstNamedType{"Slice", expr.span, owner.arguments};
@@ -183,7 +187,7 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
             return v.type;
         }
         if (auto it = frame.parameters.find(name->name); it != frame.parameters.end()) return it->second;
-        if (structure(name->name) || enumeration(name->name) || name->name == "Vec") return named(name->name);
+        if (structure(name->name) || enumeration(name->name) || storage(name->name)) return named(name->name);
     }
     if (const auto* applied = std::get_if<AstTypeApplyExpr>(&expr.kind)) {
         auto type = type_hint(frame, applied->object);
@@ -203,6 +207,8 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
         }
         if (owner.name == "Vec" && owner.arguments.size() == 1 && member->name == "pop")
             return owner.arguments.front();
+        if (owner.name == "Buffer" && member->name == "read") return named("u32");
+        if (owner.name == "Buffer" && member->name == "length") return named("i64");
         if (enumeration(owner.name)) return owner;
         if (const auto* s = structure(owner.name)) {
             const auto contextual = [&](auto&& self, AstNamedType type) -> AstNamedType {
@@ -248,7 +254,7 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
                 for (const auto& p : f->generics) known.try_emplace(p.name, named(""));
                 return GenericContext::substitute(f->return_type, known);
             }
-            if (structure(name->name) || name->name == "Vec") return type_hint(frame, call->callee);
+            if (structure(name->name) || storage(name->name)) return type_hint(frame, call->callee);
             if (name->name == "all" || name->name == "any") return named("bool");
             if ((name->name == "sum" && !call->arguments.empty()) ||
                 ((name->name == "min" || name->name == "max") && call->arguments.size() == 1)) {
@@ -297,9 +303,9 @@ Value Evaluator::eval(Frame& frame, AstExprId id, AstNamedType expected, Read re
         present.fields.push_back(std::move(value));
         return present;
     }
-    if (value.type.name == "Vec" || value.type.name == "Slice") {
-        if (!value.bits) value.bits = next_vector_++;
-        if (invalid_vectors_.contains(value.bits)) fail(expr.span, "Vec alias or slice used after mutation");
+    if (storage(value.type.name) || value.type.name == "Slice") {
+        if (!value.bits) value.bits = next_storage_++;
+        if (invalid_storage_.contains(value.bits)) fail(expr.span, "storage alias or slice used after mutation");
     }
     check_type(value.type, expected, expr.span);
     return value;
@@ -334,7 +340,13 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
         return wrap(literal(n->text, floating(expected.name) ? expected.name : "f64", span));
     if (const auto* text = std::get_if<AstStringExpr>(&node)) {
         charge(span, text->value.size());
+        if (expr.constant_type && expected.name == "Buffer") return {expected, 0, {}, text->value};
         return text_value(text->value, span);
+    }
+    if (const auto* load = std::get_if<AstDereferenceExpr>(&node)) {
+        auto box = eval(frame, load->operand);
+        if (box.type.name != alloc::box.symbol) fail(span, "comptime dereference requires a Box");
+        return std::move(box.fields.front());
     }
     if (const auto* b = std::get_if<AstBoolExpr>(&node)) return wrap({"bool", b->value});
     if (const auto* c = std::get_if<AstCharExpr>(&node)) return wrap({"char", c->value});
@@ -345,7 +357,7 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
         if (local->narrowed && local->value.type.name == "Optional")
             return local->value.bits ? local->value.fields.front() : Value{{"None", span}};
         auto value = local->value;
-        if (local->frozen && value.type.name == "Vec") value.bits = 0;
+        if (local->frozen && storage(value.type.name)) value.bits = 0;
         return value;
     }
     if (const auto* op = std::get_if<AstBinaryExpr>(&node)) {
@@ -410,11 +422,11 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
         auto value = eval(frame, read->object, {"auto", span}, Read::Projection);
         if (value.type.name == "str") return text_index(frame, value, read->index, span);
         const auto slot = index(frame, value, read->index);
-        if (invalid_vectors_.contains(value.bits)) fail(span, "Vec modified during indexing");
+        if (invalid_storage_.contains(value.bits)) fail(span, "Vec modified during indexing");
         auto item = std::move(value.fields.at(slot));
         // A row used as a value is detached. A deeper index, view or loop
         // borrows the same outer storage through the entire path.
-        if (item.type.name == "Vec") item.bits = access == Read::Projection ? value.bits : 0;
+        if (storage(item.type.name)) item.bits = access == Read::Projection ? value.bits : 0;
         return item;
     }
     if (const auto* slice = std::get_if<AstSliceExpr>(&node)) {
@@ -436,12 +448,12 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
 void Evaluator::validate_value_type(Frame& frame, const AstNamedType& type) {
     if (type.pointers || !type.value_type.empty() || type.value_expr)
         fail(type.span, "expected a concrete value type");
-    if (type.arguments.empty() && (scalar(type.name) || type.name == "str")) return;
+    if (type.arguments.empty() && (scalar(type.name) || type.name == "str" || type.name == "Buffer")) return;
     if (type.name == "Array") {
         (void)layout(frame, type);
         return;
     }
-    if (type.name == "Vec" || type.name == "Slice") {
+    if (type.name == "Vec" || type.name == "Slice" || type.name == alloc::box.symbol) {
         if (type.arguments.size() != 1) fail(type.span, type.name + " requires exactly one element type");
         // Resolve the entire container in Semantic, including empty vectors
         // used only in a comptime block. This shares the runtime element rules.
@@ -596,8 +608,8 @@ void Evaluator::declare(Frame& frame, const AstVariableStmt& var, Span span) {
     if (lookup(frame, var.name)) fail(span, "duplicate binding " + var.name);
     auto value = eval(frame, var.initializer, resolve(frame, var.type));
     if (value.type.name.empty()) fail(span, "a binding requires a value");
-    const bool alias = frame.aliases_vector(value);
-    frame.locals.emplace(var.name, Binding{.value = std::move(value), .frozen = var.comptime, .vector_alias = alias});
+    const bool alias = frame.aliases_storage(value);
+    frame.locals.emplace(var.name, Binding{.value = std::move(value), .frozen = var.comptime, .storage_alias = alias});
 }
 
 Value& Place::get() const {
@@ -648,9 +660,9 @@ void Evaluator::assign(Frame& frame, const Place& place, Value value, Span span)
     place.root->written = true;
     if (place.fields.empty()) {
         place.root->narrowed = false;
-        if (value.type.name == "Vec" && value.bits != place.root->value.bits)
-            place.root->vector_alias = frame.aliases_vector(value);
-    } else if (place.root->value.type.name == "Vec") mutate_vector(frame, *place.root, span);
+        if (storage(value.type.name) && value.bits != place.root->value.bits)
+            place.root->storage_alias = frame.aliases_storage(value);
+    } else if (place.root->value.type.name == "Vec") mutate_storage(frame, *place.root, span);
     place.get() = std::move(value);
 }
 
@@ -697,13 +709,13 @@ Flow Evaluator::loop(Frame& frame, const AstForStmt& stmt, Span span) {
         auto sequence = eval(frame, stmt.iterable, {"auto", span}, Read::Projection);
         if (sequence.type.name != "Array" && sequence.type.name != "Vec" && sequence.type.name != "Slice")
             fail(span, "for requires range, Array, Vec or Slice");
-        const bool borrowed = sequence.type.name != "Array" && frame.borrowed_vectors.insert(sequence.bits).second;
+        const bool borrowed = sequence.type.name != "Array" && frame.borrowed_storage.insert(sequence.bits).second;
         for (auto& item : sequence.fields) {
-            if (item.type.name == "Vec") item.bits = next_vector_++;
+            if (storage(item.type.name)) item.bits = next_storage_++;
             flow = iteration(std::move(item));
             if (flow.exit == Exit::Break || flow.exit == Exit::Return) break;
         }
-        if (borrowed) frame.borrowed_vectors.erase(sequence.bits);
+        if (borrowed) frame.borrowed_storage.erase(sequence.bits);
     }
     if (!existing) frame.locals.erase(stmt.name);
     if (flow.exit == Exit::Return) return flow;
@@ -753,6 +765,8 @@ Flow Evaluator::execute(Frame& frame, const AstStmt& stmt) {
         auto value = eval(frame, set->value, target->get().type);
         if (vector) frame.receivers.pop_back();
         assign(frame, *target, std::move(value), span);
+    } else if (auto* store = std::get_if<AstPointerAssignStmt>(&node)) {
+        box_store(frame, *store, span);
     } else if (auto* expr = std::get_if<AstExprStmt>(&node)) {
         (void)eval(frame, expr->value);
     } else if (auto* result = std::get_if<AstReturnStmt>(&node)) {

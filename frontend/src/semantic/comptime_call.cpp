@@ -15,6 +15,23 @@ Value Evaluator::call(Frame& frame, const AstCallExpr& call, Span span, const As
     if (!callee || lookup(frame, callee->name)) fail(span, "expected a direct call to a Taipan function");
     const auto& name = callee->name;
     const auto& args = call.arguments;
+    if (name == alloc::box.symbol) {
+        if (!apply || args.size() != 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
+            fail(span, "Box[T](value) requires one positional argument");
+        const auto type = resolve(frame, {name, span, apply->arguments});
+        validate_value_type(frame, type);
+        Value box{type};
+        box.fields.push_back(eval(frame, args.front(), type.arguments.front()));
+        return box;
+    }
+    if (name == "Buffer") {
+        if (apply || args.size() != 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
+            fail(span, "Buffer requires one positional size argument");
+        const auto size = eval(frame, args.front(), {"i64", span}).bits;
+        if (size > INT64_MAX) fail(span, "Buffer size must not be negative");
+        charge(span, size);
+        return {{"Buffer", span}, 0, {}, std::string(size, '\0')};
+    }
     if (name == "Vec" && apply) {
         const auto type = resolve(frame, {name, span, apply->arguments});
         validate_value_type(frame, type);
@@ -90,8 +107,8 @@ Value Evaluator::invoke(Frame& frame, Frame& nested, const AstFunction& target, 
         } else nested.locals.emplace(p.name, Binding{eval(frame, args[i], type)});
     }
     for (const auto& [name, binding] : nested.locals)
-        if (binding.value.type.name == "Vec" || binding.value.type.name == "Slice")
-            nested.borrowed_vectors.insert(binding.value.bits);
+        if (storage(binding.value.type.name) || binding.value.type.name == "Slice")
+            nested.borrowed_storage.insert(binding.value.bits);
     nested.result = resolve(nested, target.return_type);
     Flow flow;
     try {
@@ -165,7 +182,7 @@ Value Evaluator::numeric_builtin(Frame& frame, const std::string& name, const st
     Scalar result{type.name, 0};
     if (sum && args.size() == 2) {
         result = eval(frame, args[1], type).scalar_value(span);
-        if (revision && invalid_vectors_.contains(revision))
+        if (revision && invalid_storage_.contains(revision))
             fail(span, "sum start mutates the input Vec or slice");
     }
     if (!sum) result = items.front().scalar_value(span);
@@ -183,11 +200,18 @@ Value Evaluator::builtin(Frame& frame, const std::string& name, const std::vecto
         if (!eval(frame, args.front(), {"bool", span}).bits) fail(span, "assertion failed");
         return {{"", span}};
     }
+    if ((name == "len" || name == "bool") && args.size() == 1) {
+        if (const auto* source = named_sequence(frame, args.front())) {
+            const auto n = source->type.name == "Buffer" ? source->text.size() : source->fields.size();
+            return scalar_value(name == "len" ? Scalar{"i64", n} : Scalar{"bool", n != 0}, span);
+        }
+    }
     if (name == "len" && args.size() == 1) {
         const auto value = eval(frame, args.front());
         if (value.type.name == "str") return scalar_value({"i64", text_length(value, span)}, span);
+        if (value.type.name == "Buffer") return scalar_value({"i64", value.text.size()}, span);
         if (value.type.name != "Array" && value.type.name != "Vec" && value.type.name != "Slice")
-            fail(span, "len requires an Array, Vec, Slice or str");
+            fail(span, "len requires an Array, Vec, Slice, Buffer or str");
         return scalar_value({"i64", value.fields.size()}, span);
     }
     if (args.empty()) {
@@ -235,6 +259,7 @@ Value Evaluator::builtin(Frame& frame, const std::string& name, const std::vecto
             if (name == "str") return text_value("None", span);
             if (name == "bool") return scalar_value({"bool", 0}, span);
         }
+        if (name == "bool" && value.type.name == "Buffer") return scalar_value({"bool", !value.text.empty()}, span);
         if (name == "bool" && (value.type.name == "Array" || value.type.name == "Vec" || value.type.name == "Slice"))
             return scalar_value({"bool", !value.fields.empty()}, span);
         auto input = value.scalar_value(span);
@@ -280,7 +305,9 @@ Value Evaluator::member_call(Frame& frame, const AstMemberExpr& member, const As
         if (applied) owner.arguments = applied->arguments;
         owner = resolve(frame, std::move(owner));
     } else {
-        if (hint(frame, member.object) == "Vec") return vector_method(frame, member, call, span);
+        const auto receiver_type = hint(frame, member.object);
+        if (receiver_type == "Vec") return vector_method(frame, member, call, span);
+        if (receiver_type == "Buffer") return buffer_method(frame, member, call, span);
         auto receiver = eval(frame, member.object);
         if (receiver.type.name == "str") return text_method(frame, receiver, member.name, call, span);
         owner = receiver.type;

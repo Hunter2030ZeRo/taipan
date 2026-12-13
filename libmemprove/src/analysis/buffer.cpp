@@ -138,7 +138,7 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 if (const auto* read = std::get_if<TirRead>(&value.kind)) {
                     origin = state.places.at(read->place.value);
                     borrowed = state.readonly.at(read->place.value);
-                } else if (acquires_vector(tir.types, value)) origin.insert(id.value);
+                } else if (acquires_vector_result(tir.types, value)) origin.insert(id.value);
                 else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call
                     && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate
                         || call->builtin == BuiltinId::SyncCreate || call->builtin == BuiltinId::SyncReplace
@@ -320,10 +320,22 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     writes[0] = writes_storage(op);
                     break;
                 }
-                case BuiltinId::BufferCreate:
-                    if (arguments.size() != 1 || function.values.at(arguments[0].value).type != tir.types.i64() || value.type != buffer)
+                case BuiltinId::BufferCreate: {
+                    if ((arguments.size() != 1 && arguments.size() != 2)
+                        || function.values.at(arguments[0].value).type != tir.types.i64() || value.type != buffer)
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Buffer construction", value.span);
+                    if (arguments.size() == 2) {
+                        // A folded Buffer carries raw bytes, including embedded
+                        // zeros. The copy must exactly match the allocation.
+                        const auto* size = std::get_if<TirInteger>(&function.values.at(arguments[0].value).kind);
+                        const auto& source = function.values.at(arguments[1].value);
+                        const auto* bytes = std::get_if<TirStringLiteral>(&source.kind);
+                        if (!size || !bytes || source.type != tir.types.string_literal()
+                            || size->value > INT64_MAX || size->value != bytes->value.size())
+                            throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Buffer initializer", value.span);
+                    }
                     break;
+                }
                 case BuiltinId::BufferRead:
                 case BuiltinId::BufferWrite:
                 case BuiltinId::BufferLength: {

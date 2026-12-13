@@ -59,10 +59,12 @@ void __taipan_assert(uint32_t condition, uint64_t source_offset);
 double __taipan_int_true_divide(int64_t lhs, int64_t rhs, uint64_t source_offset);
 int64_t __taipan_int_floor(int64_t lhs, int64_t rhs, uint32_t width, uint32_t remainder, uint64_t source_offset);
 void __taipan_check_shift(int64_t count, uint32_t width, uint64_t source_offset);
-/* Element kind is 0 for plain values, 1 for strings, 2 for nested vectors. */
+enum TaipanVecKind { TAIPAN_VEC_PLAIN, TAIPAN_VEC_TEXT, TAIPAN_VEC_NESTED, TAIPAN_VEC_BYTES };
 void *__taipan_vec_create(uint64_t stride, int32_t kind);
 void *__taipan_vec_clone(const void *handle);
 void __taipan_vec_store_vec(void *slot, const void *child);
+void *__taipan_vec_copy_bytes(const void *data, int64_t bytes);
+void __taipan_vec_store_bytes(void *slot, const void *data, int64_t bytes);
 void *__taipan_vec_data(void *handle);
 void __taipan_vec_free(void *handle);
 int64_t __taipan_vec_length(const void *handle);

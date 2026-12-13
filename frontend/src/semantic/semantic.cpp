@@ -78,11 +78,11 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
     if (type.arguments.size() != 1)
       throw DiagnosticError(DiagnosticKind::Semantic, "Vec requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
-    if (element != model_.types.string() && !model_.types.is_vec(element)) {
+    if (element != model_.types.string() && !model_.types.is_owned_storage(element)) {
       const auto kind = model_.types.get(element).kind;
       if (!model_.types.is_numeric(element) && element != model_.types.boolean() && element != model_.types.character()
           && kind != TypeKind::Array && kind != TypeKind::Struct)
-        throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements require numbers, bool, char, str, Vec or plain values", type.span);
+        throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements require numbers, bool, char, str, Buffer, Box, Vec or plain values", type.span);
       if (!model_.types.is_copy_value(element))
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", type.span);
     }
@@ -98,7 +98,7 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
   if (type.name == "Slice") {
     if (type.arguments.size() != 1) throw DiagnosticError(DiagnosticKind::Semantic, "Slice requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
-    if (element != model_.types.string() && !model_.types.is_vec(element)) array_element_type(element, type.span);
+    if (element != model_.types.string() && !model_.types.is_owned_storage(element)) array_element_type(element, type.span);
     return model_.types.slice_type(element);
   }
   if (type.name == "Optional") {
@@ -388,6 +388,11 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     const auto concrete = resolve_type(*expr.constant_type);
     if (expected) require_type(concrete, *expected, expr.span);
     expected = concrete;
+    if (concrete == model_.types.buffer() && std::holds_alternative<AstStringExpr>(expr.kind)) {
+      check_runtime_symbols(expr.span);
+      model_.expressions.emplace(id, ExpressionInfo{concrete, {}, {}});
+      return concrete;
+    }
     if (const auto* fields = std::get_if<AstArrayExpr>(&expr.kind)) {
       const auto kind = model_.types.get(concrete).kind;
       if (kind == TypeKind::Vec || kind == TypeKind::Optional) {
@@ -1243,7 +1248,7 @@ SemanticModel Semantic::analyze() {
   }
   for (const auto& [name, subject] : ast_.comptime_values) {
     const auto type = resolve_type(subject);
-    if (!model_.types.is_vec(type) && model_.types.has_mutable_resource(type))
+    if (!model_.types.is_owned_storage(type) && model_.types.has_mutable_resource(type))
       throw DiagnosticError(DiagnosticKind::Semantic, "comptime: cannot evaluate a managed resource: " + name, subject.span);
   }
   generic_bounds();

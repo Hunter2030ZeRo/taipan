@@ -912,7 +912,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     auto* count = builder.CreateExtractValue(normalized, {1});
                     auto* step = builder.CreateExtractValue(normalized, {2});
                     const auto element = tir.types.get(value.type).parameters.front();
-                    auto* storage_type = element == tir.types.string() ? builder.getPtrTy() : type(element);
+                    auto* storage_type = vector_storage_type(builder, tir.types, element, type(element));
                     auto* pointer = builder.CreateGEP(storage_type, data, builder.CreateMul(start, stride));
                     emitted = llvm::UndefValue::get(slice_type);
                     emitted = builder.CreateInsertValue(emitted, pointer, {0});
@@ -927,7 +927,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     auto* position = builder.CreateCall(runtime, {operand, builder.getInt32(tir.types.integer_width(index_type)), builder.getInt32(tir.types.integer_signed(index_type)),
                         builder.CreateExtractValue(source, {1}), builder.getInt64(value.span.start)});
                     auto* offset = builder.CreateMul(position, builder.CreateExtractValue(source, {2}));
-                    auto* storage_type = value.type == tir.types.string() ? builder.getPtrTy() : type(value.type);
+                    auto* storage_type = vector_storage_type(builder, tir.types, value.type, type(value.type));
                     auto* pointer = builder.CreateInBoundsGEP(storage_type, builder.CreateExtractValue(source, {0}), offset);
                     emitted = load_vector_element(builder, module, tir.types, value.type, type(value.type), pointer, false);
                 } else if (const auto* integer = std::get_if<TirInteger>(&value.kind)) {
@@ -1285,6 +1285,20 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         const auto runtime = module.getOrInsertFunction("__taipan_buffer_alloc",
                             llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty()}, false));
                         auto* data = builder.CreateCall(runtime, {length});
+                        if (builtin->arguments.size() == 2) {
+                            // The literal is raw storage, including any NULs. Copy its
+                            // exact byte count without the global's trailing terminator.
+                            const auto source = builtin->arguments[1];
+                            const auto& payload = function.values.at(source.value);
+                            const auto* bytes = std::get_if<TirStringLiteral>(&payload.kind);
+                            const auto* size = llvm::dyn_cast<llvm::ConstantInt>(length);
+                            if (!bytes || payload.type != tir.types.string_literal() || !size || size->getZExtValue() != bytes->value.size())
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid folded Buffer payload", value.span);
+                            if (!bytes->value.empty()) {
+                                auto* initial = builder.CreateExtractValue(definition(source, value.span), 0);
+                                builder.CreateMemCpy(data, llvm::Align(1), initial, llvm::Align(1), length);
+                            }
+                        }
                         emitted = builder.CreateInsertValue(llvm::PoisonValue::get(buffer_type), data, {0});
                         emitted = builder.CreateInsertValue(emitted, length, {1});
                     } else if (builtin->builtin == BuiltinId::BufferRead || builtin->builtin == BuiltinId::BufferWrite || builtin->builtin == BuiltinId::BufferLength) {

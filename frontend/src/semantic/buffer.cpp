@@ -67,7 +67,7 @@ void Semantic::buffer_access() {
                     expression(store->pointer);
                     expression(store->value);
                     if (model_.types.is_box(model_.expressions.at(store->pointer).type))
-                        mark_write(function, field_place(store->pointer), store->pointer);
+                        mark_write(function, vector_root(store->pointer), store->pointer);
                 }
                 else if (const auto* local = std::get_if<AstVariableStmt>(&kind)) expression(local->initializer);
                 else if (const auto* assign = std::get_if<AstAssignStmt>(&kind)) expression(assign->value);
@@ -108,12 +108,12 @@ void Semantic::buffer_access() {
                 const bool writes = callee.builtin && writes_storage(*callee.builtin) ? i == 0
                     : callee.function && model_.functions.at(callee.function->value).parameters.at(i).access == AccessMode::InOut;
                 if (!writes) continue;
-                if (callee.function && model_.types.is_vec(model_.expressions.at(arguments[i]).type)
+                if (callee.function && model_.types.is_owned_storage(model_.expressions.at(arguments[i]).type)
                     && std::holds_alternative<AstIndexExpr>(ast_.expr(arguments[i]).kind))
                     throw DiagnosticError(DiagnosticKind::Semantic,
                         "mutating a detached row argument would discard the change; bind the row and store it back explicitly",
                         ast_.expr(arguments[i]).span);
-                const auto place = callee.builtin && model_.types.is_vec(model_.expressions.at(arguments[i]).type)
+                const auto place = callee.builtin && model_.types.is_owned_storage(model_.expressions.at(arguments[i]).type)
                     ? vector_root(arguments[i]) : field_place(arguments[i]);
                 changed |= mark_write(function, place, arguments[i]);
             }

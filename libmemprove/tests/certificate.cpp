@@ -14,6 +14,63 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void check_vector_owners() {
+    using namespace taipan;
+    const auto front = analyze_source(R"(from alloc import Box
+def copy_buffer(items: Vec[Buffer]) -> Buffer:
+    return items[0]
+def copy_box(items: Slice[Box[i32]]) -> Box[i32]:
+    return items[0]
+@no_alloc
+def take_box(items: Vec[Box[i32]]) -> Box[i32]:
+    return items.pop()
+def replace(items: Vec[Buffer], value: Buffer) -> None:
+    items[0] = value
+)");
+    const auto tir = lower_tir(front.ast, front.semantics);
+    const auto analysis = analyze_memory(tir);
+    const auto plan = plan_memory(tir, analysis);
+    require(analysis.functions[0].effects.may_allocate && analysis.functions[1].effects.may_allocate
+            && !analysis.functions[2].effects.may_allocate && analysis.functions[3].effects.may_allocate,
+            "managed element copy and transfer effects disagree");
+    require(verify_buffer_lifetimes(tir, plan) && verify_managed_identities(tir, plan),
+            "managed vector operations failed certificate replay");
+    // The first identity after all input owners denotes a fresh result.
+    // A slice is a view and contributes no ownership slot.
+    constexpr std::uint16_t fresh[] = {2, 1, 2};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto& lifetime = plan.functions[i].buffer_lifetime;
+        require(lifetime && lifetime->returns == std::set<BufferLifetimePlan::State>{{fresh[i]}},
+                "managed vector element must have independent ownership");
+    }
+}
+
+void check_folded_buffer() {
+    using namespace taipan;
+    const auto front = analyze_source(R"(def seed() -> Buffer:
+    b: auto = Buffer(3)
+    b.write(2, 255)
+    return b
+comptime Seed: auto = seed()
+def read() -> u32:
+    return Seed.read(2)
+)");
+    auto tir = lower_tir(front.ast, front.semantics);
+    const auto plan = plan_memory(tir, analyze_memory(tir));
+    require(verify_buffer_bounds(tir, plan) && plan.functions[1].buffer_bounds
+            && plan.functions[1].buffer_bounds->direct.size() == 1, "folded Buffer lost its length");
+    for (auto& value : tir.functions[1].values) {
+        if (auto* bytes = std::get_if<TirStringLiteral>(&value.kind)) {
+            require(bytes->value == std::string("\0\0\xff", 3), "folded Buffer bytes changed");
+            bytes->value.pop_back();
+            try { (void)analyze_memory(tir); }
+            catch (const DiagnosticError& error) { if (error.kind == DiagnosticKind::Internal) return; throw; }
+            throw std::runtime_error("mismatched Buffer initializer size accepted");
+        }
+    }
+    throw std::runtime_error("missing folded Buffer bytes");
+}
+
 void check_explicit_joins() {
     using namespace taipan;
     const auto front = analyze_source(R"(from std.concurrent import Executor, Task
@@ -477,6 +534,8 @@ int main() {
         check_managed_locks();
         check_protected_replacement();
         check_explicit_joins();
+        check_vector_owners();
+        check_folded_buffer();
         // Enumerate small carrier sequences independently of the guard code.
         // Exactly one release is expected for any nonempty active group only
         // when no external alias is retained.

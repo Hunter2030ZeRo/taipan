@@ -35,7 +35,7 @@ static void split_words(void *parts, const char *data, size_t bytes, int64_t lim
 
 void *__taipan_str_split(const char *data, int64_t bytes, const char *sep, int64_t nsep, int64_t maxsplit, uint32_t reverse) {
     if (!nsep) __taipan_str_error("Taipan runtime error: empty separator\n");
-    void *parts = __taipan_vec_create(sizeof(char *), 1);
+    void *parts = __taipan_vec_create(sizeof(char *), TAIPAN_VEC_TEXT);
     if (nsep < 0) {
         split_words(parts, data, (size_t)bytes, maxsplit, reverse);
     } else {
@@ -57,7 +57,7 @@ void *__taipan_str_split(const char *data, int64_t bytes, const char *sep, int64
 }
 
 void *__taipan_str_splitlines(const char *data, int64_t bytes, uint32_t keepends) {
-    void *parts = __taipan_vec_create(sizeof(char *), 1);
+    void *parts = __taipan_vec_create(sizeof(char *), TAIPAN_VEC_TEXT);
     size_t start = 0, offset = 0;
     while (offset < (size_t)bytes) {
         const size_t before = offset;

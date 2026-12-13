@@ -7,12 +7,18 @@
 
 // The handle is stable even when the backing allocation moves. A borrowed
 // data pointer is valid only while changes to the vector are excluded.
-enum { VEC_PLAIN, VEC_TEXT, VEC_NESTED };
 typedef struct {
     unsigned char *data;
     size_t length, capacity, stride;
     int kind;
 } Vec;
+
+// Buffers and boxes of plain data share this owned slot. Keeping the size
+// here lets a recursive vector clone copy boxes without runtime type metadata.
+typedef struct {
+    void *data;
+    int64_t bytes;
+} OwnedBytes;
 
 static _Noreturn void vec_error(const char *message) {
     (void)write(STDERR_FILENO, message, strlen(message));
@@ -22,19 +28,23 @@ static _Noreturn void vec_error(const char *message) {
 void *__taipan_vec_create(uint64_t stride, int32_t kind) {
     Vec *v = calloc(1, sizeof(*v));
     if (!v || stride > SIZE_MAX) vec_error("Taipan runtime error: Vec allocation failed\n");
-    v->stride = kind == VEC_PLAIN ? (stride ? (size_t)stride : 1) : sizeof(void *);
+    v->stride = kind == TAIPAN_VEC_PLAIN ? (stride ? (size_t)stride : 1)
+        : kind == TAIPAN_VEC_BYTES ? sizeof(OwnedBytes) : sizeof(void *);
     v->kind = kind;
     return v;
 }
 
 void __taipan_vec_free(void *handle) {
     Vec *v = handle;
-    if (v->kind == VEC_TEXT) {
+    if (v->kind == TAIPAN_VEC_TEXT) {
         char **items = (char **)v->data;
         for (size_t i = 0; i < v->length; ++i) __taipan_str_free(items[i]);
-    } else if (v->kind == VEC_NESTED) {
+    } else if (v->kind == TAIPAN_VEC_NESTED) {
         void **items = (void **)v->data;
         for (size_t i = 0; i < v->length; ++i) __taipan_vec_free(items[i]);
+    } else if (v->kind == TAIPAN_VEC_BYTES) {
+        OwnedBytes *items = (OwnedBytes *)v->data;
+        for (size_t i = 0; i < v->length; ++i) __taipan_buffer_free(items[i].data);
     }
     free(v->data);
     free(v);
@@ -61,8 +71,9 @@ void *__taipan_vec_append(void *handle) {
         v->capacity = next;
     }
     void *slot = v->data + v->length++ * v->stride;
-    if (v->kind == VEC_TEXT) *(char **)slot = NULL;
-    if (v->kind == VEC_NESTED) *(void **)slot = NULL;
+    if (v->kind == TAIPAN_VEC_TEXT) *(char **)slot = NULL;
+    if (v->kind == TAIPAN_VEC_NESTED) *(void **)slot = NULL;
+    if (v->kind == TAIPAN_VEC_BYTES) *(OwnedBytes *)slot = (OwnedBytes){0};
     return slot;
 }
 
@@ -95,13 +106,18 @@ void *__taipan_vec_clone(const void *handle) {
     copy->data = malloc(bytes);
     if (!copy->data) vec_error("Taipan runtime error: Vec allocation failed\n");
     copy->capacity = copy->length = v->length;
-    if (v->kind == VEC_TEXT) {
+    if (v->kind == TAIPAN_VEC_TEXT) {
         char **src = (char **)v->data, **dst = (char **)copy->data;
         for (size_t i = 0; i < v->length; ++i)
             dst[i] = copy_text(src[i], __taipan_str_bytes(src[i]));
-    } else if (v->kind == VEC_NESTED) {
+    } else if (v->kind == TAIPAN_VEC_NESTED) {
         void **src = (void **)v->data, **dst = (void **)copy->data;
         for (size_t i = 0; i < v->length; ++i) dst[i] = __taipan_vec_clone(src[i]);
+    } else if (v->kind == TAIPAN_VEC_BYTES) {
+        const OwnedBytes *src = (const OwnedBytes *)v->data;
+        OwnedBytes *dst = (OwnedBytes *)copy->data;
+        for (size_t i = 0; i < v->length; ++i)
+            dst[i] = (OwnedBytes){__taipan_vec_copy_bytes(src[i].data, src[i].bytes), src[i].bytes};
     } else {
         memcpy(copy->data, v->data, bytes);
     }
@@ -114,6 +130,19 @@ void __taipan_vec_store_vec(void *slot, const void *child) {
     void *copy = __taipan_vec_clone(child);
     if (*item) __taipan_vec_free(*item);
     *item = copy;
+}
+
+void *__taipan_vec_copy_bytes(const void *data, int64_t bytes) {
+    void *copy = __taipan_buffer_alloc(bytes);
+    if (bytes) memcpy(copy, data, (size_t)bytes);
+    return copy;
+}
+
+void __taipan_vec_store_bytes(void *slot, const void *data, int64_t bytes) {
+    OwnedBytes *item = slot;
+    void *copy = __taipan_vec_copy_bytes(data, bytes);
+    __taipan_buffer_free(item->data);
+    *item = (OwnedBytes){copy, bytes};
 }
 
 void __taipan_vec_store_text(void *slot, const char *data, int64_t bytes) {

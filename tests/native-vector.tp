@@ -1,4 +1,5 @@
 from std.concurrent import Executor, Task
+from alloc import Box
 
 struct Point:
     x: i32
@@ -160,6 +161,57 @@ def matrix() -> None:
     assert(cube.pop()[0][-1] == 60)
     assert(taken[1] == 4)
 
+def buffers() -> None:
+    data: auto = Buffer(2)
+    data.write(1, 255)
+    items: auto = Vec[Buffer]()
+    items.append(Buffer(0))
+    items.append(data)
+    data.write(1, 3)
+    saved: auto = items[-1]
+    items[-1].write(1, 7)
+    assert(saved.read(1) == 255 and data.read(1) == 3)
+    view: Slice[Buffer] = items[::-1]
+    copied: auto = view[0]
+    assert(view[1].length() == 0)
+    items[1] = data
+    assert(copied.read(1) == 7)
+    rows: auto = Vec[Vec[Buffer]]()
+    rows.append(items)
+    rows[0][1].write(1, 19)
+    assert(items[1].read(1) == 3 and rows[0][1].read(1) == 19)
+    taken: auto = rows[0].pop()
+    rows[0].append(Buffer(0))
+    assert(taken.read(1) == 19)
+    size: i64 = 0
+    for item in items:
+        size = size + len(item)
+    assert(size == 2 and not bool(rows[0].pop()))
+
+def boxes() -> None:
+    source: auto = Box[Point](Point(1, 2))
+    items: auto = Vec[Box[Point]]()
+    items.append(source)
+    *source = Point(3, 4)
+    items.append(source)
+    old: auto = items[0]
+    *items[0] = Point(5, 6)
+    assert((*old).x == 1 and (*source).x == 3)
+    back: Slice[Box[Point]] = items[::-1]
+    total: i32 = 0
+    for box in back:
+        total = total + (*box).x
+    assert(total == 8)
+    copy: auto = back[-1]
+    items[0] = items[1]
+    assert((*copy).x == 5 and (*items[0]).x == 3)
+    rows: auto = Vec[Vec[Box[Point]]]()
+    rows.append(items)
+    *rows[0][-1] = Point(7, 8)
+    taken: auto = rows[0].pop()
+    rows[0].append(source)
+    assert((*taken).y == 8 and (*items[-1]).y == 4)
+
 def views() -> None:
     source: auto = make()
     view: Slice[i32] = head_slice(source[-2:1:-3])
@@ -205,6 +257,8 @@ def main() -> None:
     for n in range(10):
         audit()
         matrix()
+        buffers()
+        boxes()
         views()
     reductions()
     capture()

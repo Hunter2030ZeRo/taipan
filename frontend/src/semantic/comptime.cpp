@@ -28,7 +28,8 @@ struct Prepare {
         if (type.name == "char") return {AstCharExpr{static_cast<std::uint32_t>(value.bits)}, span, type};
         if (integer(type.name)) return {AstIntegerExpr{spelling(value.scalar_value(span))}, span, type};
         if (floating(type.name)) return {AstFloatExpr{spelling(value.scalar_value(span))}, span, type};
-        if (type.name == "str") return {AstStringExpr{value.text}, span, type};
+        // Buffer bytes are length-delimited and may contain invalid UTF-8.
+        if (type.name == "str" || type.name == "Buffer") return {AstStringExpr{value.text}, span, type};
         if (type.name == "None") return {AstNoneExpr{}, span};
         std::vector<AstExprId> children;
         for (auto& field : value.fields) children.push_back(ast.add_expr(materialize(field, span)));
@@ -47,7 +48,7 @@ struct Prepare {
         return {AstCallExpr{callee, std::move(children)}, span, type};
     }
 
-    void check_mutation(const Frame& frame, AstExprId root, Span span, bool vector_method = false) const {
+    void check_mutation(const Frame& frame, AstExprId root, Span span, bool storage_method = false) const {
         for (;;) {
             const auto& kind = ast.expr(root).kind;
             if (auto* member = std::get_if<AstMemberExpr>(&kind)) root = member->object;
@@ -55,7 +56,7 @@ struct Prepare {
             else break;
         }
         if (const auto* name = std::get_if<AstNameExpr>(&ast.expr(root).kind))
-            if (const auto* b = evaluator.lookup(frame, name->name); b && (!vector_method || b->value.type.name == "Vec"))
+            if (const auto* b = evaluator.lookup(frame, name->name); b && (!storage_method || storage(b->value.type.name)))
                 fail(span, "cannot modify a comptime binding: " + name->name);
     }
 
@@ -77,7 +78,7 @@ struct Prepare {
             else if constexpr (std::is_same_v<T, AstBinaryExpr>) { child(node.lhs); child(node.rhs); }
             else if constexpr (std::is_same_v<T, AstCallExpr>) {
                 if (const auto* member = std::get_if<AstMemberExpr>(&ast.expr(node.callee).kind);
-                    member && (member->name == "append" || member->name == "pop"))
+                    member && (member->name == "append" || member->name == "pop" || member->name == "write"))
                     check_mutation(frame, member->object, span, true);
                 child(node.callee);
                 for (auto arg : node.arguments) child(arg);
@@ -136,6 +137,7 @@ struct Prepare {
                 check_mutation(frame, field->target, span);
                 expr(field->target); expr(field->value);
             } else if (auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
+                check_mutation(frame, store->pointer, span);
                 expr(store->pointer); expr(store->value);
             } else if (auto* ret = std::get_if<AstReturnStmt>(&stmt.kind)) {
                 if (ret->value) expr(*ret->value);

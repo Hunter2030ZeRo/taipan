@@ -67,10 +67,28 @@ inline llvm::Value* vector_slot(llvm::IRBuilder<>& builder, llvm::Module& module
         builder.getInt32(types.integer_signed(index))});
 }
 
-// Vector rows and strings own their storage. Pop detaches the stored
+// Match the C runtime slot layout for both contiguous and strided access.
+inline llvm::Type* vector_storage_type(llvm::IRBuilder<>& builder, const TypeStore& types,
+        TypeId element, llvm::Type* value_type) {
+    if (element == types.string()) return builder.getPtrTy();
+    if (types.is_box(element)) return llvm::StructType::get(builder.getPtrTy(), builder.getInt64Ty());
+    return value_type;
+}
+
+// Managed elements own their storage. Pop detaches the stored
 // value; a read through either a Vec or a Slice yields an independent value.
 inline llvm::Value* load_vector_element(llvm::IRBuilder<>& builder, llvm::Module& module,
         const TypeStore& types, TypeId element, llvm::Type* result_type, llvm::Value* slot, bool take) {
+    if (element == types.buffer() || types.is_box(element)) {
+        auto* stored = builder.CreateLoad(vector_storage_type(builder, types, element, result_type), slot);
+        auto* data = builder.CreateExtractValue(stored, 0);
+        if (!take) {
+            const auto copy = module.getOrInsertFunction("__taipan_vec_copy_bytes",
+                llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy(), builder.getInt64Ty()}, false));
+            data = builder.CreateCall(copy, {data, builder.CreateExtractValue(stored, 1)});
+        }
+        return types.is_box(element) ? data : builder.CreateInsertValue(stored, data, 0);
+    }
     if (types.is_vec(element) && !take) {
         const auto clone = module.getOrInsertFunction("__taipan_vec_clone",
             llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));
@@ -152,10 +170,12 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
     };
     if (builtin == BuiltinId::VecCreate) {
         const auto element = types.get(value.type).parameters.front();
-        const auto stride = module.getDataLayout().getTypeAllocSize(type(element)).getFixedValue();
+        const auto stride = module.getDataLayout().getTypeAllocSize(vector_storage_type(builder, types, element, type(element))).getFixedValue();
+        const auto kind = types.is_vec(element) ? TAIPAN_VEC_NESTED : element == types.string() ? TAIPAN_VEC_TEXT
+            : element == types.buffer() || types.is_box(element) ? TAIPAN_VEC_BYTES : TAIPAN_VEC_PLAIN;
         const auto create = module.getOrInsertFunction("__taipan_vec_create",
             llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty(), builder.getInt32Ty()}, false));
-        return builder.CreateCall(create, {builder.getInt64(stride), builder.getInt32(types.is_vec(element) ? 2 : element == types.string())});
+        return builder.CreateCall(create, {builder.getInt64(stride), builder.getInt32(kind)});
     }
     if (builtin == BuiltinId::VecLength || builtin == BuiltinId::VecAppend || builtin == BuiltinId::VecPop
         || builtin == BuiltinId::VecRead || builtin == BuiltinId::VecWrite) {
@@ -189,6 +209,16 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
                 const auto store = module.getOrInsertFunction("__taipan_vec_store_vec", llvm::FunctionType::get(
                     builder.getVoidTy(), {builder.getPtrTy(), builder.getPtrTy()}, false));
                 return builder.CreateCall(store, {slot, item});
+            }
+            if (element == types.buffer() || types.is_box(element)) {
+                const auto store = module.getOrInsertFunction("__taipan_vec_store_bytes", llvm::FunctionType::get(
+                    builder.getVoidTy(), {builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()}, false));
+                if (types.is_box(element)) {
+                    auto* payload = type(types.get(element).parameters.front());
+                    const auto bytes = module.getDataLayout().getTypeAllocSize(payload).getFixedValue();
+                    return builder.CreateCall(store, {slot, item, builder.getInt64(bytes)});
+                }
+                return builder.CreateCall(store, {slot, builder.CreateExtractValue(item, 0), builder.CreateExtractValue(item, 1)});
             }
             if (element != types.string()) return builder.CreateStore(item, slot);
             const auto store = module.getOrInsertFunction("__taipan_vec_store_text", llvm::FunctionType::get(

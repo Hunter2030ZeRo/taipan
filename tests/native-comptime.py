@@ -241,3 +241,80 @@ def main() -> None:
     assert "__taipan_vec_" not in ir.read_text()
     run(clang, "-O0", ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
     assert run(binary) == "42\n"
+
+    # Stored bytes may contain embedded zeros and non-UTF-8 data. Reading a
+    # folded owner twice must not share its writable storage.
+    source.write_text(r"""from alloc import Box
+
+struct Item:
+    mark: u8
+    id: i64
+
+def make() -> Buffer:
+    b: auto = Buffer(4)
+    b.write(1, 255)
+    b.write(2, 128)
+    return b
+
+def wrap[T](t: T) -> Box[T]:
+    v: auto = Box[T](t)
+    return v
+
+def items() -> Vec[Box[Item]]:
+    xs: auto = Vec[Box[Item]]()
+    xs.append(Box[Item](Item(3, 99)))
+    xs.append(wrap(Item(7, 1000)))
+    *xs[1] = Item(21, 100)
+    return xs
+
+comptime Seed: auto = make()
+comptime Wrapped: auto = wrap(42)
+comptime Records: auto = items()
+comptime View: Slice[Box[Item]] = Records[::-1]
+comptime Byte: auto = Seed.read(1)
+comptime Number: auto = *Wrapped
+comptime Mark: auto = (*View[0]).mark
+
+def main() -> None:
+    print(Mark)
+    print((*View[1]).id)
+    print(Byte)
+    print(Number)
+    print(Seed.read(2))
+    a: auto = Seed
+    b: auto = Seed
+    a.write(1, 5)
+    assert(b.read(1) == 255 and a.read(1) == 5)
+    x: auto = Wrapped
+    *x = 5
+    assert(*Wrapped == 42 and *x == 5)
+    vals: auto = Records
+    *vals[0] = Item(123, 98)
+    print((*vals[0]).mark)
+    print((*Records[0]).mark)
+""")
+    run(compiler, source, "--emit-llvm", "-o", ir)
+    for optimization in ("-O0", "-O3"):
+        run(clang, optimization, ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
+        assert run(binary) == "21\n99\n255\n42\n128\n123\n3\n"
+
+    storage = root / "examples/comptime-storage.tp"
+    run(compiler, storage, "--emit-llvm", "-o", ir)
+    run(clang, "-O3", ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
+    assert run(binary) == "42\n"
+
+    source.write_text("""from alloc import Box
+
+comptime:
+    data: auto = Buffer(8)
+    data.write(0, 42)
+    cell: auto = Box[u32](data.read(0))
+    assert(*cell == 42)
+
+comptime Answer: i32 = *Box[i32](42)
+def main() -> None:
+    print(Answer)
+""")
+    run(compiler, source, "--emit-llvm", "-o", ir)
+    code = ir.read_text()
+    assert "__taipan_buffer_" not in code and "__taipan_alloc_" not in code

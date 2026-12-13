@@ -3,9 +3,14 @@
 #include "taipan/semantic/comptime.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "comptime_scalar.hpp"
+#include "alloc.hpp"
 #include <set>
 
 namespace taipan::ct {
+inline bool storage(std::string_view name) {
+    return name == "Vec" || name == "Buffer" || name == alloc::box.symbol;
+}
+
 [[noreturn]] inline void fail(Span span, std::string message) {
     throw DiagnosticError(DiagnosticKind::Semantic, "comptime: " + message, span);
 }
@@ -24,7 +29,7 @@ struct Binding {
     bool frozen{};
     bool written{};
     bool narrowed{};
-    bool vector_alias{};
+    bool storage_alias{};
 };
 // Field paths remain valid if evaluating an argument or RHS replaces a
 // parent aggregate. Never hold a reference into its fields during eval().
@@ -41,8 +46,8 @@ struct Frame {
     ComptimeBindings parameters;
     AstNamedType result{"None", {}};
     std::vector<Place> receivers;
-    std::set<std::uint64_t> borrowed_vectors;
-    bool aliases_vector(const Value& value) const;
+    std::set<std::uint64_t> borrowed_storage;
+    bool aliases_storage(const Value& value) const;
 };
 
 // A failed try exits the current evaluated function, including nested expressions.
@@ -80,6 +85,9 @@ private:
     Flow match(Frame& frame, const AstMatchStmt& stmt, Span span);
     Value vector_slice(Frame& frame, Value source, const AstSliceExpr& slice, Span span);
     Value vector_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
+    Value buffer_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
+    const Value* named_sequence(const Frame& frame, AstExprId id);
+    void box_store(Frame& frame, const AstPointerAssignStmt& stmt, Span span);
     Value text_value(std::string text, Span span);
     Value text_binary(BinaryOp op, const Value& left, const Value& right, Span span);
     Value text_index(Frame& frame, const Value& value, AstExprId key, Span span);
@@ -88,12 +96,14 @@ private:
     std::size_t text_length(const Value& value, Span span);
     Binding* narrow_optional(Frame& frame, AstExprId id);
     void narrow(Frame& frame, AstExprId condition, bool truth);
-    // Vec and Slice bits name a compiler-local revision, never an address.
+    // Storage and Slice bits name a compiler-local revision, never an address.
     // Rebinding keeps snapshots alive. A subsequent read of an alias after
     // in-place mutation is a conflict, even across a slice projection.
-    std::uint64_t next_vector_{1};
-    std::set<std::uint64_t> invalid_vectors_;
-    void mutate_vector(const Frame& frame, Binding& owner, Span span);
+    std::uint64_t next_storage_{1};
+    std::set<std::uint64_t> invalid_storage_;
+    void mutate_storage(const Frame& frame, Binding& owner, Span span);
+    Place begin_update(Frame& frame, AstExprId id, std::string_view type, Span span);
+    void finish_update(Frame& frame, const Place& place, Span span);
     std::size_t remaining_ = 1'000'000;
     unsigned depth_{};
     const AstFunction* function(const std::string& name) const;
