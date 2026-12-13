@@ -12,7 +12,7 @@ import (
 )
 
 func TestArguments(t *testing.T) {
-	for _, args := range [][]string{{}, {"install"}, {"build"}, {"fmt", "x.tp", "--jobs", "0"},
+	for _, args := range [][]string{{}, {"install"}, {"fmt", "x.tp", "--jobs", "0"},
 		{"check", "x.tp", "-o", "x"}, {"run", "x.tp", "--check"}, {"fmt", "x.tp", "--timeout", "1"},
 		{"test", "x.tp", "--timeout", "999999"}, {"test", "x.tp", "--rebuild"},
 		{"check", "x.tp", "--cache-dir", "cache"}} {

@@ -1,13 +1,73 @@
 # Hiss
 
-Hiss는 Go로 작성한 Taipan의 초기 통합 개발 도구다. 현재는 소스 파일을 직접
-지정하는 `build`, `run`, `check`, `explain`, `test`, `fmt`, `lint`를 제공한다.
-소스 모듈은 컴파일러를 통해 해결한다. 프로젝트 manifest와 패키지 설치 기능은 아직 없다.
+Hiss는 Go로 작성한 Taipan 개발 도구다. 파일이나 디렉터리를 직접 지정하거나
+`Hiss.toml`로 프로젝트를 정의한다. 소스 모듈은 컴파일러가 해석한다.
+패키지 설치 기능은 아직 없다.
+
+## 프로젝트 설정
+
+`src/main.tp`가 있는 프로젝트는 빈 `Hiss.toml`로 시작할 수 있다.
+소스 인자를 생략하면 현재 디렉터리부터 상위로 올라가 가장 가까운 파일을 사용한다.
+다음은 선택할 수 있는 설정을 모두 보여 주는 예다.
+
+```toml
+[project]
+name = "demo"
+entry = "src/main.tp"
+sources = ["src"]
+
+[build]
+jobs = 4
+threads = 8
+target = "native"
+lto = "off"
+output-dir = "build"
+cache-dir = ".hiss/cache"
+module-paths = ["lib"]
+
+[profile.release]
+lto = "thin"
+
+[test]
+timeout = 30
+
+[lint]
+deny-warnings = true
+allow = ["TP1002"]
+```
+
+```sh
+hiss config --profile release
+hiss build --profile release --explain-cache
+hiss run --profile release -- arg1
+hiss fmt --check
+hiss lint --allow TP1005
+hiss explain --function main
+```
+
+- `config`는 도구를 실행하거나 디렉터리를 만들지 않고 적용할 설정을 JSON으로 출력한다.
+  `jobs`는 상한, `thread_budget`은 전체 스레드 예산이다.
+- `build`, `run`, `explain`은 진입 파일을 선택한다. `check`, `test`, `fmt`, `lint`는
+  `sources` 전체를 순회한다. 기본값은 진입 파일의 디렉터리다. 테스트를 따로 두면
+  `sources = ["src", "tests"]`처럼 두 경로를 넣는다.
+- 파일을 명시하면 기존 단일 파일·디렉터리 방식이 유지된다. 프로젝트 설정도 적용하려면
+  `--manifest-path 경로/Hiss.toml` 또는 `--profile 이름`을 함께 쓴다.
+- 명령행이 프로필보다 우선하고, 프로필은 `[build]`의 `jobs`, `threads`, `lto`, `target`을
+  선택적으로 바꾼다. 기본 프로필은 `dev`다. 나머지 이름은 직접 정의한다.
+  `threads`를 생략하면 자동으로 정한다. `run`과 `test`는 native에서 실행한다.
+- 설정 파일의 상대 경로는 파일이 있는 디렉터리 기준이고 명령행 경로는 현재 디렉터리 기준이다.
+  `module-paths`에는 절대 경로도 허용한다. 명령행의 모듈 경로를 먼저 검색한다.
+- 기본 실행 파일은 `build/<프로필>/<이름>`에 생긴다. 이름을 생략하면 진입 파일명을 쓴다.
+  크로스 빌드는 프로필 아래에 타깃별 디렉터리를 둔다. `--output-dir DIR`로 최종 디렉터리를
+  직접 지정할 수도 있다. 여러 진입점이 같은 출력으로 매핑되면 빌드 전에 거부한다.
+- 설정이 실제 컴파일 옵션이나 출력 경로를 변경하면 해당 캐시를 다시 검사한다.
+  lint 정책이나 주석만 편집해도 같은 빌드 결과를 재사용할 수 있다.
 
 ## 빌드와 사용
 
 저장소 루트에서 기존 CMake 빌드를 실행하면 Go가 있을 때 `build/hiss/hiss`도 생성된다.
-Go 1.23 이상이 필요하며, 외부 Go 패키지 의존성은 없다.
+Go 1.23 이상이 필요하다. TOML 파서 `github.com/BurntSushi/toml`의 버전과 체크섬은
+`go.mod`와 `go.sum`에 고정했다. 오프라인 빌드 전 `hiss/`에서 `go mod download`로 준비한다.
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -41,11 +101,32 @@ Hiss는 LLVM을 링크하지 않는다. `taipanc`와 LLVM 없는 `taipan-tools`�
 
 `check/explain/test/fmt/lint`에도 여러 파일이나 디렉터리를 지정할 수 있다. 디렉터리는 `.tp` 파일을
 찾고 숨김 디렉터리, `build`, `node_modules`를 건너뛴다. 심볼릭 링크를 해석해
-중복 작업을 제거한다. 입력 없이 프로젝트를 자동 구성하는 기능은 아직 없다.
+중복 작업을 제거한다. 프로젝트에서 찾은 외부 파일 링크는 `fmt`가 수정하지 않는다.
+
+## 메모리 분석 읽기
 
 `hiss explain`은 `taipanc --explain-memory`를 실행하여 현재 libmemprove
 검증 엔진, 추론된 access/placement와 RAII 정리 계획을 보여 준다.
 형식 증명의 실제 적용 범위는 [libmemprove 문서](../docs/libmemprove.md)에 명시한다.
+
+```sh
+hiss explain --summary examples/buffer.tp
+hiss explain --function tail examples/slices.tp
+hiss explain --json --function main examples/buffer.tp examples/tasks.tp
+```
+
+`--summary`는 변수명, 선언 위치, 변경 가능성, 초기 값 공유와 읽기 참조를 표시한다.
+반환값이 빌리는 매개변수, 범위 검사가 필요한 접근, 잠금, Task 합류도 확인할 수 있다.
+`--function`은 요약을 켜며 제네릭 기본 이름으로 특수화도 찾는다.
+`proven`은 경계가 컴파일 중 증명된 경우, `runtime`은 실행 중 검사하는 경우다.
+해제 위치의 수는 정적 계획에 있는 지점 수다. 실제 실행 횟수는 분기와 반복에 따라 달라진다.
+인증서가 없는 경로의 guarded RAII는 남은 별칭을 확인하며, Lean 검증 표시는 초기화 규칙에 한정된다.
+
+`taipanc --explain-memory=json`은 버전 1 객체 하나를 출력하고 `hiss explain --json`은
+선택된 소스별 객체를 배열로 출력한다. `functions[].bindings`의 `id`, `initial_group`,
+`aliases`는 함수 안의 저장 위치 번호를 사용한다. `last_read_instruction`은 TIR 명령 순서다.
+소스 위치는 1부터 시작하는 줄과 바이트 열로 표시한다. 잘못된 보고서나 컴파일 실패가 있으면
+표준 오류에 원인을 출력하고 부분 JSON은 내보내지 않는다.
 
 ## 증분·병렬 빌드
 
@@ -137,6 +218,8 @@ def arithmetic() -> None:
 `fmt`는 현재 parser가 지원하는 문법을 대상으로 한다. 블록 들여쓰기는 4칸,
 개행은 LF, 마지막 개행과 공백·쉼표·연산자 배치를 정리한다. 주석과 문자열의
 내용, 식의 순서와 token/block 구조를 보존한다. 주석 끝의 불필요한 공백은 제거한다.
+여러 줄 호출의 키워드 인자와 연산자, 슬라이스, 포인터 타입, 단독 주석의 들여쓰기를 정리한다.
+앞뒤 빈 줄은 없애고 본문에서 연속한 빈 줄은 하나로 줄인다.
 타입 검사에 실패하는 코드도 구문이 유효하면 포맷할 수 있다.
 
 `fmt --check`는 파일을 수정하지 않고 변경 내용을 diff로 표시하며 종료 코드 1을 반환한다.
@@ -147,6 +230,17 @@ def arithmetic() -> None:
 변수·반복 변수, `TP1002`는 읽히지 않는 매개변수다. `_`로 시작하는 이름과
 receiver인 `self`는 제외한다. 초기 검사는 binding 단위이며 CFG에 따른 dead-store
 분석은 하지 않는다. 경고만 있으면 성공하고 `--deny-warnings`로 실패 처리할 수 있다.
+`--no-deny-warnings`는 프로젝트의 실패 정책을 해제한다. `--allow TP1002`처럼
+규칙을 지정하면 프로젝트의 허용 목록에 추가된다.
+
+| 코드 | 검사 대상 |
+| --- | --- |
+| TP1003 | 같은 바인딩에 자기 자신을 다시 대입 |
+| TP1004 | 사용하지 않은 식의 결과와 문자열 변환 결과 |
+| TP1005 | 불리언 이름과 True 또는 False의 불필요한 비교 |
+| TP1006 | 처리하거나 전달하지 않고 버린 표준 Result |
+
+실패를 의도적으로 무시하면 `_ignored: auto = io.write_error(message)`처럼 명시할 수 있다.
 컴파일러의 메모리·유효성 검사를 실행하려면 별도로 `hiss check`를 사용한다.
 
 ## 검증

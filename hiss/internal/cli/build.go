@@ -66,6 +66,10 @@ func digestValues(values ...string) string {
 }
 
 func buildTargets(files []string, output string) ([]buildTarget, error) {
+	return targetsIn(files, output, "")
+}
+
+func targetsIn(files []string, output, directory string) ([]buildTarget, error) {
 	if output != "" && len(files) != 1 {
 		return nil, errors.New("-o requires exactly one build source")
 	}
@@ -75,6 +79,9 @@ func buildTargets(files []string, output string) ([]buildTarget, error) {
 		path := output
 		if path == "" {
 			path = strings.TrimSuffix(source, filepath.Ext(source))
+			if directory != "" {
+				path = filepath.Join(directory, filepath.Base(path))
+			}
 		}
 		absolute, err := filepath.Abs(path)
 		if err != nil {
@@ -415,7 +422,13 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler, envi
 
 func runBuild(ctx context.Context, o options, files []string, compiler string, stdin io.Reader, stdout, stderr io.Writer) int {
 	o = o.budget(len(files))
-	targets, err := buildTargets(files, o.output)
+	if o.outputDir != "" {
+		if err := os.MkdirAll(o.outputDir, 0755); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
+	targets, err := targetsIn(files, o.output, o.outputDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
@@ -424,6 +437,14 @@ func runBuild(ctx context.Context, o options, files []string, compiler string, s
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
+	}
+	if o.manifest != "" {
+		for _, target := range targets {
+			if err := protectBuildInputs(target.output, []string{o.manifest}); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 2
+			}
+		}
 	}
 	environment := os.Environ()
 	sort.Strings(environment)

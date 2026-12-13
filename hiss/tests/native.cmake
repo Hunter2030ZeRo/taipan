@@ -160,3 +160,74 @@ execute_process(COMMAND "${HISS}" run --compiler "${COMPILER}" "${run_failure}"
 if(NOT status EQUAL 1 OR NOT errors MATCHES "assertion failed")
     message(FATAL_ERROR "run lost program failure status: ${status}: ${errors}")
 endif()
+
+# Exercise discovery from a subdirectory using the real compiler and tools.
+set(project "${WORK}/project dir")
+file(MAKE_DIRECTORY "${project}/src" "${project}/lib")
+file(WRITE "${project}/Hiss.toml" [=[[project]
+name = "demo"
+[build]
+module-paths = ["lib"]
+threads = 2
+[profile.small]
+threads = 1
+[lint]
+deny-warnings = true
+allow = ["TP1001"]
+]=])
+file(WRITE "${project}/lib/number.tp" "def get() -> u32:\n    return 42\n")
+file(WRITE "${project}/src/main.tp" [=[import number
+def read(data: Buffer, index: i64) -> u32:
+    return data.read(index)
+def main() -> None:
+    data: Buffer = Buffer(1)
+    data.write(0, 42)
+    assert(number.get() == 42)
+    saved: Buffer = data
+    unused: i64 = 2
+    print(read(saved, 0))
+]=])
+execute_process(COMMAND "${HISS}" run --profile small --compiler "${COMPILER}"
+    WORKING_DIRECTORY "${project}/src" RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 30)
+if(NOT status EQUAL 0 OR NOT printed STREQUAL "42\n" OR NOT EXISTS "${project}/build/small/demo")
+    message(FATAL_ERROR "project run: ${status}: ${printed}: ${errors}")
+endif()
+execute_process(COMMAND "${HISS}" build --profile small --compiler "${COMPILER}" --explain-cache
+    WORKING_DIRECTORY "${project}/src" RESULT_VARIABLE status ERROR_VARIABLE errors TIMEOUT 30)
+if(NOT status EQUAL 0 OR NOT errors MATCHES "FRESH ")
+    message(FATAL_ERROR "profile cache reuse: ${status}: ${errors}")
+endif()
+execute_process(COMMAND "${HISS}" explain --json --function main --compiler "${COMPILER}"
+    WORKING_DIRECTORY "${project}" RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 20)
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "memory JSON: ${status}: ${printed}: ${errors}")
+endif()
+string(JSON count LENGTH "${printed}" 0 functions)
+string(JSON name GET "${printed}" 0 functions 0 bindings 1 name)
+string(JSON alias GET "${printed}" 0 functions 0 bindings 1 aliases 0)
+string(JSON bounds GET "${printed}" 0 functions 0 decisions 0 bounds)
+if(NOT count EQUAL 1 OR NOT name STREQUAL "saved" OR NOT alias EQUAL 0 OR NOT bounds STREQUAL "proven")
+    message(FATAL_ERROR "filtered memory plan: ${printed}")
+endif()
+execute_process(COMMAND "${HISS}" explain --summary --function read --compiler "${COMPILER}"
+    WORKING_DIRECTORY "${project}" RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 20)
+if(NOT status EQUAL 0 OR NOT printed MATCHES "L3:[0-9]+  Buffer.read needs a runtime bounds check" OR printed MATCHES "saved:")
+    message(FATAL_ERROR "memory summary: ${status}: ${printed}: ${errors}")
+endif()
+execute_process(COMMAND "${HISS}" lint --tools "${TOOLS}" WORKING_DIRECTORY "${project}"
+    RESULT_VARIABLE status ERROR_VARIABLE errors TIMEOUT 15)
+if(NOT status EQUAL 0 OR errors MATCHES "TP1001")
+    message(FATAL_ERROR "project lint allow: ${status}: ${errors}")
+endif()
+file(APPEND "${project}/src/main.tp" "    saved = saved\n")
+execute_process(COMMAND "${HISS}" lint --tools "${TOOLS}" WORKING_DIRECTORY "${project}"
+    RESULT_VARIABLE status ERROR_VARIABLE errors TIMEOUT 15)
+if(NOT status EQUAL 1 OR NOT errors MATCHES "TP1003")
+    message(FATAL_ERROR "project lint deny: ${status}: ${errors}")
+endif()
+file(WRITE "${project}/lib/number.tp" "def get() -> u32:\n    return missing\n")
+execute_process(COMMAND "${HISS}" check --compiler "${COMPILER}" WORKING_DIRECTORY "${project}"
+    RESULT_VARIABLE status ERROR_VARIABLE errors TIMEOUT 15)
+if(NOT status EQUAL 1 OR NOT errors MATCHES "number.tp:2:12: error" OR NOT errors MATCHES "return missing" OR NOT errors MATCHES "help:")
+    message(FATAL_ERROR "imported diagnostic: ${status}: ${errors}")
+endif()

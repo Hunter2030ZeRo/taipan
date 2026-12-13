@@ -1758,12 +1758,17 @@ freestanding 프로그램에 hosted task 실행기를 필수로 요구하지 않
 ## 19.1 Hiss와 taipanc
 
 **구현** · `taipanc`는 단일 진입 소스의 모듈을 해석하고 검사·코드 생성·링크를 수행한다.
-`hiss`는 Go로 작성한 툴체인으로 `build`, `run`, `check`, `explain`, `test`, `fmt`, `lint`를 제공한다.
+`hiss`는 Go로 작성한 툴체인으로 `build`, `run`, `check`, `explain`, `test`, `fmt`, `lint`, `config`를 제공한다.
+입력을 생략하면 가장 가까운 [Hiss.toml](../hiss/README.md)에서 진입점과 소스 경로를 읽는다.
+빌드 설정은 명령행 옵션, 선택한 프로필, 프로젝트 기본값 순으로 우선한다.
+`hiss config`로 선택한 설정과 출력 경로를 확인한다.
 `hiss explain`과 `taipanc --explain-memory`로 메모리 계획과 작업 합류 지점을 확인할 수 있다.
+`hiss explain --summary`는 소스 위치와 연결된 정적 판정을 보여 준다.
+`--function 이름`은 함수별 조회, `--json`은 도구 연동에 사용한다.
 Hiss는 독립 진입 파일의 빌드와 테스트를 병렬로 실행하고 입력이 같은 실행 파일을 재사용한다.
 컴파일러 내부 분석의 병렬화와 ThinLTO는 별도의 기능이다.
 
-**방향** · 프로젝트 정의와 패키지 관리, `doc`, `add`, `remove`, `update`, `install`,
+**방향** · 패키지 관리, `doc`, `add`, `remove`, `update`, `install`,
 `uninstall` 등은 향후 범위다. 패키지 다운로드와 설치에는 Velocity의 동시 실행 설계를 참고한다.
 
 초기 테스트는 인자 없는 최상위 `None` 반환 함수에 `@test` attribute를 붙인다.
@@ -1780,8 +1785,9 @@ Hiss는 테스트를 별도 프로세스에서 실행하고 성공·실패를 �
 일반 프로그램의 `main() -> None` 규칙은 테스트 함수의 반환값과 동일하다.
 
 초기 포맷은 4칸 들여쓰기와 공백·개행을 정리하면서 주석·문자열·평가 순서를
-보존한다. `fmt --check`는 파일을 변경하지 않는다. 초기 lint는 읽히지 않는
+보존한다. `fmt --check`는 파일을 변경하지 않는다. lint는 읽히지 않는
 지역 변수와 매개변수를 경고하고, `_`로 시작하는 이름은 의도적인 미사용으로 본다.
+자기 대입, 버린 식의 값, 불필요한 불리언 비교와 무시한 표준 `Result`도 검사한다.
 이 도구 규칙을 새로운 ownership 또는 mutability 규칙으로 해석하지 않는다.
 
 <a id="targets"></a>

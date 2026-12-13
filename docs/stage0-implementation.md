@@ -26,12 +26,11 @@ emission targets the build host. ELF linking calls LLD inside `taipanc`, using
 the host C runtime paths discovered when CMake configures the compiler. The
 automatic runtime configuration currently supports native Linux x86_64 builds.
 
-The initial Go Hiss driver lives in `hiss/`; its six commands and limitations are
+The Go Hiss driver lives in `hiss/`. Its commands and limitations are
 documented in `hiss/README.md`. Go is optional for the existing CMake compiler
 build. Hiss runs separate `taipanc` and LLVM-free `taipan-tools` processes.
 The latter links `taipan_frontend` plus the standard-library-only import client,
-and provides formatting, symbol-based
-unused-binding lint, and versioned JSON test discovery. The frontend exports
+and provides formatting, semantic lints and versioned JSON test discovery. The frontend exports
 these operations through `taipan/tools.hpp`; `Lexer::lex_with_trivia` preserves
 comment and whitespace spans without changing the parser's token stream.
 
@@ -43,8 +42,10 @@ The compiler's `--test name` selects a marked function for a generated process
 entrypoint, without executing the source main or changing ordinary entry behavior.
 Hiss currently builds each test separately into a temporary executable, runs it
 in its own process, limits concurrent jobs and reports results deterministically.
-No project manifest, package manager, formatter configuration,
-dead-store lint or Hiss explain command is implemented yet.
+`Hiss.toml` sets project inputs, build profiles, test timeout and lint policy.
+`hiss config` shows effective settings. `hiss explain --summary` interprets the versioned
+report from `taipanc --explain-memory=json`. Package management, configurable formatter
+styles and general control-flow dead-store analysis remain future work.
 Source module graphs and Python-style imports are described in [modules.md](modules.md).
 
 ## enum / match / Optional

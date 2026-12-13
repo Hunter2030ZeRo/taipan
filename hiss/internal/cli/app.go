@@ -19,9 +19,16 @@ import (
 	"time"
 )
 
-const help = `usage: hiss <build|run|check|explain|test|fmt|lint> [options] source.tp [more.tp ...]
+const help = `usage: hiss <build|run|check|explain|test|fmt|lint|config> [options] [source.tp ...]
+With no sources, look for Hiss.toml here or in a parent directory.
 Directories expand to .tp files for build, check, explain, test, fmt and lint.
-  explain                  show inferred memory plan and active proof engine
+  config                   show resolved project settings as JSON
+  --manifest-path FILE     use this project file, also with explicit sources
+  --profile NAME           select a project build profile (default: dev)
+  --output-dir DIR         build/run: place executables in DIR
+  --summary                explain: summarize decisions and source locations
+  --function NAME          explain: select a function in the summary or JSON
+  --json                   explain: emit structured memory reports
   -o, --output PATH        build/run output (default: source without extension)
   -j, --jobs N             maximum parallel jobs (default: at most 4)
   --cache-dir PATH        build/run cache directory (default: .hiss/cache beside output)
@@ -39,16 +46,24 @@ Directories expand to .tp files for build, check, explain, test, fmt and lint.
   --link-object FILE        native object/archive to link
   --check                  fmt: report changes without writing files
   --deny-warnings          lint: warnings fail the command
+  --no-deny-warnings       lint: override project warning policy
+  --allow CODE             lint: suppress one rule (repeatable)
   --timeout SECONDS        test: per-case timeout, including compilation (default: 30)
   --                       run: arguments passed to the program
 `
 
 type options struct {
 	command, output, compiler, tools string
+	manifest, profile, outputDir     string
+	summary, json                    bool
+	function                         string
+	allow                            []string
+	jobsSet, timeoutSet, denySet     bool
 	cacheDir                         string
 	explainCache                     bool
 	target                           string
 	files, arguments                 []string
+	projectSources                   []string
 	foreignArgs                      []string
 	jobs, threads                    int
 	lto                              string
@@ -70,7 +85,7 @@ func parse(args []string) (options, error) {
 	}
 	o.command = args[0]
 	switch o.command {
-	case "build", "run", "check", "explain", "test", "fmt", "lint":
+	case "build", "run", "check", "explain", "test", "fmt", "lint", "config":
 	default:
 		return o, fmt.Errorf("unknown command: %s", o.command)
 	}
@@ -90,8 +105,29 @@ func parse(args []string) (options, error) {
 			i = len(args)
 		case "--check":
 			o.check = true
-		case "--deny-warnings":
-			o.deny = true
+		case "--deny-warnings", "--no-deny-warnings":
+			o.deny, o.denySet = argument == "--deny-warnings", true
+		case "--summary":
+			o.summary = true
+		case "--json":
+			o.json = true
+		case "--function", "--allow", "--manifest-path", "--profile", "--output-dir":
+			if i+1 == len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				return o, fmt.Errorf("missing value for %s", argument)
+			}
+			i++
+			switch argument {
+			case "--manifest-path":
+				o.manifest = args[i]
+			case "--profile":
+				o.profile = args[i]
+			case "--output-dir":
+				o.outputDir = args[i]
+			case "--function":
+				o.function = args[i]
+			case "--allow":
+				o.allow = append(o.allow, args[i])
+			}
 		case "--rebuild":
 			o.rebuild = true
 		case "--explain-cache":
@@ -165,8 +201,10 @@ func parse(args []string) (options, error) {
 						return o, errors.New("test timeout must be at most 86400 seconds")
 					}
 					o.timeout = time.Duration(n) * time.Second
+					o.timeoutSet = true
 				} else {
 					o.jobs = n
+					o.jobsSet = true
 				}
 			}
 		default:
@@ -180,17 +218,26 @@ func parse(args []string) (options, error) {
 			o.files = append(o.files, argument)
 		}
 	}
-	if len(o.files) == 0 {
-		return o, errors.New("expected source file or directory")
+	if o.command == "config" && len(o.files) != 0 {
+		return o, errors.New("config takes no source files; use --manifest-path FILE")
 	}
-	if o.output != "" && o.command != "build" && o.command != "run" {
+	if (o.summary || o.json || o.function != "") && o.command != "explain" {
+		return o, errors.New("--summary, --json and --function require explain")
+	}
+	if o.summary && o.json {
+		return o, errors.New("choose either --summary or --json")
+	}
+	if o.output != "" && o.outputDir != "" {
+		return o, errors.New("choose either -o or --output-dir")
+	}
+	if (o.output != "" || o.outputDir != "") && o.command != "build" && o.command != "run" {
 		return o, errors.New("output requires build or run")
 	}
 	if o.check && o.command != "fmt" {
 		return o, errors.New("--check requires fmt")
 	}
-	if o.deny && o.command != "lint" {
-		return o, errors.New("--deny-warnings requires lint")
+	if (o.denySet || len(o.allow) != 0) && o.command != "lint" {
+		return o, errors.New("warning policy options require lint")
 	}
 	if (o.rebuild || o.cacheDir != "") && o.command != "build" && o.command != "run" {
 		return o, errors.New("--rebuild and --cache-dir require build or run")
@@ -198,7 +245,12 @@ func parse(args []string) (options, error) {
 	if (o.threadsSet || o.lto != "" || o.timeReport) && (o.command == "fmt" || o.command == "lint") {
 		return o, errors.New("compiler options require build, run, check, explain or test")
 	}
-	return o, nil
+	if len(o.files) == 0 || o.manifest != "" || o.profile != "" {
+		if err := o.loadProject(); err != nil {
+			return o, err
+		}
+	}
+	return o, validateRules(o.allow)
 }
 
 func (o options) compilerArgs() []string {
@@ -461,10 +513,16 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	o, err := parse(args)
 	if err != nil {
-		fmt.Fprintf(stderr, "hiss: %v\n%s", err, help)
+		fmt.Fprintf(stderr, "hiss: %v\nRun 'hiss --help' for usage.\n", err)
 		return 2
 	}
+	if o.command == "config" {
+		return o.showConfig(stdout, stderr)
+	}
 	files, err := sources(o.files, o.command == "run")
+	if err == nil && o.command == "fmt" && o.projectSources != nil {
+		err = checkFormatPaths(filepath.Dir(o.manifest), files)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "hiss: %v\n", err)
 		return 2
@@ -512,6 +570,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if o.command == "check" || o.command == "explain" {
 		o = o.budget(len(files))
 	}
+	if o.command == "explain" && (o.summary || o.json || o.function != "") {
+		return explain(ctx, o, files, compiler, stdout, stderr)
+	}
 	var tasks []func(context.Context) result
 	for _, file := range files {
 		tasks = append(tasks, func(ctx context.Context) result {
@@ -525,7 +586,11 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				}
 				return r
 			case "lint":
-				r := capture(ctx, frontend, append([]string{"lint", file}, o.frontendArgs()...)...)
+				args := append([]string{"lint", file}, o.frontendArgs()...)
+				for _, code := range o.allow {
+					args = append(args, "--allow", code)
+				}
+				r := capture(ctx, frontend, args...)
 				r.warning = strings.Contains(r.err, ": warning[")
 				if r.warning && o.deny && r.code == 0 {
 					r.code = 1
