@@ -153,7 +153,7 @@ if(BUILD_TESTING AND TAIPAN_BUILD_COMPILER)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-vector.py
         $<TARGET_FILE:taipanc> ${TAIPAN_CLANG} $<TARGET_FILE:taipan_runtime>
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${TAIPAN_NATIVE_ELF_LINK})
-    foreach(module IN ITEMS path text-io random-time bits buffer-bounds)
+    foreach(module IN ITEMS path text-io random-time bits buffer-bounds core-ptr core-mem alloc)
         string(REPLACE "-" "_" test_name "${module}")
         add_test(NAME native_${test_name}_pipeline COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-${module}.py

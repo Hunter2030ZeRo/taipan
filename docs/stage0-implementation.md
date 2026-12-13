@@ -125,8 +125,11 @@ addresses valid; that remains the unsafe caller's responsibility.
 
 Pointer operations and pointer-bearing calls require unsafe. Addressable storage is
 currently limited to concrete value types, with stable function-local storage.
-Managed resource addresses and pointer aggregates, pointer arithmetic/casts/null,
-function pointers and Taipan allocator syntax are not implemented. User FFI now
+[`core.ptr`, `core.mem` and `alloc`](specification.md#core-alloc) add typed nulls,
+element offsets, pointer comparisons, target layout queries, memory moves and
+byte fills. The hosted allocator provides automatic `Box[T]` cleanup and
+unsafe manual allocation. Managed resource addresses, pointer aggregates,
+integer-address conversions and function pointers remain unsupported. User FFI now
 has an initial unsafe C/C++ path described in [interop.md](interop.md). `&*p` and indirect
 field assignments remain unsupported. Formatting preserves `i32**`, `&x` and `*p`.
 The explain report distinguishes addressable stack storage from register values.

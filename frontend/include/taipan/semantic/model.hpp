@@ -27,6 +27,7 @@ struct ExpressionInfo {
     std::optional<AstStructId> constructor{};
     std::optional<std::uint32_t> field{};
     bool receiver_call{};
+    std::optional<TypeId> type_argument{};
 };
 
 struct VariableInfo {

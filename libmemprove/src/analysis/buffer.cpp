@@ -135,7 +135,8 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     origin = state.places.at(read->place.value);
                     borrowed = state.readonly.at(read->place.value);
                 } else if (acquires_vector(tir.types, value)) origin.insert(id.value);
-                else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && call->builtin == BuiltinId::BufferCreate) origin.insert(id.value);
+                else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call
+                    && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate)) origin.insert(id.value);
                 else if (std::holds_alternative<TirCall>(value.kind)) origin.insert(id.value);
                 else if (std::holds_alternative<TirField>(value.kind)) origin.insert(id.value);
                 else throw DiagnosticError(DiagnosticKind::Internal, "invalid Buffer value producer", value.span);
@@ -256,6 +257,21 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                         }
                     }
                     if (!valid) throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR string vector operation", value.span);
+                    break;
+                }
+                case BuiltinId::BoxCreate:
+                case BuiltinId::BoxGet:
+                case BuiltinId::BoxSet: {
+                    const bool create = call->builtin == BuiltinId::BoxCreate;
+                    const bool write = call->builtin == BuiltinId::BoxSet;
+                    const auto arg = [&](std::size_t i) { return function.values.at(arguments.at(i).value).type; };
+                    if (arguments.size() != (write ? 2u : 1u) || !tir.types.is_box(create ? value.type : arg(0)))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box operation", value.span);
+                    const auto element = tir.types.get(create ? value.type : arg(0)).parameters.front();
+                    if (!tir.types.is_plain_data(element) || (create ? arg(0) != element :
+                        write ? (arg(1) != element || value.type != tir.types.void_type()) : value.type != element))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box element", value.span);
+                    writes[0] = write;
                     break;
                 }
                 case BuiltinId::VecCreate:

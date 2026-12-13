@@ -48,7 +48,8 @@ private:
     const FunctionSymbol* member_function(const AstMemberExpr& member);
     std::optional<TypeId> member_owner(AstExprId id);
     TypeId resolve_type(const AstNamedType& type);
-    void enum_layout(TypeId type, std::map<TypeId, unsigned>& state, const std::function<void(AstStructId)>& layout_struct);
+    void enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
+                     const std::function<void(AstStructId)>& layout_struct, Span span = {});
     std::optional<EnumConstructInfo> enum_constructor(AstExprId id);
     TypeId construct_enum(AstExprId id, const EnumConstructInfo& constructor);
     unsigned match_statement(AstStmtId id, const AstMatchStmt& source, TypeId return_type);
@@ -84,7 +85,9 @@ private:
     TypeId array_literal_type(const AstArrayExpr& array, Span span);
     void array_element_type(TypeId element, Span span) const;
     void array_index(AstExprId object, AstExprId index);
-    std::optional<TypeId> vec_constructor(AstExprId callee);
+    std::optional<BuiltinId> layout_query(AstExprId callee) const;
+    std::optional<std::pair<BuiltinId, TypeId>> pointer_constructor(AstExprId callee);
+    std::optional<TypeId> storage_constructor(AstExprId callee);
     std::optional<std::uint64_t> sequence_length(AstExprId id) const;
     void indexed_assignment(AstStmtId id, AstExprId target);
     std::optional<FieldPlaceInfo> field_place(AstExprId id) const;

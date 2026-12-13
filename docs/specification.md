@@ -182,7 +182,7 @@ def main() -> None:
 불러와도 한 번만 분석한다. 가져온 모듈의 `main`은 일반 함수다.
 순환 import는 진단한다. 상대·와일드카드 import와 패키지 초기화 코드는 미지원이다.
 `std.concurrent`, `std.math`, `std.bits`, `std.statistics`, `std.io`, `std.fs`, `std.path`,
-`std.random`, `std.time`은 컴파일러가 제공하는 표준 모듈이다. 외부 헤더는 17절을 따른다.
+`std.random`, `std.time`, [`core.ptr`, `core.mem`, `alloc`](#core-alloc)은 컴파일러가 제공하는 모듈이다. 외부 헤더는 17절을 따른다.
 
 ---
 
@@ -231,6 +231,7 @@ data: auto = Buffer(4)
 | 텍스트 | `char`, `str` | 유니코드 스칼라 하나와 불변 UTF-8 문자열이다. |
 | 연속 데이터 | `Array[T, N]`, `Slice[T]`, `Vec[T]`, `Buffer` | 고정 길이 배열, 읽기 전용 뷰, 동적 벡터, 바이트 저장소다. |
 | 사용자 정의 | `struct`, `enum` | 필드를 함께 갖는 값과 여러 경우 중 하나를 갖는 값이다. `proto`는 타입이 충족할 계약이다. |
+| 힙 소유 | `Box[T]` | `alloc`에서 가져온다. 값 하나를 소유하며 컴파일러가 해제한다. |
 | 저수준 | `T*` | 주소 취득과 역참조는 `unsafe:` 안에서 수행한다. |
 
 `usize`와 `isize`는 각각 포인터 폭의 부호 없는 정수와 부호 있는 정수다.
@@ -1204,9 +1205,58 @@ def main() -> None:
 
 현재 pointee는 원시 값·scalar-only 구조체·값 enum/Optional·다른 pointer다.
 str/Buffer 같은 관리 자원의 직접 주소, pointer를 포함하는 구조체·enum·Optional,
-포인터 산술·정수 주소 cast·null 표기·함수 포인터·Taipan 수동 할당 API는
-후속 범위다. `&*p`와 `(*p).field = ...`는 아직 지원하지 않으며, 구조체 전체를
+정수 주소 cast·함수 포인터는 후속 범위다. `&*p`와 `(*p).field = ...`는 아직 지원하지 않으며, 구조체 전체를
 `*p = replacement`로 쓰거나 local의 필드 주소를 직접 얻을 수 있다.
+
+<a id="core-alloc"></a>
+
+## 15.2 `core`와 `alloc`
+
+**구현** · [실행 예제](../examples/allocation.tp)에서 두 종류의 저장소를 함께 사용한다.
+`from core import ptr, mem`과 `import core.ptr as ptr`, `from core.mem import size_of` 등을 지원한다.
+
+```taipan
+from alloc import Box
+
+def main() -> None:
+    box: Box[i32] = Box[i32](42)
+    previous: i32 = box.get()
+    box.set(7)
+    print(previous)   # 42
+    print(box.get())  # 7
+```
+
+`Box[T](value)`는 힙에 값 하나를 소유한다. `.get()`은 그 시점의 T 값을 반환하고
+`.set(value)`는 같은 저장소에 쓴다. 두 메서드에는 할당이 없다.
+`other: auto = box`는 같은 저장소에 대한 읽기 전용 바인딩이다. 이후 `other`가 읽힐 동안
+`box.set(...)`은 거부한다. `box = Box[i32](7)`처럼 새 객체를 대입하면
+`other`는 기존 객체를 계속 읽을 수 있다. 컴파일러가 반환·재대입·스코프 종료에 맞춰
+정리하며, 사용자가 직접 해제하거나 참조 횟수를 관리하지 않는다.
+
+`Box`, 수동 할당, `mem.copy`의 T는 정수·실수·`bool`·`char`와 이들로만 구성된
+구조체·고정 배열이다. 포인터, 슬라이스, 관리 자원, enum과 Optional은 제외한다.
+`Box`를 필드로 갖는 구조체는 지원하지만 이 구조체를 배열 원소로 쓸 수는 없다.
+
+| 호출 | 결과와 계약 |
+| --- | --- |
+| `mem.size_of[T]()`, `mem.align_of[T]()` | 대상 ABI의 크기와 정렬을 바이트 단위 `usize`로 반환한다. 패딩을 반영하며 포인터 타입도 조회할 수 있다. |
+| `ptr.null[T]()`, `ptr.is_null(p)` | 타입이 있는 널 포인터 `T*`를 만들거나 널인지 검사한다. |
+| `ptr.equal(p, q)` | 같은 타입의 두 포인터 주소가 같으면 `True`다. |
+| `ptr.offset(p, n)` | T 원소 단위로 n만큼 이동한 주소를 반환한다. 음수도 허용한다. |
+| `mem.copy(dst, src, n)` | 같은 T의 원소 n개를 복사한다. 영역이 겹쳐도 된다. |
+| `mem.fill(dst, byte, n)` | `u8*`에 바이트 n개를 채운다. |
+| `alloc.allocate[T](n)` | 0으로 초기화한 T 원소 n개의 시작 주소를 반환한다. n을 생략하면 한 개다. |
+| `alloc.deallocate(p)` | 수동 할당의 시작 주소를 해제한다. 널이면 아무 일도 하지 않는다. |
+
+표의 두 레이아웃 조회를 제외한 호출은 모두 `unsafe:` 안에서만 허용한다.
+`copy`·`fill`·`allocate`의 음수 길이나 크기 오버플로는 오류다. 할당 실패 시 실행을 종료한다.
+길이 0인 할당도 해제해야 하며 역참조할 수 없다. `core`는 할당자를 요구하지 않는다.
+`alloc`은 현재 호스트 런타임이 필요하다.
+
+컴파일러는 `ptr.offset`과 함수 호출을 거친 지역 주소의 반환·수동 해제를 검사한다.
+실제 할당 범위, 정렬, 역참조 가능 여부, 해제 후 접근 방지, 원래 시작 주소를
+정확히 한 번 해제할 책임은 수동 메모리를 쓰는 호출자에게 있다.
+`Box`의 주소는 이 API로 노출되지 않는다.
 
 ---
 
@@ -1214,7 +1264,7 @@ str/Buffer 같은 관리 자원의 직접 주소, pointer를 포함하는 구조
 
 **구현** · 이 속성이 있는 함수가 직접 또는 호출을 통해 할당할 수 있다고 판단되면
 컴파일러가 진단한다. `unsafe:` 안에서도 제약이 유지된다. 외부 선언에 붙이면
-바인딩 작성자가 보증하는 계약이다. `Buffer`와 실행기 생성, 수 또는 문자의 `str` 변환,
+바인딩 작성자가 보증하는 계약이다. `Box`·`Buffer`·실행기 생성과 `alloc.allocate`, 수 또는 문자의 `str` 변환,
 `bin`·`oct`·`hex`, `casefold`, `std.statistics.median`, 문자열에서 실수로의 변환은
 할당 가능성이 있는 연산이다. `std.io`의 모든 호출과 파일 내용 읽기·쓰기, `fs.current_dir()`,
 새 문자열을 만드는 `std.path` 함수도 이 제약을 받는다.

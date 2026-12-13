@@ -10,10 +10,10 @@ void reject(const std::string& source, const char* message) {
     try { (void)taipan::analyze_source(source); }
     catch (const taipan::DiagnosticError& error) {
         require(std::string(error.what()).find(message) != std::string::npos, error.what());
-        require(error.span.start <= error.span.end && error.span.end <= source.size(), "invalid Buffer diagnostic span");
+        require(error.span.start < error.span.end && error.span.end <= source.size(), "invalid storage diagnostic span");
         return;
     }
-    throw std::runtime_error("invalid Buffer source accepted");
+    throw std::runtime_error("invalid storage source accepted");
 }
 }
 int main() {
@@ -42,6 +42,68 @@ int main() {
         reject("struct Buffer:\n    value: i32\n", "reserved type name");
         reject("def Buffer() -> None:\n    return\n", "conflicts with type");
         reject("def __taipan_buffer_free() -> None:\n    return\ndef f() -> Buffer:\n    return Buffer(1)\n", "runtime symbol conflicts");
-        std::cout << "Buffer type, builtin signatures and inferred frontend access passed\n";
+        const auto boxes = analyze_source(R"(from alloc import Box
+def forward(b: Box[i32]) -> None:
+    change(b)
+def change(b: Box[i32]) -> None:
+    b.set(7)
+def observe(b: Box[i32]) -> i32:
+    return b.get()
+def make() -> Box[i32]:
+    return Box[i32](42)
+def main() -> None:
+    b: Box[i32] = make()
+    before: i32 = observe(b)
+    forward(b)
+    print(before)
+    print(b.get())
+)");
+        const auto& types = boxes.semantics.types;
+        const auto box = boxes.semantics.functions[0].parameters[0].type;
+        require(types.is_box(box) && types.is_storage(box) && types.is_resource(box)
+                && !types.is_copy_value(box) && !types.is_plain_data(box)
+                && types.get(box).parameters.front() == types.i32(), "Box payload or ownership lost");
+        require(boxes.semantics.functions[0].parameters[0].access == AccessMode::InOut
+                && boxes.semantics.functions[1].parameters[0].access == AccessMode::InOut
+                && boxes.semantics.functions[2].parameters[0].access == AccessMode::Let,
+                "Box parameter access inference lost");
+        (void)analyze_source(R"(import alloc as heap
+from alloc import Box as Cell
+struct Box[T]:
+    value: T
+struct Wrapper:
+    data: heap.Box[Point]
+struct Point:
+    x: i32
+    y: i32
+def read[T](b: Cell[T]) -> T:
+    return b.get()
+def main() -> None:
+    point: Cell[Point] = heap.Box[Point](Point(1, 2))
+    point.set(Point(3, 4))
+    current: Point = read(point)
+    a: auto = Cell[Array[i32, 2]]([1, 2])
+    a.set([3, 4])
+    user: Box[i32] = Box[i32](current.x)
+)");
+        const std::string imported = "from alloc import Box\n";
+        reject(imported + "def __taipan_alloc_x() -> None:\n    return\ndef f() -> Box[i32]:\n    return Box[i32](1)\n", "runtime symbol conflicts");
+        const auto body = imported + "def f() -> None:\n    b: auto = Box[i32](42)\n    ";
+        reject(body + "b.set(True)\n", "expected i32");
+        reject(body + "b.set(value=7)\n", "positional arguments");
+        reject(body + "b.set()\n", "argument count");
+        reject(body + "b.get(1)\n", "argument count");
+        reject(body + "b.read(0)\n", "unknown Box method");
+        reject(body + "print(len(b))\n", "len requires");
+        reject(body + "x: auto = Box(7)\n", "exactly one element type");
+        reject(body + "x: auto = Box[i32]()\n", "one positional argument");
+        reject(body + "x: auto = Box[i32](value=1)\n", "one positional argument");
+        reject(body + "x: auto = Box[i32](False)\n", "expected i32");
+        reject(body + "x: auto = Box[i32, bool](7)\n", "exactly one element type");
+        for (const std::string element : {"str", "Buffer", "Box[i32]", "Vec[u8]", "i32*", "Slice[u8]", "Optional[i32]", "None"})
+            reject(imported + "def f(b: Box[" + element + "]) -> None:\n    return\n", "plain data element");
+        reject(imported + "struct Holder:\n    b: Box[Data]\nstruct Data:\n    name: str\n", "plain data element");
+        reject(imported + "struct Node:\n    next: Box[Node]\n", "recursive value struct");
+        std::cout << "Buffer and Box types, builtin signatures and inferred frontend access passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

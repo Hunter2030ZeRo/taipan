@@ -29,6 +29,7 @@ enum class TypeKind {
   String,
   Buffer,
   Vec,
+  Box,
   Function,
   Range,
   Struct,
@@ -187,7 +188,13 @@ public:
   }
   bool is_float(TypeId id) const { return id == f32_ || id == f64_; }
   bool is_vec(TypeId id) const { return get(id).kind == TypeKind::Vec; }
-  bool is_storage(TypeId id) const { return id == buffer_ || is_vec(id); }
+  bool is_box(TypeId id) const { return get(id).kind == TypeKind::Box; }
+  bool is_storage(TypeId id) const { return id == buffer_ || is_vec(id) || is_box(id); }
+  TypeId box_type(TypeId element) {
+    const Type value{TypeKind::Box, {element}, {}, "Box[" + std::string(name(element)) + "]"};
+    for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(value);
+  }
   TypeId vec_type(TypeId element) {
     const Type value{TypeKind::Vec, {element}, {}, "Vec[" + std::string(name(element)) + "]"};
     for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
@@ -288,6 +295,7 @@ public:
     case TypeKind::Array:
     case TypeKind::Slice:
     case TypeKind::Vec:
+    case TypeKind::Box:
       return get(id).nominal_name;
     case TypeKind::Void:
       return "None";
@@ -326,13 +334,21 @@ public:
   void mark_resource(TypeId id) { get_mutable(id).resource = true; }
   void set_releaser(TypeId id, AstFunctionId function) { get_mutable(id).releaser = function; }
   std::size_t size() const { return types_.size(); }
-  bool is_copy_value(TypeId id) const {
+  bool is_copy_value(TypeId id) const { return copyable(id, false); }
+  // Raw memory operations must not duplicate pointer provenance or ownership.
+  bool is_plain_data(TypeId id) const { return copyable(id, true); }
+  bool has_plain_layout(TypeId id) const {
+    return get(id).kind == TypeKind::Pointer || is_plain_data(id);
+  }
+private:
+  bool copyable(TypeId id, bool plain_only) const {
     std::vector<unsigned> state(types_.size());
     std::function<bool(TypeId)> visit = [&](TypeId value) {
-      if (is_numeric(value) || value == boolean() || value == character() || value == none_ || get(value).kind == TypeKind::Pointer || get(value).kind == TypeKind::Slice) return true;
+      if (is_numeric(value) || value == boolean() || value == character()) return true;
+      if (value == none_ || get(value).kind == TypeKind::Pointer || get(value).kind == TypeKind::Slice) return !plain_only;
       const auto& type = get(value);
       if (type.resource) return false;
-      if ((type.kind != TypeKind::Struct && type.kind != TypeKind::Array && !is_sum(value)) || state[value.value] == 1) return false;
+      if ((type.kind != TypeKind::Struct && type.kind != TypeKind::Array && (plain_only || !is_sum(value))) || state[value.value] == 1) return false;
       if (state[value.value] == 2) return true;
       state[value.value] = 1;
       for (const auto field : type.parameters)
@@ -342,7 +358,6 @@ public:
     };
     return visit(id);
   }
-private:
   bool is_task_scalar(TypeId id) const {
     return is_numeric(id) || id == bool_ || id == char_;
   }

@@ -32,6 +32,10 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     for (std::size_t i = 0; i < tir.types.size(); ++i) {
         const TypeId id{static_cast<std::uint32_t>(i)};
         const auto& type = tir.types.get(id);
+        if (type.kind == TypeKind::Array && !tir.types.is_copy_value(type.parameters.front()))
+            throw DiagnosticError(DiagnosticKind::Internal, "managed array element in TIR", {});
+        if (type.kind == TypeKind::Box && !tir.types.is_plain_data(type.parameters.front()))
+            throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box payload", {});
         if (!type.resource) continue;
         if (type.kind != TypeKind::Struct || type.parameters.empty() || !type.releaser || type.releaser->value >= tir.functions.size())
             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR resource release contract", {});
@@ -371,6 +375,55 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                     if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
                         for (const auto argument : call->arguments) (void)use(argument, value.span);
                         switch (call->builtin) {
+                        case BuiltinId::AllocAllocate:
+                        case BuiltinId::AllocDeallocate: {
+                            const bool allocate = call->builtin == BuiltinId::AllocAllocate;
+                            const auto& args = call->arguments;
+                            if (args.size() > 1 || (!allocate && (args.empty() || value.type != tir.types.void_type()))
+                                || (allocate && !args.empty() && !tir.types.is_integer(use(args.front(), value.span).type)))
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR allocator arguments", value.span);
+                            const auto& pointer = tir.types.get(allocate ? value.type : use(args.front(), value.span).type);
+                            if (pointer.kind != TypeKind::Pointer || !tir.types.is_plain_data(pointer.parameters.front()))
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR allocator pointer", value.span);
+                            analysis.effects.may_allocate |= allocate;
+                            break;
+                        }
+                        case BuiltinId::PtrNull: case BuiltinId::PtrIsNull:
+                        case BuiltinId::PtrEqual: case BuiltinId::PtrOffset: {
+                            const bool null = call->builtin == BuiltinId::PtrNull;
+                            const bool offset = call->builtin == BuiltinId::PtrOffset;
+                            const auto count = null ? 0u : call->builtin == BuiltinId::PtrIsNull ? 1u : 2u;
+                            if (call->arguments.size() != count)
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR core.ptr argument count", value.span);
+                            const auto pointer = null ? value.type : use(call->arguments[0], value.span).type;
+                            const auto& type = tir.types.get(pointer);
+                            if (type.kind != TypeKind::Pointer || type.parameters.size() != 1
+                                || type.parameters.front() == tir.types.void_type() || tir.types.is_resource(type.parameters.front())
+                                || tir.types.get(type.parameters.front()).kind == TypeKind::Slice
+                                || value.type != (null || offset ? pointer : tir.types.boolean())
+                                || (call->builtin == BuiltinId::PtrEqual && use(call->arguments[1], value.span).type != pointer)
+                                || (offset && (tir.types.get(type.parameters.front()).kind == TypeKind::Opaque
+                                    || !tir.types.is_integer(use(call->arguments[1], value.span).type))))
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR core.ptr types", value.span);
+                            break;
+                        }
+                        case BuiltinId::MemSizeOf: case BuiltinId::MemAlignOf:
+                            if (!call->arguments.empty() || value.type != tir.types.usize() || !call->type_argument
+                                || call->type_argument->value >= tir.types.size() || !tir.types.has_plain_layout(*call->type_argument))
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR layout query", value.span);
+                            break;
+                        case BuiltinId::MemCopy: case BuiltinId::MemFill: {
+                            if (call->arguments.size() != 3 || call->type_argument || value.type != tir.types.void_type())
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR memory operation", value.span);
+                            auto argument = [&](std::size_t i) { return function.values.at(call->arguments[i].value).type; };
+                            const auto& destination = tir.types.get(argument(0));
+                            if (destination.kind != TypeKind::Pointer || !tir.types.is_integer(argument(2))
+                                || (call->builtin == BuiltinId::MemFill
+                                    ? destination.parameters.front() != tir.types.u8() || argument(1) != tir.types.u8()
+                                    : !tir.types.is_plain_data(destination.parameters.front()) || argument(1) != argument(0)))
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR memory operands", value.span);
+                            break;
+                        }
                         case BuiltinId::TaskYield:
                         case BuiltinId::TaskWaitReadable:
                         case BuiltinId::TaskWaitWritable:
@@ -379,6 +432,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             analysis.effects.may_suspend = true;
                             [[fallthrough]];
                         case BuiltinId::Print:
+                        case BuiltinId::BoxCreate:
                         case BuiltinId::VecCreate:
                         case BuiltinId::VecAppend:
                         case BuiltinId::BufferCreate:
@@ -423,6 +477,8 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             break;
                         case BuiltinId::VecLength:
                         case BuiltinId::VecPop:
+                        case BuiltinId::BoxGet:
+                        case BuiltinId::BoxSet:
                         case BuiltinId::BufferRead:
                         case BuiltinId::BufferWrite:
                         case BuiltinId::BufferLength:

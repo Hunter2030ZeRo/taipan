@@ -1,5 +1,6 @@
 #include "taipan/semantic/semantic.hpp"
 #include "taipan/semantic/generic.hpp"
+#include "alloc.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include <functional>
 
@@ -12,6 +13,7 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
         return result;
     }
     if (value.kind == TypeKind::Optional) return {"Optional", span, {type_argument(value.parameters.front(), span)}};
+    if (value.kind == TypeKind::Box) return {alloc::box.symbol, span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Vec) return {"Vec", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Slice) return {"Slice", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Array) return {"Array", span, {type_argument(value.parameters.front(), span)}, 0, value.array_length};
@@ -24,7 +26,7 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
 }
 
 void Semantic::check_lambda_capture(TypeId type, Span span) const {
-    // Buffer and Vec are borrowed as managed handles. Their read-only
+    // Buffer, Vec and Box are borrowed as managed handles. Their read-only
     // access is checked again using libmemprove's interprocedural effects.
     const auto& types = model_.types;
     std::set<TypeId> visited;
@@ -120,7 +122,10 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     const auto* name = std::get_if<AstNameExpr>(applied ? &ast_.expr(applied->object).kind : &callee.kind);
     const AstFunction* function = name && !locals_.contains(name->name) ? generics_->function(name->name) : nullptr;
     const AstStruct* structure = name && !locals_.contains(name->name) ? generics_->structure(name->name) : nullptr;
-    if (applied && name && name->name == "Vec" && !locals_.contains(name->name)) return;
+    if (applied && layout_query(callee_id)) return;
+    if (applied && name && !locals_.contains(name->name)
+        && (name->name == "Vec" || name->name == alloc::box.symbol
+            || name->name == alloc::allocate.symbol || name->name == "core.ptr::null")) return;
     if (!function && applied) { specialize(callee_id); return; }
     const AstEnum* enumeration = nullptr;
     std::vector<AstField> fields;

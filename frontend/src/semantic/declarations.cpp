@@ -101,7 +101,7 @@ void Semantic::declarations() {
                 throw DiagnosticError(DiagnosticKind::Semantic, "duplicate struct member: " + field.name, field.span);
             const auto type = resolve_type(field.type);
             if (const auto nested = struct_types_.find(type); nested != struct_types_.end()) layout(nested->second);
-            enum_layout(type, enum_layout_state, layout);
+            enum_layout(type, enum_layout_state, layout, field.type.span);
             if (model_.types.get(type).kind == TypeKind::Slice)
                 throw DiagnosticError(DiagnosticKind::Semantic, "Slice field requires aggregate lifetime contracts", field.type.span);
             const bool resource = model_.types.get(*self_type_).resource;

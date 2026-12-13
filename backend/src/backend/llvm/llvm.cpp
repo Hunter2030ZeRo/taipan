@@ -171,6 +171,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         case TypeKind::String: return managed_string_type;
         case TypeKind::Void: return builder.getVoidTy();
         case TypeKind::StringLiteral: return string_type;
+        case TypeKind::Box:
         case TypeKind::Vec: return builder.getPtrTy();
         case TypeKind::Buffer: return buffer_type;
         case TypeKind::Pointer:
@@ -239,6 +240,10 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         if (const auto* call = std::get_if<TirCall>(&value.kind)) called.at(call->function.value) = true;
         if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
             const auto op = call->builtin;
+            if (op == BuiltinId::BoxCreate || op == BuiltinId::AllocAllocate || op == BuiltinId::AllocDeallocate)
+                runtime_symbols.insert({"calloc", "free", "strlen", "write", "_Exit"});
+            if (op == BuiltinId::MemCopy) runtime_symbols.insert("memmove");
+            if (op == BuiltinId::MemFill) runtime_symbols.insert("memset");
             if (const auto* math = math_function(op)) runtime_symbols.insert(math->name());
             if (const auto* fn = hosted_function(op)) reserve_hosted_symbols(*fn, runtime_symbols);
             if (is_statistic(op)) {
@@ -393,13 +398,13 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             TypeId source_type;
             std::size_t leaf_count;
         };
-        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; };
+        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; bool box{}; };
         // Guards describe the active variant; inactive fields are initialized to zero.
         std::function<void(TypeId, llvm::Value*, llvm::Value*, std::vector<ResourceLeaf>&)> leaves;
         leaves = [&](TypeId id, llvm::Value* value, llvm::Value* active, std::vector<ResourceLeaf>& output) {
             if (!tir.types.is_resource(id)) return;
-            if (tir.types.is_vec(id)) {
-                output.push_back({value, active, builder.getTrue(), false, {}, true});
+            if (tir.types.is_vec(id) || tir.types.is_box(id)) {
+                output.push_back({value, active, builder.getTrue(), false, {}, tir.types.is_vec(id), tir.types.is_box(id)});
                 return;
             }
             if (id == tir.types.string() || id == tir.types.buffer()) {
@@ -497,7 +502,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             if (leaf.native) {
                 builder.CreateCall(functions.at(tir.types.get(*leaf.native).releaser->value), {leaf.data});
             } else {
-                const auto runtime = module.getOrInsertFunction(leaf.vec ? "__taipan_vec_free" :
+                const auto runtime = module.getOrInsertFunction(leaf.box ? "__taipan_alloc_free" :
+                    leaf.vec ? "__taipan_vec_free" :
                     leaf.string ? "__taipan_str_free" : "__taipan_buffer_free",
                     llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
                 builder.CreateCall(runtime, {leaf.data});
@@ -548,7 +554,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 }
                 llvm::Value* release = taipan::release::candidate(leaf.active, leaf.heap, conjunction);
                 auto retain = [&](const ResourceLeaf& other) {
-                    if (leaf.native != other.native || leaf.vec != other.vec) return;
+                    if (leaf.native != other.native || leaf.vec != other.vec || leaf.box != other.box) return;
                     llvm::Value* same = builder.getTrue();
                     if (leaf.native) {
                         const auto& fields = tir.types.get(*leaf.native).parameters;
@@ -1019,6 +1025,31 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     if (auto* core = lower_core_builtin(builder, module, tir.types, function, *builtin, value,
                             type, definition, materialize_array, checked_integer)) {
                         emitted = core;
+                    } else if (builtin->builtin == BuiltinId::BoxCreate || builtin->builtin == BuiltinId::AllocAllocate) {
+                        if (cross) require_cross_runtime("__taipan_alloc_zeroed", value.span);
+                        const auto element = tir.types.get(value.type).parameters.front();
+                        const auto stride = module.getDataLayout().getTypeAllocSize(type(element)).getFixedValue();
+                        const bool box = builtin->builtin == BuiltinId::BoxCreate;
+                        llvm::Value* count = builder.getInt64(1);
+                        if (!box && !builtin->arguments.empty()) {
+                            const auto n = builtin->arguments.front();
+                            count = builder.CreateIntCast(definition(n, value.span), builder.getInt64Ty(),
+                                tir.types.integer_signed(function.values.at(n.value).type));
+                        }
+                        const auto allocate = module.getOrInsertFunction("__taipan_alloc_zeroed",
+                            llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
+                        emitted = builder.CreateCall(allocate, {count, builder.getInt64(stride), builder.getInt64(value.span.start)});
+                        if (box) builder.CreateStore(definition(builtin->arguments.at(0), value.span), emitted);
+                    } else if (builtin->builtin == BuiltinId::BoxGet) {
+                        emitted = builder.CreateLoad(type(value.type), definition(builtin->arguments.at(0), value.span));
+                    } else if (builtin->builtin == BuiltinId::BoxSet) {
+                        emitted = builder.CreateStore(definition(builtin->arguments.at(1), value.span),
+                            definition(builtin->arguments.at(0), value.span));
+                    } else if (builtin->builtin == BuiltinId::AllocDeallocate) {
+                        if (cross) require_cross_runtime("__taipan_alloc_free", value.span);
+                        const auto release = module.getOrInsertFunction("__taipan_alloc_free",
+                            llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
+                        emitted = builder.CreateCall(release, {definition(builtin->arguments.at(0), value.span)});
                     } else if (builtin->builtin == BuiltinId::CharConvert) {
                         const auto argument = builtin->arguments.at(0);
                         const auto from = function.values.at(argument.value).type;

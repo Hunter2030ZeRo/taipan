@@ -54,6 +54,7 @@ struct TirTaskJoin {
 struct TirBuiltinCall {
   BuiltinId builtin;
   std::vector<ValueId> arguments;
+  std::optional<TypeId> type_argument{};
 };
 struct TirConstruct {
   std::vector<ValueId> arguments;

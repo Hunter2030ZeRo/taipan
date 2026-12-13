@@ -74,6 +74,8 @@ char *__taipan_vec_load_text(void *slot, int32_t take);
 
 void *__taipan_buffer_alloc(int64_t size);
 void __taipan_buffer_free(void *data);
+void *__taipan_alloc_zeroed(int64_t count, uint64_t stride, uint64_t offset);
+void __taipan_alloc_free(void *data);
 uint32_t __taipan_buffer_read(const void *data, int64_t size, int64_t index);
 void __taipan_buffer_write(void *data, int64_t size, int64_t index, uint32_t value);
 void __taipan_str_free(void *data);

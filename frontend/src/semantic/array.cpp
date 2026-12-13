@@ -10,6 +10,8 @@ void Semantic::array_element_type(TypeId element, Span span) const {
     if (!model_.types.is_numeric(element) && element != model_.types.boolean() && element != model_.types.character()
         && kind != TypeKind::Struct && kind != TypeKind::Array)
         throw DiagnosticError(DiagnosticKind::Semantic, "Array elements currently require numbers, bool, char, value structs or nested arrays", span);
+    if (!model_.types.is_copy_value(element))
+        throw DiagnosticError(DiagnosticKind::Semantic, "Array elements containing managed fields are not supported", span);
 }
 
 TypeId Semantic::array_literal_type(const AstArrayExpr& array, Span span) {

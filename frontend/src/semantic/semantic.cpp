@@ -1,4 +1,5 @@
 #include "taipan/semantic/semantic.hpp"
+#include "alloc.hpp"
 #include "concurrent.hpp"
 #include "time.hpp"
 
@@ -51,6 +52,14 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
   }
   if (generics_)
     if (const auto instance = generics_->type(type)) return resolve_type(AstNamedType{*instance, type.span});
+  if (type.name == alloc::box.symbol) {
+    if (type.arguments.size() != 1)
+      throw DiagnosticError(DiagnosticKind::Semantic, "Box requires exactly one element type", type.span);
+    const auto element = resolve_type(type.arguments.front());
+    if (!model_.types.is_plain_data(element))
+      throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element type", type.span);
+    return model_.types.box_type(element);
+  }
   if (type.name == "Vec") {
     if (type.arguments.size() != 1)
       throw DiagnosticError(DiagnosticKind::Semantic, "Vec requires exactly one element type", type.span);
@@ -136,7 +145,7 @@ void Semantic::check_runtime_symbols(Span span) const {
   for (const auto& [name, function] : functions_) {
     const auto& declaration = ast_.function(function.id);
     const std::string_view symbol = declaration.foreign ? declaration.foreign->symbol : name;
-    if (symbol.starts_with("__taipan_stats_") || symbol.starts_with("__taipan_io_")
+    if (symbol.starts_with("__taipan_alloc_") || symbol.starts_with("__taipan_stats_") || symbol.starts_with("__taipan_io_")
         || symbol.starts_with("__taipan_fs_") || symbol.starts_with("__taipan_path_")
         || symbol.starts_with("__taipan_random_") || symbol.starts_with("__taipan_time_") || symbol == "__taipan_sleep_ms")
       throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
@@ -195,12 +204,42 @@ std::optional<StringMethod> string_method(std::string_view name, TypeStore& type
 }
 }
 
-std::optional<TypeId> Semantic::vec_constructor(AstExprId callee) {
+std::optional<BuiltinId> Semantic::layout_query(AstExprId callee) const {
   const auto* applied = std::get_if<AstTypeApplyExpr>(&ast_.expr(callee).kind);
   if (!applied) return {};
   const auto* name = std::get_if<AstNameExpr>(&ast_.expr(applied->object).kind);
-  if (!name || name->name != "Vec" || locals_.contains(name->name)) return {};
-  return resolve_type({"Vec", ast_.expr(callee).span, applied->arguments});
+  const auto builtin = name ? find_builtin(name->name) : std::nullopt;
+  if (builtin == BuiltinId::MemSizeOf || builtin == BuiltinId::MemAlignOf) return builtin;
+  return {};
+}
+
+std::optional<std::pair<BuiltinId, TypeId>> Semantic::pointer_constructor(AstExprId callee) {
+  const auto* applied = std::get_if<AstTypeApplyExpr>(&ast_.expr(callee).kind);
+  if (!applied) return {};
+  const auto* name = std::get_if<AstNameExpr>(&ast_.expr(applied->object).kind);
+  if (!name) return {};
+  const auto op = find_builtin(name->name);
+  if (op != BuiltinId::PtrNull && op != BuiltinId::AllocAllocate) return {};
+  const bool allocate = op == BuiltinId::AllocAllocate;
+  if (applied->arguments.size() != 1)
+    throw DiagnosticError(DiagnosticKind::Semantic, allocate ? "alloc.allocate[T] requires exactly one element type"
+        : "core.ptr.null[T]() requires exactly one pointee type", ast_.expr(callee).span);
+  auto pointer = applied->arguments.front();
+  ++pointer.pointers;
+  const auto result = resolve_type(pointer);
+  if (allocate && !model_.types.is_plain_data(model_.types.get(result).parameters.front()))
+    throw DiagnosticError(DiagnosticKind::Semantic, "alloc.allocate requires plain data", ast_.expr(callee).span);
+  return std::pair{*op, result};
+}
+
+std::optional<TypeId> Semantic::storage_constructor(AstExprId callee) {
+  if (const auto* name = std::get_if<AstNameExpr>(&ast_.expr(callee).kind); name && name->name == alloc::box.symbol)
+    throw DiagnosticError(DiagnosticKind::Semantic, "Box requires exactly one element type", ast_.expr(callee).span);
+  const auto* applied = std::get_if<AstTypeApplyExpr>(&ast_.expr(callee).kind);
+  if (!applied) return {};
+  const auto* name = std::get_if<AstNameExpr>(&ast_.expr(applied->object).kind);
+  if (!name || (name->name != "Vec" && name->name != alloc::box.symbol) || locals_.contains(name->name)) return {};
+  return resolve_type({name->name, ast_.expr(callee).span, applied->arguments});
 }
 
 std::optional<TypeId> Semantic::known_type(AstExprId id) {
@@ -261,13 +300,19 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
     }
   }
   if (const auto *call = std::get_if<AstCallExpr>(&expr.kind)) {
-    if (const auto vec = vec_constructor(call->callee)) return vec;
+    if (layout_query(call->callee)) return model_.types.usize();
+    if (const auto pointer = pointer_constructor(call->callee)) return pointer->second;
+    if (const auto storage = storage_constructor(call->callee)) return storage;
     if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(call->callee).kind)) {
       const auto owner = known_type(member->object);
       if (owner && model_.types.get(*owner).kind == TypeKind::Task && member->name == "join")
         return model_.types.get(*owner).result;
       if (owner == model_.types.string() || owner == model_.types.string_literal()) {
         if (const auto method = string_method(member->name, model_.types)) return method->result;
+      }
+      if (owner && model_.types.is_box(*owner)) {
+        if (member->name == "get") return model_.types.get(*owner).parameters.front();
+        if (member->name == "set") return model_.types.void_type();
       }
       if (owner && model_.types.is_vec(*owner)) {
         if (member->name == "append") return model_.types.void_type();
@@ -561,14 +606,66 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     }
   } else {
     const auto &call = std::get<AstCallExpr>(expr.kind);
-    if (const auto vec = vec_constructor(call.callee)) {
-      if (!call.arguments.empty())
+    if (const auto query = layout_query(call.callee)) {
+      const auto& applied = std::get<AstTypeApplyExpr>(ast_.expr(call.callee).kind);
+      if (applied.arguments.size() != 1 || !call.arguments.empty())
+        throw DiagnosticError(DiagnosticKind::Semantic, "core.mem layout query takes one type and no values", expr.span);
+      const auto subject = resolve_type(applied.arguments.front());
+      if (!model_.types.has_plain_layout(subject))
+        throw DiagnosticError(DiagnosticKind::Semantic, "core.mem layout requires plain data or a pointer", expr.span);
+      const auto result = model_.types.usize();
+      if (expected) require_type(result, *expected, expr.span);
+      ExpressionInfo callee{model_.types.function_type({}, result), {}, {}, *query};
+      callee.type_argument = subject;
+      model_.expressions.emplace(call.callee, callee);
+      model_.expressions.emplace(id, ExpressionInfo{result, {}, {}});
+      return result;
+    }
+    if (const auto pointer = pointer_constructor(call.callee)) {
+      const auto [builtin, result] = *pointer;
+      const bool allocate = builtin == BuiltinId::AllocAllocate;
+      if (!unsafe_depth_) throw DiagnosticError(DiagnosticKind::Semantic,
+          allocate ? "alloc.allocate requires unsafe" : "core.ptr requires unsafe", expr.span);
+      std::vector<TypeId> parameters;
+      if (allocate) {
+        if (call.arguments.size() > 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
+          throw DiagnosticError(DiagnosticKind::Semantic, "alloc.allocate[T]() accepts an optional element count", expr.span);
+        if (!call.arguments.empty()) {
+          const auto count = call.arguments.front();
+          const auto length = known_type(count).value_or(literal_context(count));
+          if (!model_.types.is_integer(length))
+            throw DiagnosticError(DiagnosticKind::Semantic, "allocation count must be an integer", expr.span);
+          expression(count, length);
+          if (const auto n = constant_integer(count); n &&
+              (taipan_integer_negative(n->bits, model_.types.integer_width(n->type), model_.types.integer_signed(n->type))
+                || n->bits > INT64_MAX))
+            throw DiagnosticError(DiagnosticKind::Semantic, "allocation count is out of range", expr.span);
+          parameters.push_back(length);
+        }
+        check_runtime_symbols(expr.span);
+      } else if (!call.arguments.empty())
+        throw DiagnosticError(DiagnosticKind::Semantic, "core.ptr.null[T]() takes no arguments", expr.span);
+      if (expected) require_type(result, *expected, expr.span);
+      model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type(parameters, result), {}, {}, builtin});
+      model_.expressions.emplace(id, ExpressionInfo{result, {}, {}});
+      return result;
+    }
+    if (const auto storage = storage_constructor(call.callee)) {
+      std::vector<TypeId> parameters;
+      auto builtin = BuiltinId::VecCreate;
+      if (model_.types.is_box(*storage)) {
+        if (call.arguments.size() != 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
+          throw DiagnosticError(DiagnosticKind::Semantic, "Box[T](value) requires one positional argument", expr.span);
+        builtin = BuiltinId::BoxCreate;
+        parameters.push_back(model_.types.get(*storage).parameters.front());
+        expression(call.arguments.front(), parameters.front());
+      } else if (!call.arguments.empty())
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec[T]() takes no arguments", expr.span);
       check_runtime_symbols(expr.span);
-      if (expected) require_type(*vec, *expected, expr.span);
-      model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type({}, *vec), {}, {}, BuiltinId::VecCreate});
-      model_.expressions.emplace(id, ExpressionInfo{*vec, {}, {}});
-      return *vec;
+      if (expected) require_type(*storage, *expected, expr.span);
+      model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type(parameters, *storage), {}, {}, builtin});
+      model_.expressions.emplace(id, ExpressionInfo{*storage, {}, {}});
+      return *storage;
     }
     if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(call.callee).kind)) {
       const auto owner = known_type(member->object);
@@ -589,7 +686,18 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         BuiltinId builtin;
         std::vector<TypeId> parameters{*owner};
         const bool vec = model_.types.is_vec(*owner);
-        if (vec) {
+        const bool box = model_.types.is_box(*owner);
+        if (box) {
+          const auto element = model_.types.get(*owner).parameters.front();
+          if (member->name == "get") {
+            builtin = BuiltinId::BoxGet;
+            type = element;
+          } else if (member->name == "set") {
+            builtin = BuiltinId::BoxSet;
+            parameters.push_back(element);
+            type = model_.types.void_type();
+          } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Box method: " + member->name, expr.span);
+        } else if (vec) {
           const auto element = model_.types.get(*owner).parameters.front();
           if (member->name == "append") {
             builtin = BuiltinId::VecAppend;
@@ -606,10 +714,11 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         } else if (member->name == "length") {
           builtin = BuiltinId::BufferLength; type = model_.types.i64();
         } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Buffer method: " + member->name, expr.span);
+        const std::string storage = box ? "Box" : vec ? "Vec" : "Buffer";
         if (call.arguments.size() + 1 != parameters.size())
-          throw DiagnosticError(DiagnosticKind::Semantic, vec ? "incorrect Vec method argument count" : "incorrect Buffer method argument count", expr.span);
+          throw DiagnosticError(DiagnosticKind::Semantic, "incorrect " + storage + " method argument count", expr.span);
         for (const auto& name : call.argument_names)
-          if (!name.empty()) throw DiagnosticError(DiagnosticKind::Semantic, vec ? "Vec methods require positional arguments" : "Buffer methods require positional arguments", expr.span);
+          if (!name.empty()) throw DiagnosticError(DiagnosticKind::Semantic, storage + " methods require positional arguments", expr.span);
         check_runtime_symbols(expr.span);
         expression(member->object, parameters[0]);
         for (std::size_t i = 0; i < call.arguments.size(); ++i) expression(call.arguments[i], parameters[i + 1]);

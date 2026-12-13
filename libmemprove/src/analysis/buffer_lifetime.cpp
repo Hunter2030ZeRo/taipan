@@ -212,6 +212,7 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
             const auto* construct = std::get_if<TirConstruct>(&kind);
             const auto* builtin = std::get_if<TirBuiltinCall>(&kind);
             if ((builtin && builtin->builtin == BuiltinId::BufferCreate && value.type == types.buffer())
+                || (builtin && builtin->builtin == BuiltinId::BoxCreate && types.is_box(value.type))
                 || acquires_vector(types, value)
                 || (construct && types.get(value.type).resource)) {
                 events.push_back({Kind::Acquire, {target}});

@@ -106,7 +106,7 @@ logical storage object as dead, idle, shared-read or exclusive-write. The
 machine-checked transition and trace theorems establish that writes and releases
 require idle storage, and obtaining another read permission preserves its
 logical storage count. The reader count is a symbolic proof fact, not a
-generated runtime reference count. Buffer mutation now uses the generated
+generated runtime reference count. Box, Vec and Buffer mutation use the generated
 `permission_rules.hpp` table to authorize a write exactly when the inferred
 target is not read-only and no other live overlapping carrier exists.
 `write_permission_sound` proves that accepted facts admit an exclusive write
@@ -115,9 +115,25 @@ unrestricted, non-overlapping access is accepted. The existing C++ inference of
 may-alias relations and liveness (including CFG merges and call arguments) is
 still trusted. This is authorization from inferred facts, not a proof of those
 facts or of general ownership and release. `hiss explain` reports the number
-of checked Buffer write operands, including inferred mutable call arguments.
+of checked Box, Vec and Buffer write operands, including inferred mutable call arguments.
 The storage-count lemma is an abstract cost property, not a proof of optimal
 native allocation or zero-copy code generation.
+
+## Managed boxes and raw memory
+
+The [allocation example](../examples/allocation.tp) uses two independent lifetimes.
+A `Box[T]` is a managed storage leaf. Its constructor creates a fresh identity,
+`get` reads the payload by value and `set` requests exclusive access. An alias
+marker preserves read-only Box bindings through aggregate projections and
+borrowed returns. The existing physical release planner chooses direct, skipped
+or guarded cleanup. The Box payload is plain data and needs no recursive drop.
+
+A manual allocation produces a raw pointer outside that release plan.
+Pointer origin summaries propagate offsets, writes by `copy` and `fill`,
+and deallocation through calls. They reject known local storage at a deallocation
+site. These checks do not prove bounds, allocation provenance, exact-once free
+or absence of use after free for unsafe code. No new Lean theorem covers the
+allocator or the LLVM implementation.
 
 ## Buffer bounds certificates
 

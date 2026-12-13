@@ -194,8 +194,8 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
       continue;
     }
     if (facts.buffer_writes_checked)
-      report << function.name << ": Buffer write permissions checked: " << facts.buffer_writes_checked << '\n';
-    report << function.name << ": scalar/aggregate values and inferred Buffer/str/Slice lifetimes; "
+      report << function.name << ": Box/Vec/Buffer write permissions checked: " << facts.buffer_writes_checked << '\n';
+    report << function.name << ": scalar/aggregate values and inferred Box/Vec/Buffer/str/Slice lifetimes; "
            << (facts.effects.may_allocate ? "runtime allocation possible\n"
                                           : "heap allocations: 0\n");
     if (const auto& certificate = plan.functions[i].managed_identity) {

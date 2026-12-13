@@ -38,6 +38,13 @@ std::optional<TypeId> Semantic::builtin_type(BuiltinId builtin, std::string_view
     if (is_statistic(builtin)) return model_.types.f64();
     if (const auto* math = math_function(builtin)) return math->return_type(model_.types);
     switch (builtin) {
+    case BuiltinId::PtrIsNull: case BuiltinId::PtrEqual: return model_.types.boolean();
+    case BuiltinId::PtrOffset:
+        if (call.arguments.empty()) return {};
+        return known_type(call.arguments.front());
+    case BuiltinId::MemSizeOf: case BuiltinId::MemAlignOf: return model_.types.usize();
+    case BuiltinId::AllocDeallocate:
+    case BuiltinId::MemCopy: case BuiltinId::MemFill: return model_.types.void_type();
     case BuiltinId::TaskReadByte: return model_.types.i32();
     case BuiltinId::TaskYield:
     case BuiltinId::TaskWaitReadable: case BuiltinId::TaskWaitWritable: case BuiltinId::TaskWriteByte:
@@ -89,9 +96,65 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         if (model_.types.is_integer(type)) validate_integer_constant(id);
         return type;
     };
+    if (builtin == BuiltinId::AllocAllocate) fail("alloc.allocate requires an explicit element type via allocate[T]()");
+    if (builtin == BuiltinId::AllocDeallocate) {
+        if (!unsafe_depth_) fail("alloc.deallocate requires unsafe");
+        count(1, 1, "alloc.deallocate expects one pointer");
+        const auto pointer = expression(call.arguments.front());
+        const auto& type = model_.types.get(pointer);
+        if (type.kind != TypeKind::Pointer || !model_.types.is_plain_data(type.parameters.front()))
+            fail("alloc.deallocate requires a pointer to plain data");
+        check_runtime_symbols(expr.span);
+        return finish(model_.types.void_type(), {pointer}, builtin);
+    }
+    if (builtin == BuiltinId::PtrNull) fail("core.ptr.null requires an explicit pointee type via null[T]()");
+    if (builtin == BuiltinId::PtrIsNull || builtin == BuiltinId::PtrEqual || builtin == BuiltinId::PtrOffset) {
+        if (!unsafe_depth_) fail("core.ptr requires unsafe");
+        if (builtin == BuiltinId::PtrIsNull) count(1, 1, "core.ptr.is_null expects one pointer");
+        if (builtin == BuiltinId::PtrEqual) count(2, 2, "core.ptr.equal expects two pointers of the same type");
+        if (builtin == BuiltinId::PtrOffset) count(2, 2, "core.ptr.offset expects a pointer and an integer element count");
+        const auto pointer = source_type(call.arguments[0]);
+        if (model_.types.get(pointer).kind != TypeKind::Pointer) fail("core.ptr expects a pointer argument");
+        expression(call.arguments[0], pointer);
+        if (builtin == BuiltinId::PtrIsNull) return finish(model_.types.boolean(), {pointer}, builtin);
+        if (builtin == BuiltinId::PtrEqual) {
+            expression(call.arguments[1], pointer);
+            return finish(model_.types.boolean(), {pointer, pointer}, builtin);
+        }
+        const auto target = model_.types.get(pointer).parameters.front();
+        if (model_.types.get(target).kind == TypeKind::Opaque) fail("core.ptr.offset requires a sized pointee");
+        const auto index = source_type(call.arguments[1]);
+        if (!model_.types.is_integer(index)) fail("core.ptr.offset requires an integer element count");
+        expression(call.arguments[1], index);
+        return finish(pointer, {pointer, index}, builtin);
+    }
     if (const auto* fn = hosted_function(builtin)) {
         const auto parameters = hosted_arguments(*fn, call, expr.span);
         return finish(hosted_type(*fn, expr.span), parameters, builtin);
+    }
+    if (builtin == BuiltinId::MemSizeOf || builtin == BuiltinId::MemAlignOf)
+        fail("core.mem layout query requires a type argument");
+    if (builtin == BuiltinId::MemCopy || builtin == BuiltinId::MemFill) {
+        if (!unsafe_depth_) fail("core.mem copy and fill require unsafe");
+        count(3, 3, "core.mem copy and fill take three arguments");
+        const auto destination = expression(call.arguments[0]);
+        if (model_.types.get(destination).kind != TypeKind::Pointer) fail("core.mem destination must be a pointer");
+        const auto element = model_.types.get(destination).parameters.front();
+        const bool fill = builtin == BuiltinId::MemFill;
+        if (fill && element != model_.types.u8()) fail("core.mem.fill requires a u8* destination");
+        if (!fill && !model_.types.is_plain_data(element)) fail("core.mem.copy requires pointers to plain data");
+        const auto source = fill ? model_.types.u8() : destination;
+        expression(call.arguments[1], source);
+        const auto length = source_type(call.arguments[2]);
+        if (!model_.types.is_integer(length)) fail("core.mem count must be an integer");
+        expression(call.arguments[2], length);
+        if (const auto n = constant_integer(call.arguments[2]); n &&
+            (taipan_integer_negative(n->bits, model_.types.integer_width(n->type), model_.types.integer_signed(n->type))
+             || n->bits > INT64_MAX)) fail("core.mem count is out of range");
+        check_runtime_symbols(expr.span);
+        narrowed_.clear();
+        constant_initializers_.clear();
+        return finish(model_.types.void_type(), {destination, source, length}, builtin);
     }
     if (const auto* math = math_function(builtin)) {
         const bool isclose = builtin == BuiltinId::MathIsclose;
@@ -298,7 +361,7 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         const auto argument = call.arguments.front();
         const auto type = sequence_type(argument, model_.types.i64());
         const auto kind = model_.types.get(type).kind;
-        if (kind != TypeKind::Array && kind != TypeKind::Slice && !model_.types.is_storage(type)
+        if (kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer && kind != TypeKind::Vec
             && type != model_.types.string() && type != model_.types.string_literal()) fail("len requires str, Array, Slice, Buffer or Vec");
         const auto source = type == model_.types.string_literal() ? model_.types.string() : type;
         expression(argument, source);

@@ -1,0 +1,17 @@
+from alloc import Box, allocate, deallocate
+from core import mem, ptr
+
+def main() -> None:
+    box: Box[i32] = Box[i32](42)
+    saved: i32 = box.get()
+    box.set(7)
+    print(saved)
+    print(box.get())
+
+    unsafe:
+        data: i32* = allocate[i32](2)
+        *data = box.get()
+        next: i32* = ptr.offset(data, 1)
+        mem.copy(next, data, 1)
+        print(*next)
+        deallocate(data)

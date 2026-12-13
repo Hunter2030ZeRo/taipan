@@ -7,7 +7,7 @@ namespace {
 struct Origin { std::size_t root, depth{}; auto operator<=>(const Origin&) const = default; };
 using Origins = std::set<Origin>;
 struct Stored { Origin target, source; auto operator<=>(const Stored&) const = default; };
-struct PointerSummary { Origins returned, written; std::set<Stored> stored; bool operator==(const PointerSummary&) const = default; };
+struct PointerSummary { Origins returned, written, deallocated; std::set<Stored> stored; bool operator==(const PointerSummary&) const = default; };
 bool merge(Origins& target, const Origins& source) {
     const auto before = target.size(); target.insert(source.begin(), source.end()); return before != target.size();
 }
@@ -54,6 +54,13 @@ void analyze_pointers(const Tir& tir, Analysis& analysis) {
                     else summary.written.insert({origin.root - pc, origin.depth});
                 }
             };
+            auto deallocate = [&](const Origins& roots, Span span) {
+                for (const auto origin : roots) {
+                    if (origin.root < pc)
+                        throw DiagnosticError(DiagnosticKind::Semantic, "cannot deallocate function-local storage", span);
+                    summary.deallocated.insert({origin.root - pc, origin.depth});
+                }
+            };
             auto follow = [&](Origins roots, std::size_t depth) {
                 for (std::size_t i = 0; i < depth; ++i) {
                     Origins next;
@@ -94,11 +101,17 @@ void analyze_pointers(const Tir& tir, Analysis& analysis) {
                         else if (const auto* read = std::get_if<TirRead>(&value.kind); read && pointer(value.type)) roots = places[read->place.value];
                         else if (const auto* load = std::get_if<TirLoad>(&value.kind); load && pointer(value.type)) {
                             roots = follow(values[load->pointer.value], 1);
+                        } else if (const auto* builtin = std::get_if<TirBuiltinCall>(&value.kind)) {
+                            auto first = [&]() -> const Origins& { return values.at(builtin->arguments.at(0).value); };
+                            if (builtin->builtin == BuiltinId::PtrOffset) roots = first();
+                            if (builtin->builtin == BuiltinId::MemCopy || builtin->builtin == BuiltinId::MemFill) write(first());
+                            if (builtin->builtin == BuiltinId::AllocDeallocate) deallocate(first(), value.span);
                         } else if (const auto* call = std::get_if<TirCall>(&value.kind)) {
                             const auto& callee = summaries.at(call->function.value);
                             auto argument = [&](Origin path) { return follow(values.at(call->arguments.at(path.root).value), path.depth); };
                             for (const auto path : callee.returned) merge(roots, argument(path));
                             for (const auto path : callee.written) write(argument(path));
+                            for (const auto path : callee.deallocated) deallocate(argument(path), value.span);
                             for (const auto& edge : callee.stored) store_origins(argument(edge.target), argument(edge.source), value.span, local_changed);
                         }
                         if (pointer(value.type)) local_changed |= merge(values[id.value], roots);

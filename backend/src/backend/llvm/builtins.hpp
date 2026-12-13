@@ -138,6 +138,13 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         return types.integer_signed(source) ? builder.CreateSExtOrTrunc(operand, builder.getInt64Ty())
                                            : builder.CreateZExtOrTrunc(operand, builder.getInt64Ty());
     };
+    if (builtin == BuiltinId::PtrNull) return llvm::ConstantPointerNull::get(builder.getPtrTy());
+    if (builtin == BuiltinId::PtrIsNull) return builder.CreateIsNull(argument(0));
+    if (builtin == BuiltinId::PtrEqual) return builder.CreateICmpEQ(argument(0), argument(1));
+    if (builtin == BuiltinId::PtrOffset) {
+        const auto target = types.get(argument_type(0)).parameters.front();
+        return builder.CreateGEP(type(target), argument(0), integer64(argument(1), argument_type(1)));
+    }
     auto vec_length = [&](llvm::Value* handle) {
         const auto callee = module.getOrInsertFunction("__taipan_vec_length",
             llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
@@ -229,6 +236,24 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         builder.SetInsertPoint(success);
     };
     switch (builtin) {
+    case BuiltinId::MemSizeOf: case BuiltinId::MemAlignOf: {
+        const auto& layout = module.getDataLayout();
+        auto* subject = type(*call.type_argument);
+        return builder.getInt64(builtin == BuiltinId::MemSizeOf ? layout.getTypeAllocSize(subject).getFixedValue()
+                                                               : layout.getABITypeAlign(subject).value());
+    }
+    case BuiltinId::MemCopy: case BuiltinId::MemFill: {
+        auto* count = integer64(argument(2), argument_type(2));
+        const auto element = types.get(argument_type(0)).parameters.front();
+        const auto stride = module.getDataLayout().getTypeAllocSize(type(element)).getFixedValue();
+        // Sign extension followed by this unsigned comparison rejects negative
+        // counts as well as byte lengths outside the addressable object range.
+        fail_if(builder.CreateICmpUGT(count, builder.getInt64(INT64_MAX / (stride ? stride : 1))), false);
+        auto* bytes = builder.CreateMul(count, builder.getInt64(stride));
+        if (builtin == BuiltinId::MemFill)
+            return builder.CreateMemSet(argument(0), argument(1), bytes, llvm::MaybeAlign());
+        return builder.CreateMemMove(argument(0), llvm::MaybeAlign(), argument(1), llvm::MaybeAlign(), bytes);
+    }
     case BuiltinId::TaskYield:
     case BuiltinId::TaskWaitReadable: case BuiltinId::TaskWaitWritable:
     case BuiltinId::TaskReadByte: case BuiltinId::TaskWriteByte: {

@@ -21,6 +21,7 @@ enum class SymbolKind {
 
 enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, BufferRead, BufferWrite, BufferLength,
   VecCreate, VecAppend, VecPop, VecRead, VecWrite, VecLength,
+  BoxCreate, BoxGet, BoxSet, AllocAllocate, AllocDeallocate,
   Float32, Float64, IntegerConvert, CharConvert, StringFromChar, Length, StringConcat, StringRepeat, StringIndex, StringSlice,
   StringSplit, StringRSplit, StringSplitLines, StringJoin,
   StringFind, StringRFind, StringCount, StringStartsWith, StringEndsWith,
@@ -29,7 +30,9 @@ enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, Buffe
   StringIsSpace, StringIsLower, StringIsUpper, StringIsTitle, StringIsPrintable,
   TaskYield, TaskWaitReadable, TaskWaitWritable, TaskReadByte, TaskWriteByte,
   Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr, StringConvert, Bin, Oct, Hex,
+  PtrNull, PtrIsNull, PtrEqual, PtrOffset,
   BitsCountOnes, BitsLeadingZeros, BitsTrailingZeros, BitsReverse, BitsSwapBytes, BitsRotateLeft, BitsRotateRight,
+  MemSizeOf, MemAlignOf, MemCopy, MemFill,
   StatsMean, StatsMedian, StatsVariance, StatsPvariance, StatsStdev, StatsPstdev,
   MathSqrt, MathCbrt, MathExp, MathExpm1, MathLog, MathLog2,
   MathLog10, MathLog1p, MathPow, MathFabs, MathHypot, MathCopysign,
@@ -61,10 +64,16 @@ inline constexpr bool is_statistic(BuiltinId op) {
 
 inline bool writes_storage(BuiltinId op) {
   return op == BuiltinId::BufferWrite || op == BuiltinId::VecAppend
-      || op == BuiltinId::VecWrite || op == BuiltinId::VecPop;
+      || op == BuiltinId::VecWrite || op == BuiltinId::VecPop || op == BuiltinId::BoxSet;
 }
 
 inline std::optional<BuiltinId> find_builtin(std::string_view name) {
+  if (name == "alloc::allocate") return BuiltinId::AllocAllocate;
+  if (name == "alloc::deallocate") return BuiltinId::AllocDeallocate;
+  if (name == "core.ptr::null") return BuiltinId::PtrNull;
+  if (name == "core.ptr::is_null") return BuiltinId::PtrIsNull;
+  if (name == "core.ptr::equal") return BuiltinId::PtrEqual;
+  if (name == "core.ptr::offset") return BuiltinId::PtrOffset;
   if (name.starts_with("std.bits::")) return find_bits_builtin(name);
   if (name == "print" || name == "Print")
     return BuiltinId::Print;
@@ -77,6 +86,10 @@ inline std::optional<BuiltinId> find_builtin(std::string_view name) {
   if (name == "std.concurrent::read_byte") return BuiltinId::TaskReadByte;
   if (name == "std.concurrent::write_byte") return BuiltinId::TaskWriteByte;
   if (name.starts_with("std.")) return find_hosted_builtin(name);
+  if (name == "core.mem::size_of") return BuiltinId::MemSizeOf;
+  if (name == "core.mem::align_of") return BuiltinId::MemAlignOf;
+  if (name == "core.mem::copy") return BuiltinId::MemCopy;
+  if (name == "core.mem::fill") return BuiltinId::MemFill;
   if (name == "range") return BuiltinId::Range;
   if (name == "Buffer") return BuiltinId::BufferCreate;
   if (name == "f32") return BuiltinId::Float32;

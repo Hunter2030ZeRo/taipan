@@ -458,7 +458,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         if (callee.constructor)
           kind = TirConstruct{std::move(arguments), semantics.constructors.at(id).fields};
         else if (callee.builtin)
-          kind = TirBuiltinCall{*callee.builtin, std::move(arguments)};
+          kind = TirBuiltinCall{*callee.builtin, std::move(arguments), callee.type_argument};
         else
           kind = TirCall{callee.function.value(), std::move(arguments)};
         if (const auto target = semantics.receiver_writes.find(id); target != semantics.receiver_writes.end()) {

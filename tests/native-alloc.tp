@@ -1,0 +1,92 @@
+from std.concurrent import Task, Executor
+import alloc as heap
+from alloc import Box as Cell
+import core
+import core.ptr
+from core import ptr, mem
+from core.mem import size_of as stride
+
+struct Pair:
+    x: i32
+    y: i32
+
+struct Holder:
+    cell: Cell[i32]
+
+struct Box[T]:
+    value: T
+
+def make[T](value: T) -> Cell[T]:
+    return Cell[T](value)
+
+@no_alloc
+def read[T](cell: Cell[T]) -> T:
+    return cell.get()
+
+@no_alloc
+def update(cell: Cell[i32], value: i32) -> None:
+    cell.set(value)
+
+def choose(cell: Cell[i32], keep: bool) -> Cell[i32]:
+    if keep:
+        return cell
+    return Cell[i32](19)
+
+def release(p: i32*) -> None:
+    unsafe:
+        heap.deallocate(p)
+
+def observe(cell: Cell[i32]) -> i32:
+    return cell.get()
+
+def main() -> None:
+    local: Box[i32] = Box[i32](55)
+    cell: heap.Box[i32] = make[i32](local.value)
+    pool: auto = Executor(mode="pool", workers=2)
+    task: auto = Task(observe, cell, executor=pool)
+    assert(task.join() == 55)
+    saved: auto = cell
+    cell = Cell[i32](1)
+    update(cell, 7)
+    assert(read(saved) == 55 and cell.get() == 7)
+    assert(choose(cell, True).get() == 7)
+    assert(choose(cell, False).get() == 19)
+    holder: Holder = Holder(Cell[i32](12))
+    assert(holder.cell.get() == 12)
+    pair: auto = Cell[Pair](Pair(1, 2))
+    pair.set(Pair(3, 4))
+    assert(pair.get().y == 4)
+    nums: auto = Cell[Array[u8, 2]]([4, 5])
+    nums.set([7, 8])
+    assert(nums.get()[0] == 7)
+    flag: auto = Cell[bool](False)
+    flag.set(True)
+    assert(flag.get())
+    for i in range(100):
+        cell = Cell[i32](i32(i))
+        if i == 15:
+            continue
+        if i == 72:
+            break
+    assert(cell.get() == 72)
+    unsafe:
+        p: auto = heap.allocate[i32](usize(4))
+        assert(*p == 0)
+        second: auto = core.ptr.offset(p, 1)
+        *second = 9
+        mem.copy(p, second, 1)
+        assert(*p == 9)
+        assert(ptr.equal(p, core.ptr.offset(second, -1)))
+        release(p)
+        empty: u8* = heap.allocate[u8](0)
+        heap.deallocate(empty)
+        heap.deallocate(ptr.null[i32]())
+        bytes: auto = heap.allocate[u8](stride[i32]())
+        core.mem.fill(bytes, 23, 4)
+        assert(*ptr.offset(bytes, 3) == 23)
+        heap.deallocate(bytes)
+        dummy: auto = heap.allocate[Pair]()
+        *dummy = pair.get()
+        assert((*dummy).x == 3)
+        heap.deallocate(dummy)
+    print("ok")

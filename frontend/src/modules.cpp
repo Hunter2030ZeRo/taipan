@@ -6,8 +6,11 @@
 #include "concurrent.hpp"
 #include "time.hpp"
 #include "math.hpp"
+#include "mem.hpp"
 #include "statistics.hpp"
+#include "ptr.hpp"
 #include "bits.hpp"
+#include "alloc.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -172,8 +175,13 @@ void bind_import(Namespace& space, const std::string& name, Binding value, Span 
         if (value.space->virtual_space || previous.space->virtual_space) {
             auto target = previous.space->virtual_space ? value.space : previous.space;
             auto source = previous.space->virtual_space ? previous.space : value.space;
-            if (target->sealed)
-                throw DiagnosticError(DiagnosticKind::Semantic, "cannot extend standard module: " + target->label, span);
+            if (target->sealed) {
+                for (const auto& [child, binding] : source->members) {
+                    const auto member = target->members.find(child);
+                    if (!binding.space || member == target->members.end() || member->second.space != binding.space)
+                        throw DiagnosticError(DiagnosticKind::Semantic, "cannot extend standard module: " + target->label, span);
+                }
+            }
             for (const auto& [child, binding] : source->members) bind_import(*target, child, binding, span);
             previous.space = std::move(target);
             return;
@@ -193,11 +201,27 @@ struct Composer {
     std::map<std::string, std::shared_ptr<Namespace>> standard_spaces{};
 
     std::shared_ptr<Namespace> imported_space(const AstModuleImport& item, const Unit& current) {
+        if (item.module == "core") {
+            auto& space = standard_spaces[item.module];
+            if (!space) {
+                space = std::make_shared<Namespace>(Namespace{item.module, false, {}, true});
+                for (const auto child : {ptr::module, mem::module}) {
+                    auto nested = item;
+                    nested.module = child;
+                    const auto name = std::string(child.substr(child.find('.') + 1));
+                    space->members.emplace(name, Binding{{}, imported_space(nested, current), {}});
+                }
+            }
+            return space;
+        }
         std::span<const ModuleExport> exports;
+        if (item.module == alloc::module) exports = alloc::exports;
+        if (item.module == ptr::module) exports = ptr::exports;
         if (item.module == bits::module) exports = bits::exports;
         if (item.module == concurrent::module) exports = concurrent::exports;
         if (item.module == "std.timer")
             throw DiagnosticError(DiagnosticKind::Semantic, "use std.time instead of std.timer", item.span);
+        if (item.module == mem::module) exports = mem::exports;
         if (item.module == math::module) exports = math::exports;
         if (item.module == statistics::module) exports = statistics::exports;
         const auto hosted = hosted_module(item.module);

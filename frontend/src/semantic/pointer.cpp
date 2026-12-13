@@ -91,7 +91,10 @@ void Semantic::pointer_access() {
                     std::vector<Origins> arguments;
                     if (callee.receiver_call) arguments.push_back(expression(std::get<AstMemberExpr>(ast_.expr(call->callee).kind).object));
                     for (const auto argument : call->arguments) arguments.push_back(expression(argument));
+                    if (callee.builtin == BuiltinId::PtrOffset) return arguments.at(0);
                     Origins result;
+                    if (callee.builtin == BuiltinId::MemCopy || callee.builtin == BuiltinId::MemFill)
+                        write(arguments.at(0));
                     if (callee.function) {
                         auto argument = [&](Path path) { return follow(arguments[path.parameter], path.depth); };
                         for (const auto& path : writes[callee.function->value]) write(argument(path));

@@ -40,6 +40,16 @@ imports, relative imports (`from .geometry ...`), automatic package initializers
 and package installation/resolution are deferred. Folder paths currently provide
 namespaces for `.tp` files, rather than a package runtime.
 
+## Core and allocation
+
+Import `core`, `core.ptr` or `core.mem` directly, or use `from core import ptr, mem`.
+[`core.ptr`](../std/ptr.hpp) provides unsafe typed pointer operations.
+[`core.mem`](../std/mem.hpp) provides target layout queries and unsafe memory operations.
+These modules require no allocator. [`alloc`](../std/alloc.hpp) uses the hosted allocator.
+`from alloc import Box` brings the managed type into scope. An alias such as
+`from alloc import Box as Cell` leaves the name `Box` available to user code.
+See the [memory contracts](specification.md#core-alloc) and [example](../examples/allocation.tp).
+
 ## Standard modules
 
 [`std.concurrent`](../std/concurrent.hpp) exports `Task`, `Executor`, yield and I/O helpers.

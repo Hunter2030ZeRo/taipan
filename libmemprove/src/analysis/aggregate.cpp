@@ -82,6 +82,9 @@ struct AliasFlow {
     // One synthetic reader per Task site, after all ordinary carriers.
     // It can overlap several leaves without making them aliases of each other.
     std::map<std::size_t, std::size_t> readers;
+    // A read-only binding stays read-only across projections and borrowed
+    // call results. A fresh assignment severs the link to this marker.
+    std::optional<std::size_t> readonly_box;
     std::vector<Aliases> incoming;
 };
 void fresh(Aliases& state, std::size_t destination) {
@@ -111,8 +114,14 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
         return result;
     };
     if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
-        for (const auto& [path, kind] : shapes.get(function.places[assign->place.value].type)) { (void)kind;
-            reference(state, *carrier(flow, false, assign->place.value, path), source(assign->value, path));
+        const auto* read = std::get_if<TirRead>(&function.values[assign->value.value].kind);
+        for (const auto& [path, kind] : shapes.get(function.places[assign->place.value].type)) {
+            const auto target = *carrier(flow, false, assign->place.value, path);
+            reference(state, target, source(assign->value, path));
+            if (read && read->place != assign->place && tir.types.is_box(kind)) {
+                state[target].insert(*flow.readonly_box);
+                state[*flow.readonly_box].insert(target);
+            }
         }
         return;
     }
@@ -170,6 +179,8 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
             if (const auto found = carrier(flow, false, read->place.value, path)) roots.push_back(*found);
         } else if (const auto* slice = std::get_if<TirSlice>(&value.kind))
             roots = source(slice->object, {});
+        else if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && op->builtin == BuiltinId::PtrOffset)
+            roots = source(op->arguments.front(), {});
         else if (const auto* projection = std::get_if<TirField>(&value.kind))
             roots = source(projection->object, tir.types.get(function.values[projection->object.value].type).resource ? Path{} : prepend(projection->index, path));
         else if (const auto* update = std::get_if<TirUpdateField>(&value.kind))
@@ -203,7 +214,10 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
             if (std::ranges::any_of(summary.accesses, [](const Demand& paths) { return !paths.empty(); }))
                 result.readers.emplace(i, result.ids.size() + result.readers.size());
         }
-    Aliases empty(result.ids.size() + result.readers.size());
+    for (const auto& place : function.places)
+        for (const auto& [path, kind] : shapes.get(place.type))
+            if (tir.types.is_box(kind)) result.readonly_box = result.ids.size() + result.readers.size();
+    Aliases empty(result.ids.size() + result.readers.size() + result.readonly_box.has_value());
     for (std::size_t i = 0; i < empty.size(); ++i) empty[i].insert(i);
     result.incoming.resize(function.blocks.size(), empty);
     std::vector<Aliases> outgoing(function.blocks.size(), empty);
@@ -279,6 +293,10 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                     data = state.values[read->place.value];
                     if (tir.types.get(value.type).kind == TypeKind::Pointer) owners = state.owners[read->place.value];
                     else for (const auto& [path, kind] : shapes.get(value.type)) { (void)kind; owners[path].insert({read->place.value, path}); }
+                } else if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && op->builtin == BuiltinId::PtrOffset) {
+                    const auto base = op->arguments.front().value;
+                    data = result.values[base];
+                    owners = result.owners[base];
                 } else if (const auto* view = std::get_if<TirSlice>(&value.kind)) {
                     data = result.values[view->object.value];
                     owners = result.owners[view->object.value];
@@ -376,7 +394,10 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
 using Targets = std::vector<std::pair<ValueId, Path>>;
 Targets writes(const TirFunction& function, const TirValue& value, const std::vector<Summary>& summaries) {
     Targets result;
-    if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call && writes_storage(call->builtin)) result.push_back({call->arguments.at(0), {}});
+    if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call &&
+        (writes_storage(call->builtin) || call->builtin == BuiltinId::MemCopy || call->builtin == BuiltinId::MemFill
+            || call->builtin == BuiltinId::AllocDeallocate))
+        result.push_back({call->arguments.at(0), {}});
     if (const auto* call = std::get_if<TirCall>(&value.kind))
         for (std::size_t i = 0; i < call->arguments.size(); ++i)
             for (const auto& path : summaries.at(call->function.value).writes[i]) result.push_back({call->arguments[i], path});
@@ -695,9 +716,12 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                 finish_readers(function.blocks[block.value], i, next, alias, relations);
                 auto mutate = [&](ValueId target, const Path& path, Span span) {
                     const auto target_id = carrier(alias, true, target.value, path);
+                    if (target_id && alias.readonly_box && relations[*target_id].contains(*alias.readonly_box))
+                        throw DiagnosticError(DiagnosticKind::Semantic, "cannot mutate a read-only Box binding", span);
                     if (target_id && !alias.readers.empty()) {
                         const auto& links = relations[*target_id];
-                        const bool captured = links.lower_bound(alias.ids.size()) != links.end();
+                        const auto reader = links.lower_bound(alias.ids.size());
+                        const bool captured = reader != links.end() && *reader < alias.ids.size() + alias.readers.size();
                         if (!permission_rules::writes[false][captured])
                             throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live Task capture", span);
                     }
