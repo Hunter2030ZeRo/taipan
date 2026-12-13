@@ -94,6 +94,48 @@ def update(lock: RwLock[i32], flag: bool) -> i32:
     require(exits == 3, "expected two write exits and one read exit");
 }
 
+void check_managed_locks() {
+    using namespace taipan;
+    const auto front = analyze_source(R"(from std.sync import RwLock
+def test() -> u32:
+    data: auto = Buffer(1)
+    lock: auto = RwLock[Buffer](data)
+    with lock.write() as buf:
+        buf.write(0, 7)
+    with lock.read() as buf:
+        return buf.read(0)
+)");
+    const auto tir = lower_tir(front.ast, front.semantics);
+    const auto plan = plan_memory(tir, analyze_memory(tir));
+    const auto& memory = plan.functions.front();
+    require(memory.managed_identity && memory.buffer_lifetime &&
+        verify_managed_identities(tir, plan) && verify_buffer_lifetimes(tir, plan),
+        "managed lock ownership not certified");
+    const auto& transfers = memory.managed_identity->lock_transfers;
+    require(transfers.size() == 3, "expected one move and two borrow ends");
+    unsigned releases = 0;
+    for (const auto& block : memory.buffer_lifetime->drops) for (const auto& drop : block) {
+        require(drop.action != BufferRelease::Guarded, "unexpected dynamic check in straight-line lock lifetime");
+        releases += drop.action == BufferRelease::Direct;
+    }
+    require(releases == 1, "payload must be destroyed only by the last lock owner");
+    for (const auto& [site, aliases] : transfers) {
+        require(aliases.size() == 2, "expected only the original value and binding to remain active");
+        auto broken = plan;
+        auto forged = std::make_shared<managed::Certificate>(*memory.managed_identity);
+        forged->lock_transfers.at(site).pop_back();
+        broken.functions.front().managed_identity = forged;
+        require(!verify_managed_identities(tir, broken), "missing transfer alias accepted");
+        require(!verify_buffer_lifetimes(tir, broken), "physical replay retained a moved allocation");
+    }
+    auto broken = tir;
+    auto& last = broken.functions.front().values.at(transfers.rbegin()->first);
+    std::get<TirBuiltinCall>(last.kind).arguments.pop_back();
+    try { check_lock_lifetimes(broken); }
+    catch (const DiagnosticError&) { return; }
+    throw std::runtime_error("managed unlock without original borrow accepted");
+}
+
 void check_task_frame_lifetimes() {
     using namespace taipan;
     const auto front = analyze_source(R"(from std.concurrent import Task, Executor
@@ -376,6 +418,7 @@ int main() {
         check_task_borrows();
         check_task_frame_lifetimes();
         check_lock_scopes();
+        check_managed_locks();
         check_explicit_joins();
         // Enumerate small carrier sequences independently of the guard code.
         // Exactly one release is expected for any nonempty active group only

@@ -1,4 +1,5 @@
 #include "analysis/memory.hpp"
+#include "operands.hpp"
 #include "taipan/support/diagnostic.hpp"
 
 #include <algorithm>
@@ -35,8 +36,71 @@ bool interrupts(const TirValue& value) {
         || std::holds_alternative<TirExecutorCreate>(value.kind);
 }
 
+[[noreturn]] void escape(Span span) {
+    throw DiagnosticError(DiagnosticKind::Semantic,
+        "a protected resource cannot escape its with block or be stored in another binding", span);
+}
+
+// A managed payload has two kinds of carriers: the acquisition itself and
+// direct reads of its binding. Disallow forwarding either to a new carrier.
+// Pre-index reads so a use after unlock is caught even on a different edge.
+struct Borrows {
+    std::vector<std::optional<ValueId>> places, values;
+
+    Borrows(const TypeStore& types, const TirFunction& f)
+        : places(f.places.size()), values(f.values.size()) {
+        for (const auto& block : f.blocks) for (const auto& instruction : block.instructions) {
+            const auto* init = std::get_if<TirAssign>(&instruction);
+            if (!init) continue;
+            const auto& source = f.values.at(init->value.value);
+            const auto* op = std::get_if<TirBuiltinCall>(&source.kind);
+            if (op && (op->builtin == BuiltinId::SyncRead || op->builtin == BuiltinId::SyncWrite)
+                    && types.is_storage(source.type)) {
+                require(!places.at(init->place.value) && !values.at(init->value.value)
+                    && !f.places.at(init->place.value).parameter, init->span);
+                places[init->place.value] = values[init->value.value] = init->value;
+            }
+        }
+        for (std::size_t i = 0; i < f.values.size(); ++i)
+            if (const auto* read = std::get_if<TirRead>(&f.values[i].kind))
+                values[i] = places.at(read->place.value);
+    }
+
+    bool uses_payload(const TirValue& value, const State& held) const {
+        bool used = false;
+        analysis_detail::reads(value.kind, [&](ValueId id) {
+            if (const auto site = values.at(id.value)) {
+                if (!held || held->site != *site) escape(value.span);
+                used = true;
+            }
+            return true;
+        }, [&](PlaceId place) {
+            if (const auto site = places.at(place.value))
+                if (!held || held->site != *site || !std::holds_alternative<TirRead>(value.kind))
+                    escape(value.span);
+            return true;
+        });
+        return used;
+    }
+};
+
+// Vec reads detach nested values, pop transfers an element, and insertion
+// copies its argument. None of these operations exports the owner handle.
+bool scoped_operation(BuiltinId op) {
+    switch (op) {
+    case BuiltinId::BufferRead: case BuiltinId::BufferWrite: case BuiltinId::BufferLength:
+    case BuiltinId::VecRead: case BuiltinId::VecWrite: case BuiltinId::VecAppend:
+    case BuiltinId::VecPop: case BuiltinId::VecLength: case BuiltinId::StringJoin:
+    case BuiltinId::BoxGet: case BuiltinId::BoxSet: case BuiltinId::SyncUnlock:
+    case BuiltinId::Sum: case BuiltinId::All: case BuiltinId::Any: case BuiltinId::Min:
+    case BuiltinId::Max: case BuiltinId::BoolConvert: return true;
+    default: return is_statistic(op);
+    }
+}
+
 void check_function(const Tir& tir, const TirFunction& f, const std::vector<bool>& interrupted) {
     const auto cfg = analyze_control_flow(f);
+    const Borrows borrowed(tir.types, f);
     std::vector<State> incoming(f.blocks.size());
     std::vector<bool> reached(f.blocks.size());
     std::deque<BlockId> queue{f.entry};
@@ -52,24 +116,54 @@ void check_function(const Tir& tir, const TirFunction& f, const std::vector<bool
                 const auto& point = source.cleanups[cleanup++];
                 if (held) {
                     require(std::ranges::find(point.values, held->owner) == point.values.end());
+                    if (borrowed.values[held->site.value]) {
+                        require(std::ranges::find(point.values, held->site) == point.values.end());
+                        require(std::ranges::find(point.places, held->binding) == point.places.end());
+                    }
                     require(point.tasks.empty() && point.executors.empty());
                 }
             }
             if (i == source.instructions.size()) break;
             const auto& instruction = source.instructions[i];
             if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                if (borrowed.places.at(assign->place.value) && (!held || assign->value != held->site))
+                    throw DiagnosticError(DiagnosticKind::Semantic, "cannot rebind a protected resource", assign->span);
+                if (borrowed.values.at(assign->value.value)
+                    && (!held || assign->value != held->site || assign->place != held->binding))
+                    escape(assign->span);
                 if (held && !held->write && assign->place == held->binding && assign->value != held->site)
                     throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", assign->span);
+                continue;
+            }
+            if (const auto* store = std::get_if<TirStore>(&instruction)) {
+                if (borrowed.values.at(store->pointer.value) || borrowed.values.at(store->value.value))
+                    escape(store->span);
                 continue;
             }
             const auto* id = std::get_if<ValueId>(&instruction);
             if (!id) continue;
             const auto& value = f.values.at(id->value);
             const auto* call = std::get_if<TirCall>(&value.kind);
+            const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+            if (borrowed.uses_payload(value, held)) {
+                bool mutates = false;
+                if (call) {
+                    const auto& callee = tir.functions.at(call->function.value);
+                    if (callee.foreign || callee.mutates_receiver
+                        || (callee.return_type != tir.types.void_type() && !tir.types.is_plain_data(callee.return_type)))
+                        escape(value.span);
+                    // The managed identity checker validates the callee's
+                    // transitive writes per argument and field.
+                } else {
+                    if (!op || !scoped_operation(op->builtin)) escape(value.span);
+                    mutates = writes_storage(op->builtin) && borrowed.values.at(op->arguments.front().value);
+                }
+                if (!held->write && mutates)
+                    throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", value.span);
+            }
             if (held && (interrupts(value) || (call && interrupted.at(call->function.value))))
                 throw DiagnosticError(DiagnosticKind::Semantic,
                     "cannot acquire another lock, suspend, start or join a Task while holding a lock", value.span);
-            const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
             if (!op) continue;
             const auto& args = op->arguments;
             if (op->builtin == BuiltinId::SyncCreate) {
@@ -85,9 +179,13 @@ void check_function(const Tir& tir, const TirFunction& f, const std::vector<bool
                     && f.places.at(init->place.value).type == value.type, value.span);
                 held = Guard{*id, args.front(), init->place, write};
             } else if (op->builtin == BuiltinId::SyncUnlock) {
-                require(held && args.size() == (held->write ? 2u : 1u) && args.front() == held->owner
+                require(held && !args.empty() && args.front() == held->owner
                     && value.type == tir.types.void_type(), value.span);
-                if (held->write) {
+                const bool managed = borrowed.values.at(held->site.value).has_value();
+                require(args.size() == (managed || held->write ? 2u : 1u), value.span);
+                if (managed) {
+                    require(args.back() == held->site, value.span);
+                } else if (held->write) {
                     const auto& final = f.values.at(args.back().value);
                     const auto* read = std::get_if<TirRead>(&final.kind);
                     require(read && read->place == held->binding && final.type == f.places.at(held->binding.value).type
@@ -97,7 +195,11 @@ void check_function(const Tir& tir, const TirFunction& f, const std::vector<bool
                 held.reset();
             }
         }
-        if (std::holds_alternative<TirReturn>(source.terminator)) require(!held);
+        if (const auto* returned = std::get_if<TirReturn>(&source.terminator)) {
+            require(!held);
+            for (auto id : {returned->value, returned->receiver})
+                if (id && borrowed.values.at(id->value)) escape(f.values.at(id->value).span);
+        }
         for (auto next : cfg.successors.at(block.value)) {
             if (reached.at(next.value)) require(incoming[next.value] == held);
             else {

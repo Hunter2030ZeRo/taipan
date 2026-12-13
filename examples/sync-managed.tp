@@ -1,0 +1,32 @@
+from std.sync import Mutex, RwLock
+from std.concurrent import Executor, Task
+from alloc import Box
+
+def update(bytes: Mutex[Buffer], numbers: RwLock[Vec[i32]], count: Mutex[Box[i32]]) -> None:
+    for _ in range(100):
+        with bytes.lock() as buf:
+            buf.write(0, buf.read(0) + 1)
+        with numbers.write() as items:
+            items.append(1)
+        with count.lock() as total:
+            *total = *total + 1
+
+def main() -> None:
+    initial: auto = Vec[i32]()
+    initial.append(7)
+    numbers: auto = RwLock[Vec[i32]](initial)
+    bytes: auto = Mutex[Buffer](Buffer(1))
+    count: auto = Mutex[Box[i32]](Box[i32](0))
+
+    pool: auto = Executor(mode="pool", workers=2)
+    first: auto = Task(update, bytes, numbers, count, executor=pool)
+    second: auto = Task(update, bytes, numbers, count, executor=pool)
+    first.join()
+    second.join()
+
+    with bytes.lock() as buf:
+        print(buf.read(0))
+    with numbers.read() as items:
+        print(len(items))
+    with count.lock() as total:
+        print(*total)

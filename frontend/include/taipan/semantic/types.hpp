@@ -193,6 +193,9 @@ public:
   bool is_box(TypeId id) const { return get(id).kind == TypeKind::Box; }
   bool is_lock(TypeId id) const { return get(id).kind == TypeKind::Mutex || get(id).kind == TypeKind::RwLock; }
   bool is_storage(TypeId id) const { return id == buffer_ || is_vec(id) || is_box(id) || is_lock(id); }
+  bool is_lock_payload(TypeId id) const {
+    return id == buffer_ || is_vec(id) || is_box(id) || is_plain_data(id);
+  }
   TypeId lock_type(TypeId element, bool readers) {
     const Type value{readers ? TypeKind::RwLock : TypeKind::Mutex, {element}, {},
                      std::string(readers ? "RwLock[" : "Mutex[") + std::string(name(element)) + "]"};

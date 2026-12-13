@@ -173,6 +173,66 @@ inductive Chain : Bool → List (List Event) → Bool → Prop where
   | done : Chain state [] state
   | step : Trace a events b → Chain b tail c → Chain a (events :: tail) c
 
+-- A candidate slot can contain a different identity on another path. The
+-- compiler must cover every outside alias and compare actual identities.
+def clearLockAlias (child : Nat) (candidate : Bool) (slot : Option Nat) : Option Nat :=
+  if candidate = true ∧ slot = some child then none else slot
+
+theorem lock_alias_cleared (child : Nat) (candidate : Bool) (slot : Option Nat)
+    (covered : slot = some child → candidate = true) :
+    clearLockAlias child candidate slot ≠ some child ∧
+      (slot ≠ some child → clearLockAlias child candidate slot = slot) := by
+  by_cases same : slot = some child
+  · simp [clearLockAlias, same, covered same]
+  · simp [clearLockAlias, same]
+
+-- Project only the child's identity. Install the lock's pin while the
+-- source is still live, then clear the source and any matching aliases.
+-- A borrow can end, or a binding can be cleared, while the lock pins it.
+def lockTransfer (aliases : List Bool) : List Event :=
+  ⟨false, true, true, false⟩ :: drain true (true :: aliases)
+
+theorem lock_child_once (aliases : List Bool) {borrows : List Event}
+    (scope : Trace true borrows true) (pin : ∀ e ∈ borrows, e.others = true) :
+    let held := lockTransfer aliases ++ borrows
+    allocations held = 0 ∧ releases held = 0 ∧
+      releases (⟨false, false, true, true⟩ :: (held ++ [⟨true, false, false, false⟩])) = 1 := by
+  have transfer : Trace true (lockTransfer aliases) true :=
+    Trace.next (e := ⟨false, true, true, false⟩) rfl (drain_trace true (true :: aliases))
+  have pins (xs : List Bool) : ∀ e ∈ drain true xs, e.others = true := by
+    induction xs with
+    | nil => exact fun _ h => nomatch h
+    | cons x xs ih =>
+      intro e h
+      rcases List.mem_cons.mp h with head | tail
+      · subst e; rfl
+      · exact ih e tail
+  have held := append_trace transfer scope
+  have noDrop : releases (lockTransfer aliases ++ borrows) = 0 := by
+    apply pinned_no_release
+    intro e mem
+    rcases List.mem_append.mp mem with handoff | borrow
+    · rcases List.mem_cons.mp handoff with head | tail
+      · rw [head]
+      · exact pins _ e tail
+    · exact pin e borrow
+  have last : Trace true [⟨true, false, false, false⟩] false :=
+    Trace.next (e := ⟨true, false, false, false⟩) rfl Trace.done
+  have closed := Trace.next (e := ⟨false, false, true, true⟩) (by rfl)
+    (append_trace held last)
+  have noAlloc : allocations (lockTransfer aliases ++ borrows) = 0 := by
+    have balance := trace_balance held
+    rw [noDrop] at balance
+    exact Nat.add_left_cancel balance
+  refine ⟨noAlloc, noDrop, exactly_once closed ?_⟩
+  have appendLast (xs : List Event) :
+      allocations (xs ++ [⟨true, false, false, false⟩]) = allocations xs := by
+    induction xs with
+    | nil => rfl
+    | cons x xs ih => simp [allocations, ih]
+  rw [allocations, appendLast, noAlloc]
+  rfl
+
 theorem chain_trace {a b frames} (chain : Chain a frames b) : Trace a frames.flatten b := by
   induction chain with
   | done => exact Trace.done
@@ -222,6 +282,8 @@ def rulesHeader : String :=
 #print axioms resource_released_once
 #print axioms static_release_sound
 #print axioms append_trace
+#print axioms lock_alias_cleared
+#print axioms lock_child_once
 #print axioms chain_trace
 #print axioms fresh_return_once
 #print axioms relabel_same

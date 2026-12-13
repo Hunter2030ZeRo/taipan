@@ -48,7 +48,136 @@ def present(cell: Shared[i32]) -> i32:
     with cell.read() as n:
         return n
 
+struct Buffers:
+    first: Buffer
+    second: Buffer
+
+def inspect_bytes(buf: Buffer) -> u32:
+    return buf.read(0)
+
+def with_scratch(buf: Buffer) -> u32:
+    scratch: auto = Buffer(1)
+    scratch.write(0, 4)
+    return buf.read(0) + scratch.read(0)
+
+def fill(buf: Buffer) -> None:
+    buf.write(0, 7)
+
+def acquire_bytes(flag: bool) -> Mutex[Buffer]:
+    buf: auto = Buffer(1)
+    alias: auto = buf
+    assert(alias.length() == 1)
+    local: auto = Executor(mode="local")
+    task: auto = Task(inspect_bytes, buf, executor=local)
+    assert(task.join() == 0)
+    if flag:
+        return Mutex[Buffer](buf)
+    return Mutex[Buffer](Buffer(1))
+
+def managed_work(m: Mutex[Buffer], queue: Shared[Vec[i32]], count: Shared[Box[i32]]) -> None:
+    for _ in range(100):
+        with m.lock() as buf:
+            buf.write(0, buf.read(0) + 1)
+        with queue.write() as values:
+            values.append(7)
+        with count.write() as box:
+            *box = *box + 1
+
+def first_byte(m: Mutex[Buffer]) -> u32:
+    with m.lock() as buf:
+        return inspect_bytes(buf)
+
+def check_managed(flag: bool) -> None:
+    original: auto = Buffer(1)
+    other: auto = original
+    if flag:
+        other = Buffer(1)
+        other.write(0, 30)
+    cell: auto = Mutex[Buffer](original)
+    other = Buffer(2)
+    original = Buffer(3)
+    with cell.lock() as data:
+        fill(data)
+        cell = Mutex[Buffer](Buffer(1))
+    assert(first_byte(cell) == 0)
+    assert(original.length() + other.length() == 5)
+
+    pair: auto = Buffers(Buffer(1), Buffer(2))
+    pair.first.write(0, 32)
+    guarded: auto = Shared[Buffer](pair.first)
+    assert(pair.second.length() == 2)
+    with guarded.read() as data:
+        assert(with_scratch(data) == 36)
+    with guarded.write() as data:
+        data.write(0, 33)
+    with guarded.read() as data:
+        assert(data.read(0) == 33)
+
+    rows: auto = Mutex[Vec[Vec[i32]]](Vec[Vec[i32]]())
+    with rows.lock() as values:
+        values.append(Vec[i32]())
+        values[0].append(2)
+        values[0][0] = 7
+    with rows.lock() as values:
+        row: auto = values.pop()
+        assert(row[0] == 7)
+    words: auto = Shared[Vec[str]](Vec[str]())
+    with words.write() as items:
+        items.append("hello")
+    with words.read() as items:
+        assert(items[0] == "hello")
+
+def guarded_error(m: Mutex[Box[i32]]) -> Result[i32, i32]:
+    with m.lock() as box:
+        *box = *box + 1
+        step: auto = try decide(False)
+        return Result.Ok(*box + step)
+
+def shared_work() -> None:
+    m: auto = acquire_bytes(True)
+    initial: auto = Vec[i32]()
+    initial.append(40)
+    view: auto = initial[:]
+    assert(view[0] == 40)
+    queue: auto = Shared[Vec[i32]](initial)
+    counter: auto = Box[i32](0)
+    count: auto = Shared[Box[i32]](counter)
+    pool: auto = Executor(mode="pool", workers=2)
+    left: auto = Task(managed_work, m, queue, count, executor=pool)
+    right: auto = Task(managed_work, m, queue, count, executor=pool)
+    left.join()
+    right.join()
+    assert(first_byte(m) == 200)
+    with queue.read() as values:
+        assert(len(values) == 201 and values[0] == 40)
+    with count.read() as box:
+        assert(*box == 200)
+
+    snapshot: auto = Mutex[Box[i32]](Box[i32](0))
+    match guarded_error(snapshot):
+        case Result.Err(e):
+            assert(e == 7)
+        case Result.Ok(_v):
+            assert(False)
+    for i in range(5):
+        with snapshot.lock() as box:
+            *box = *box + 1
+            if i == 0:
+                continue
+            break
+    with snapshot.lock() as box:
+        assert(*box == 3)
+
+    local: auto = Executor(mode="local")
+    pending: auto = Task(first_byte, m, executor=local)
+    m = acquire_bytes(False)
+    assert(pending.join() == 200)
+    assert(first_byte(m) == 0)
+
 def main() -> None:
+    check_managed(False)
+    check_managed(True)
+    shared_work()
     m: auto = Mutex[i32](0)
     r: auto = sync.RwLock[i32](0)
     h: auto = Handles(m, r)

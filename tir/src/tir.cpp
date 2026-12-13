@@ -141,7 +141,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       continue;
     }
     struct LockScope {
-      ValueId handle;
+      ValueId handle, acquisition;
       PlaceId binding;
       bool write;
       Span span;
@@ -187,8 +187,11 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         if (scope.lock) {
           const auto& lock = *scope.lock;
           std::vector<ValueId> args{lock.handle};
-          if (lock.write)
-            args.push_back(emit_value(TirRead{lock.binding}, function.places.at(lock.binding.value).type, lock.span));
+          // Managed payloads stay in the lock. End the borrow of the original
+          // handle on both kinds of guard, without creating a new owner.
+          const auto payload = function.places.at(lock.binding.value).type;
+          if (tir.types.is_storage(payload)) args.push_back(lock.acquisition);
+          else if (lock.write) args.push_back(emit_value(TirRead{lock.binding}, payload, lock.span));
           emit_value(TirBuiltinCall{BuiltinId::SyncUnlock, std::move(args)}, tir.types.void_type(), lock.span);
         }
         if (scope.values.empty() && scope.places.empty() && scope.tasks.empty() && scope.executors.empty()) continue;
@@ -517,12 +520,12 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         } else if (const auto* guard = std::get_if<AstWithStmt>(&stmt.kind)) {
           const auto& local = semantics.variables.at(id);
           const auto payload = expression(guard->context);
-          const auto binding = local_place({local.symbol, local.type, {}, stmt.span});
+          const auto binding = local_place({local.symbol, local.type, {}, stmt.span}, false);
           places.emplace(local.symbol, binding);
           assign_place(binding, payload, stmt.span);
           // Keep the original receiver alive even if its source binding is replaced.
           const auto& acquire = std::get<TirBuiltinCall>(function.values.at(payload.value).kind);
-          scopes.back().lock = LockScope{acquire.arguments.at(0), binding, acquire.builtin == BuiltinId::SyncWrite, stmt.span};
+          scopes.back().lock = LockScope{acquire.arguments.at(0), payload, binding, acquire.builtin == BuiltinId::SyncWrite, stmt.span};
           statements(guard->body);
         } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
           const auto pointer = expression(store->pointer);

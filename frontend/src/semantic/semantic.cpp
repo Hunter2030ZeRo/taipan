@@ -21,6 +21,13 @@ void Semantic::check_import_alias(std::string_view name, Span span) const {
     throw DiagnosticError(DiagnosticKind::Semantic, "import alias cannot be shadowed: " + std::string(name), span);
 }
 
+void Semantic::check_guard_rebind(SymbolId symbol, Span span) const {
+  if (read_guards_.contains(symbol))
+    throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", span);
+  if (managed_guards_.contains(symbol))
+    throw DiagnosticError(DiagnosticKind::Semantic, "cannot rebind a managed lock binding; mutate the protected value in place", span);
+}
+
 TypeId Semantic::resolve_type(const AstNamedType &type) {
   if (type.pointers) {
     auto element = type;
@@ -57,8 +64,8 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
     if (type.arguments.size() != 1)
       throw DiagnosticError(DiagnosticKind::Semantic, "lock requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
-    if (!model_.types.is_plain_data(element))
-      throw DiagnosticError(DiagnosticKind::Semantic, "lock requires a plain data element type", type.span);
+    if (!model_.types.is_lock_payload(element))
+      throw DiagnosticError(DiagnosticKind::Semantic, "lock requires plain data, Buffer, Vec or Box", type.span);
     return model_.types.lock_type(element, type.name == sync::rwlock.symbol);
   }
   if (type.name == alloc::box.symbol) {
@@ -1034,6 +1041,7 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
       locals_.emplace(guard->name, LocalSymbol{symbol, element});
       model_.variables.emplace(id, VariableInfo{symbol, element});
       if (read) read_guards_.insert(symbol);
+      else if (model_.types.is_storage(element)) managed_guards_.insert(symbol);
       next = statements(guard->body, return_type);
       locals_ = outer;
       narrowed_.clear();
@@ -1091,8 +1099,7 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
                               "unknown assignment target: " + assign->name,
                               stmt.span);
       const auto local = found->second;
-      if (read_guards_.contains(local.id))
-        throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", stmt.span);
+      check_guard_rebind(local.id, stmt.span);
       if (model_.types.is_scoped_handle(local.type))
         throw DiagnosticError(DiagnosticKind::Semantic, "Task and Executor handles cannot be reassigned", stmt.span);
       if (receiver_ == local.id && model_.types.get(local.type).resource)
@@ -1170,8 +1177,7 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
           type = model_.types.get(*iterable_type).parameters.front();
         } else type = range(for_loop.iterable);
         if (const auto found = locals_.find(for_loop.name); found != locals_.end()) {
-          if (read_guards_.contains(found->second.id))
-            throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", stmt.span);
+          check_guard_rebind(found->second.id, stmt.span);
           require_type(type, found->second.type, stmt.span);
           model_.assignments.emplace(id, VariableInfo{found->second.id, type});
         } else {

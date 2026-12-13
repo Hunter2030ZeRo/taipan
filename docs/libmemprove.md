@@ -233,11 +233,11 @@ backend keeps the required runtime checks. Executor and Task handles still
 follow their separate execution plan.
 
 [`Mutex` and `RwLock`](specification.md#sync) share the identity of the
-lock across aliases and Task frames. The protected value is plain data.
-The TIR checker tracks the acquisition site, original owner, binding and
-access mode on each reachable edge. Incoming states must agree. A write
-exit must read the matching binding immediately before unlock, and no
-return may retain a guard. The checker propagates possible suspension,
+lock across aliases and Task frames. The TIR checker tracks the acquisition
+site, original owner, binding and access mode on each reachable edge.
+Incoming states must agree. An exclusive guard on plain data reads the
+matching binding immediately before unlock. A managed guard ends the
+original borrow instead. No return may retain a guard. The checker propagates possible suspension,
 Task operations and lock acquisition through the Taipan call graph to
 exclude these operations inside a guard. This is a C++ check. The Lean
 identity and release results below do not prove pthread behavior, foreign
@@ -250,8 +250,43 @@ This assumes sound access summaries and alias projection, fresh identities
 distinct from every retained object and correct synchronization at join.
 Unsafe FFI and thread safety of external handles remain outside the proof.
 
+<a id="managed-locks"></a>
+
+#### Owned Buffer, Vec and Box payloads
+
+At construction, `libmemprove` checks the unprotected identity's last use.
+It follows aliases through calls, field projections and control flow. A
+live view, another use of any matching carrier, a borrowed input or a Task
+still retaining that identity prevents transfer. Even a Task argument its
+worker never reads retains a cleanup obligation until join. Reassigning the
+source to a fresh value is legal. A sibling field with a different identity
+can still be read.
+
+The managed identity certificate lists possible aliases for each move and
+borrow end. The verifier reconstructs the lists. LLVM deactivates matching
+slots and clears matching fields while leaving siblings intact. A candidate
+holding a different allocation on another branch keeps its cleanup. Where
+physical specialization applies, replay checks that no old carrier or input
+pin retains the transferred identity. Other paths use guarded RAII with the
+same checked transfer lists.
+
+A guard borrows a stable handle. It can mutate the contents under exclusive
+access, including a Vec whose element storage reallocates. It cannot rebind,
+store or return that handle, export a slice, or give it to a Task. Helper
+calls returning plain data or None are checked against transitive write
+summaries. Every normal exit retires the borrow before releasing the lock.
+The final lock owner releases the child with its type's existing destructor
+and then destroys the lock. No lifetime counter or payload clone is added.
+
+In `BufferLifetime.lean`, `lock_alias_cleared` proves that a covered slot
+cannot retain the transferred identity and that unrelated identities survive.
+`lock_child_once` assumes a valid pinned borrow trace and proves that the
+transfer and borrows neither allocate nor release the child, with one child
+release over a complete lifetime. The C++ projection, coverage of aliases
+and correspondence to generated code remain trusted.
+
 On a host with Clang ThreadSanitizer, run
-`TAIPAN_TEST_TSAN=1 ctest --test-dir build -R native_executor_pipeline --output-on-failure`
+`TAIPAN_TEST_TSAN=1 ctest --test-dir build -R 'native_(executor|sync)_pipeline' --output-on-failure`
 to instrument generated LLVM functions and the C runtime in a separate test.
 
 ## Release guards and abstract last-alias cost

@@ -38,7 +38,13 @@ struct State { std::vector<Data> values; std::vector<Owners> owners; bool operat
 struct Flow { std::vector<State> incoming; std::vector<Data> values; std::vector<Owners> owners; };
 struct Live { std::vector<Demand> places, values; bool operator==(const Live&) const = default; };
 using Aliases = std::vector<std::set<std::size_t>>;
+struct Carrier { bool value{}; std::size_t index{}; Path path; auto operator<=>(const Carrier&) const = default; };
+// At a move into a lock, or the end of a borrow, these carriers may
+// contain the transferred handle. A branch can leave an unrelated value
+// in the same slot, so only matching identities lose cleanup responsibility.
+using LockTransfers = std::map<std::size_t, std::vector<Carrier>>;
 struct Certificate {
+    LockTransfers lock_transfers;
     Summary summary;
     Flow flow;
     std::vector<Live> live_in;

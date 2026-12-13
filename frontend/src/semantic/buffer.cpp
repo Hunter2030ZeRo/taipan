@@ -18,6 +18,19 @@ void Semantic::buffer_access() {
         }
         return field_place(object);
     };
+    // Apply the same rule to direct stores, nested Vec paths and inferred
+    // writes through helper calls. Aliases are checked by libmemprove.
+    auto mark_write = [&](FunctionInfo& function, const std::optional<FieldPlaceInfo>& place, AstExprId target) {
+        if (!place) return false;
+        if (read_guards_.contains(place->root))
+            throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", ast_.expr(target).span);
+        for (auto& parameter : function.parameters)
+            if (parameter.symbol == place->root && model_.types.is_resource(parameter.type) && parameter.access != AccessMode::InOut) {
+                parameter.access = AccessMode::InOut;
+                return true;
+            }
+        return false;
+    };
     std::vector<std::vector<AstExprId>> calls(model_.functions.size());
     for (auto& function : model_.functions) {
         for (auto& parameter : function.parameters)
@@ -54,9 +67,7 @@ void Semantic::buffer_access() {
                     expression(store->pointer);
                     expression(store->value);
                     if (model_.types.is_box(model_.expressions.at(store->pointer).type))
-                        if (const auto place = field_place(store->pointer))
-                            for (auto& parameter : function.parameters)
-                                if (parameter.symbol == place->root) parameter.access = AccessMode::InOut;
+                        mark_write(function, field_place(store->pointer), store->pointer);
                 }
                 else if (const auto* local = std::get_if<AstVariableStmt>(&kind)) expression(local->initializer);
                 else if (const auto* assign = std::get_if<AstAssignStmt>(&kind)) expression(assign->value);
@@ -64,11 +75,8 @@ void Semantic::buffer_access() {
                     expression(assign->target);
                     expression(assign->value);
                     const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(assign->target).kind);
-                    if (index && model_.types.is_vec(model_.expressions.at(index->object).type)) {
-                        if (const auto place = vector_root(index->object))
-                            for (auto& parameter : function.parameters)
-                                if (parameter.symbol == place->root) parameter.access = AccessMode::InOut;
-                    }
+                    if (index && model_.types.is_vec(model_.expressions.at(index->object).type))
+                        mark_write(function, vector_root(index->object), assign->target);
                 }
                 else if (const auto* stmt = std::get_if<AstExprStmt>(&kind)) expression(stmt->value);
                 else if (const auto* returned = std::get_if<AstReturnStmt>(&kind)) { if (returned->value) expression(*returned->value); }
@@ -107,11 +115,7 @@ void Semantic::buffer_access() {
                         ast_.expr(arguments[i]).span);
                 const auto place = callee.builtin && model_.types.is_vec(model_.expressions.at(arguments[i]).type)
                     ? vector_root(arguments[i]) : field_place(arguments[i]);
-                if (!place) continue;
-                for (auto& parameter : function.parameters)
-                    if (model_.types.is_resource(parameter.type) && parameter.symbol == place->root && parameter.access != AccessMode::InOut) {
-                        parameter.access = AccessMode::InOut; changed = true;
-                    }
+                changed |= mark_write(function, place, arguments[i]);
             }
         }
     } while (changed);

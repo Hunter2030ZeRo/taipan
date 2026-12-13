@@ -1,6 +1,7 @@
 #include "analysis/memory.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "permission_rules.hpp"
+#include "operands.hpp"
 #include <algorithm>
 #include <map>
 #include <set>
@@ -76,8 +77,8 @@ struct Shapes {
     }
 };
 struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> after; };
-struct Carrier { bool value{}; std::size_t index{}; Path path; auto operator<=>(const Carrier&) const = default; };
 struct AliasFlow {
+    bool retain_all_captures{};
     std::map<Carrier, std::size_t> ids;
     // One synthetic reader per Task site, after all ordinary carriers.
     // It can overlap several leaves without making them aliases of each other.
@@ -137,9 +138,14 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
         if (reader == flow.readers.end()) return;
         std::vector<std::size_t> inputs;
         const auto& summary = summaries.at(task->function.value);
-        for (std::size_t i = 0; i < task->arguments.size(); ++i)
-            for (const auto& path : summary.accesses.at(i))
-                inputs.push_back(flow.ids.at({true, task->arguments[i].value, path}));
+        for (std::size_t i = 0; i < task->arguments.size(); ++i) {
+            const auto arg = task->arguments[i].value;
+            if (flow.retain_all_captures) {
+                for (const auto& [path, type] : shapes.get(function.values[arg].type))
+                    if (tir.types.is_storage(type)) inputs.push_back(flow.ids.at({true, arg, path}));
+            } else for (const auto& path : summary.accesses.at(i))
+                inputs.push_back(flow.ids.at({true, arg, path}));
+        }
         reference(state, reader->second, inputs);
         return;
     }
@@ -195,13 +201,25 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
 // An ordinary argument temporary may have been dropped much earlier.
 void finish_readers(const TirBlock& block, std::size_t position, std::size_t& next,
                     const AliasFlow& flow, Aliases& state) {
-    while (next < block.cleanups.size() && block.cleanups[next].before_instruction == position)
-        for (const auto task : block.cleanups[next++].tasks)
-            finish_reader(flow, state, task);
+    while (next < block.cleanups.size() && block.cleanups[next].before_instruction == position) {
+        const auto& cleanup = block.cleanups[next++];
+        for (const auto task : cleanup.tasks) finish_reader(flow, state, task);
+        if (!flow.retain_all_captures) continue;
+        // Dead temporary slots cannot share cleanup responsibility at a
+        // later transfer. Preserve independent Task and slice edges.
+        auto forget = [&](bool value, std::size_t index) {
+            auto it = flow.ids.lower_bound({value, index, {}});
+            while (it != flow.ids.end() && it->first.value == value && it->first.index == index)
+                fresh(state, (it++)->second);
+        };
+        for (const auto id : cleanup.values) forget(true, id.value);
+        for (const auto id : cleanup.places) forget(false, id.value);
+    }
 }
 AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
-                  Shapes& shapes, const std::vector<Aliases>* certificate = nullptr) {
+                  Shapes& shapes, const std::vector<Aliases>* certificate = nullptr, bool retain_all = false) {
     AliasFlow result;
+    result.retain_all_captures = retain_all;
     for (std::size_t i = 0; i < function.places.size(); ++i)
         for (const auto& [path, kind] : shapes.get(function.places[i].type)) { (void)kind; result.ids.emplace(Carrier{false, i, path}, result.ids.size()); }
     for (std::size_t i = 0; i < function.values.size(); ++i)
@@ -211,7 +229,7 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
             const auto& summary = summaries.at(task->function.value);
             if (std::ranges::any_of(summary.writes, [](const Demand& paths) { return !paths.empty(); }))
                 throw DiagnosticError(DiagnosticKind::Semantic, "Task target may mutate a captured resource", function.values[i].span);
-            if (std::ranges::any_of(summary.accesses, [](const Demand& paths) { return !paths.empty(); }))
+            if (retain_all || std::ranges::any_of(summary.accesses, [](const Demand& paths) { return !paths.empty(); }))
                 result.readers.emplace(i, result.ids.size() + result.readers.size());
         }
     for (const auto& place : function.places)
@@ -406,7 +424,7 @@ Targets writes(const TirFunction& function, const TirValue& value, const std::ve
 }
 
 Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
-                  Shapes& shapes, const std::vector<Live>* certificate = nullptr) {
+                  Shapes& shapes, const std::vector<Live>* certificate = nullptr, bool transferring = false) {
     const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
     const Live empty{std::vector<Demand>(pc), std::vector<Demand>(vc)};
     Liveness result{std::vector<Live>(bc, empty), std::vector<std::vector<Live>>(bc)};
@@ -424,13 +442,31 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
             if (record) result.after[block.value][i] = live;
             const auto& instruction = source.instructions[i];
             if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
-                merge(live.values[assign->value.value], live.places[assign->place.value]); live.places[assign->place.value].clear();
+                if (transferring) all(assign->value);
+                else merge(live.values[assign->value.value], live.places[assign->place.value]);
+                live.places[assign->place.value].clear();
                 continue;
             }
             if (const auto* store = std::get_if<TirStore>(&instruction)) { all(store->pointer); all(store->value); continue; }
             const auto id = std::get<ValueId>(instruction);
             const auto& value = function.values[id.value];
             auto needed = std::move(live.values[id.value]); live.values[id.value].clear();
+            if (transferring) {
+                // Even a read that only copies a handle to an otherwise unused
+                // slot would reintroduce cleanup responsibility after a move.
+                // A field projection only needs that subtree. Other fields
+                // can still be used after moving one of their siblings.
+                if (const auto* read = std::get_if<TirRead>(&value.kind))
+                    merge(live.places[read->place.value], needed);
+                else if (const auto* field = std::get_if<TirField>(&value.kind)) {
+                    for (const auto& [path, type] : shapes.get(value.type)) {
+                        (void)type;
+                        live.values[field->object.value].insert(prepend(field->index, path));
+                    }
+                } else analysis_detail::reads(value.kind,
+                    [&](ValueId operand) { all(operand); return true; }, [](PlaceId) { return true; });
+                continue;
+            }
             if (const auto* read = std::get_if<TirRead>(&value.kind)) merge(live.places[read->place.value], needed);
             else if (const auto* view = std::get_if<TirSlice>(&value.kind)) all(view->object);
             else if (const auto* index = std::get_if<TirSliceIndex>(&value.kind)) all(index->object);
@@ -446,7 +482,8 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
                 for (std::size_t j = 0; j < construct->arguments.size(); ++j)
                     for (const auto& path : needed) if (prefix(path, construct->fields[j])) live.values[construct->arguments[j].value].insert(Path(path.begin() + 1, path.end()));
             } else if (const auto* builtin = std::get_if<TirBuiltinCall>(&value.kind)) {
-                for (const auto argument : builtin->arguments) all(argument);
+                if (builtin->builtin == BuiltinId::SyncUnlock) all(builtin->arguments.at(0));
+                else for (const auto argument : builtin->arguments) all(argument);
             } else if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
                 // Propagate the child's demand back to the parent's callers.
                 // Distinct formal parameters can alias at a call site.
@@ -630,6 +667,66 @@ void validate_origins(const Tir& tir, const TirFunction& function, const Flow& f
     }
 }
 
+// The lock becomes the only owner. At unlock the temporary carriers
+// of the borrow must likewise relinquish responsibility before unblocking
+// another thread. Neither operation allocates, copies or destroys the payload.
+LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const Flow& flow,
+                             const std::vector<Summary>& summaries, Shapes& shapes) {
+    const auto& values = function.values;
+    auto payload = [&](const TirValue& value) -> std::optional<ValueId> {
+        const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+        if (!op || (op->builtin != BuiltinId::SyncCreate && op->builtin != BuiltinId::SyncUnlock))
+            return {};
+        if (op->builtin == BuiltinId::SyncUnlock && op->arguments.size() != 2) return {};
+        const auto id = op->arguments.back();
+        return tir.types.is_storage(values.at(id.value).type) ? std::optional{id} : std::nullopt;
+    };
+    if (std::ranges::none_of(values, [&](const auto& v) { return payload(v).has_value(); })) return {};
+    // A Task frame retains even arguments the worker never reads. Ordinary
+    // write permissions only need the worker's read set, so keep these facts
+    // local to ownership transfer.
+    const auto alias = aliases(tir, function, summaries, shapes, nullptr, true);
+    const auto live = liveness(tir, function, summaries, shapes, nullptr, true);
+    LockTransfers transfers;
+    for (const auto block : analyze_control_flow(function).order) {
+        auto relations = alias.incoming[block.value];
+        const auto& source = function.blocks[block.value];
+        std::size_t next = 0;
+        for (std::size_t i = 0; i < source.instructions.size(); ++i) {
+            finish_readers(source, i, next, alias, relations);
+            const auto& instruction = source.instructions[i];
+            if (const auto* id = std::get_if<ValueId>(&instruction)) {
+                const auto& value = values[id->value];
+                if (const auto arg = payload(value)) {
+                    const Path root_path;
+                    const auto& roots = at(flow.values[arg->value], root_path);
+                    if (roots.empty() || std::ranges::any_of(roots, [](const Origin& root) { return root.input; }))
+                        throw DiagnosticError(DiagnosticKind::Semantic, "cannot transfer a borrowed parameter into a lock", value.span);
+                    const auto& links = relations.at(alias.ids.at({true, arg->value, {}}));
+                    const auto reader = links.lower_bound(alias.ids.size());
+                    if (reader != links.end() && *reader < alias.ids.size() + alias.readers.size())
+                        throw DiagnosticError(DiagnosticKind::Semantic, "lock transfer conflicts with a live Task capture", value.span);
+                    const auto& after = live.after[block.value][i];
+                    auto& moved = transfers[id->value];
+                    for (const auto& [slot, index] : alias.ids) {
+                        if (!links.contains(index)) continue;
+                        const auto& demand = slot.value ? after.values : after.places;
+                        if (demand[slot.index].contains(slot.path))
+                            throw DiagnosticError(DiagnosticKind::Semantic,
+                                "lock transfer conflicts with a live reference to the protected resource", value.span);
+                        const auto type = slot.value ? values[slot.index].type : function.places[slot.index].type;
+                        // A dead slice holds no release responsibility.
+                        if (shapes.get(type).at(slot.path) == values[arg->value].type) moved.push_back(slot);
+                    }
+                    check(!moved.empty());
+                }
+            }
+            transition(tir, function, instruction, summaries, shapes, alias, relations);
+        }
+    }
+    return transfers;
+}
+
 // Both modes share only the local transition/projection rules. The verifier
 // checks the supplied may facts with one replay of each block and grounds
 // owner candidates separately, without recomputing full inference.
@@ -648,7 +745,8 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
             check(bool(claimed) == (active[id] || bool(function.foreign)));
             if (function.foreign) {
                 check(claimed->summary == summary && claimed->flow.incoming.empty() && claimed->flow.values.empty()
-                    && claimed->flow.owners.empty() && claimed->alias_in.empty() && claimed->live_in.empty());
+                    && claimed->flow.owners.empty() && claimed->alias_in.empty() && claimed->live_in.empty()
+                    && claimed->lock_transfers.empty());
             } else if (active[id]) {
                 validate_summary(function, claimed->summary, shapes);
                 validate_origins(tir, function, claimed->flow, shapes);
@@ -727,7 +825,16 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                     }
                     const auto& roots = at(flow.values[target.value], path);
                     bool relevant = false;
-                    for (const auto& root : roots) if (mutable_origin(tir, root) && tir.types.get(root.kind).releaser != function.id) relevant = true;
+                    for (const auto& root : roots) {
+                        if (mutable_origin(tir, root) && tir.types.get(root.kind).releaser != function.id) relevant = true;
+                        // Use the actual written parameter paths from the
+                        // callee summary. Writes to unrelated data are fine.
+                        if (!root.input) {
+                            const auto* op = std::get_if<TirBuiltinCall>(&function.values.at(root.index).kind);
+                            if (op && op->builtin == BuiltinId::SyncRead && tir.types.is_storage(root.kind))
+                                throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", span);
+                        }
+                    }
                     if (!relevant) return;
                     const auto& owners = at(flow.owners[target.value], path);
                     const auto owner = owners.size() == 1 ? std::optional{*owners.begin()} : std::nullopt;
@@ -794,8 +901,11 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                     for (const auto& root : roots) if (mutable_origin(tir, root)) throw DiagnosticError(DiagnosticKind::Semantic, "managed aggregate pointer return awaits a lifetime dependency contract", function.values[result->value->value].span);
                 }
         }
-        if (!claimed) {
+        auto transfers = lock_transfers(tir, function, flow, summaries, shapes);
+        if (claimed) check(claimed->lock_transfers == transfers);
+        else {
             auto proved = std::make_shared<Certificate>();
+            proved->lock_transfers = std::move(transfers);
             proved->summary = summary;
             proved->flow = std::move(flow);
             proved->live_in = std::move(live.incoming);

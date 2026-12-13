@@ -47,7 +47,7 @@ bool flatten(const TypeStore& types, TypeId id, Path& path, Slot& leaves) {
 
 // Sources and destinations follow the same depth-first field order as LLVM.
 // A call replaces the result and then the changed receiver as a single outcome.
-enum class Kind { Use, Acquire, Copy, Capture, Call, Return, Drop };
+enum class Kind { Use, Acquire, Copy, Capture, Transfer, Call, Return, Drop };
 struct Event {
     Kind kind;
     Indices targets{};
@@ -242,12 +242,36 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
                 continue;
             }
             if (!use.sources.empty()) events.push_back(std::move(use));
+            // Ownership enters the lock at construction. On unlock the
+            // borrower relinquishes its carriers without releasing storage.
+            // A Transfer targets individual cells, including struct fields.
+            if (plan.managed_identity) {
+                const auto& transfers = plan.managed_identity->lock_transfers;
+                if (const auto move = transfers.find(id->value); move != transfers.end()) {
+                    const auto* op = std::get_if<TirBuiltinCall>(&kind);
+                    if (!op || op->arguments.empty()) return {};
+                    const auto arg = op->arguments.back();
+                    Event transfer{Kind::Transfer};
+                    flow.append(transfer.sources, value_slot(arg));
+                    for (const auto& ref : move->second) {
+                        const auto slot = (ref.value ? values : places).at(ref.index);
+                        const auto cell = source(slot, ref.path, value_type(arg));
+                        if (cell == absent) return {};
+                        transfer.targets.push_back(cell);
+                    }
+                    events.push_back(std::move(transfer));
+                }
+            }
             if (target == absent) continue;
             const auto* construct = std::get_if<TirConstruct>(&kind);
             const auto* builtin = std::get_if<TirBuiltinCall>(&kind);
             if ((builtin && builtin->builtin == BuiltinId::BufferCreate && value.type == types.buffer())
                 || (builtin && builtin->builtin == BuiltinId::BoxCreate && types.is_box(value.type))
                 || (builtin && builtin->builtin == BuiltinId::SyncCreate && types.is_lock(value.type))
+                // A scoped borrow is disjoint from all external carriers.
+                // Its temporary identity ends at Transfer, never at a free.
+                || (builtin && (builtin->builtin == BuiltinId::SyncRead || builtin->builtin == BuiltinId::SyncWrite)
+                    && types.is_storage(value.type))
                 || acquires_vector(types, value)
                 || (construct && types.get(value.type).resource)) {
                 events.push_back({Kind::Acquire, {target}});
@@ -407,6 +431,17 @@ bool replay(const Flow& flow, BlockId block, States states, const Summaries& sum
                 sources.push_back(entry[index]);
             }
             if (event.kind == Kind::Use) continue;
+            if (event.kind == Kind::Transfer) {
+                if (sources.size() != 1) return false;
+                auto result = entry;
+                for (const auto cell : event.targets)
+                    if (result.at(cell) == sources.front()) result[cell] = 0;
+                // No input pin, Task frame or unaccounted sibling may remain.
+                if (std::ranges::find(result, sources.front()) != result.end()) return false;
+                canonicalize(result);
+                next.insert(std::move(result));
+                continue;
+            }
             if (event.kind == Kind::Return) {
                 // Snapshot both outputs before the first terminal cleanup.
                 State row(entry.begin(), entry.begin() + flow.inputs.size());

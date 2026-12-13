@@ -17,8 +17,10 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
         // The payload may be a forward-declared struct at resolve_type().
         const auto element = model_.types.get(type).parameters.front();
         enum_layout(element, state, layout_struct, span);
-        if (!model_.types.is_plain_data(element))
-            throw DiagnosticError(DiagnosticKind::Semantic, kind == TypeKind::Box ? "Box requires a plain data element type" : "lock requires a plain data element type", span);
+        if (kind == TypeKind::Box && !model_.types.is_plain_data(element))
+            throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element type", span);
+        if (model_.types.is_lock(type) && !model_.types.is_lock_payload(element))
+            throw DiagnosticError(DiagnosticKind::Semantic, "lock requires plain data, Buffer, Vec or Box", span);
         return;
     }
     if (kind == TypeKind::Vec) {

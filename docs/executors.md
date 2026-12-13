@@ -149,7 +149,9 @@ For shared updates, pass a [Mutex or RwLock](specification.md#sync) and use
 `with` in the worker. All tasks share the same lock. A guard must end before
 a yield, sleep, new task, join or another acquisition. Waiting for the lock
 can block the OS thread, including the thread running a local executor.
-See [sync.tp](../examples/sync.tp).
+A lock can own a Buffer, Vec or Box. Move the resource into the lock before
+submitting tasks and pass the same lock to each worker. See [sync.tp](../examples/sync.tp)
+and [sync-managed.tp](../examples/sync-managed.tp).
 
 Mutable parameter access, receivers, direct FFI targets, pointers, views,
 arrays, sum types, Task and Executor handles and `@resource` wrappers are excluded. A releaser

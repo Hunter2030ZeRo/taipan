@@ -34,7 +34,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         const auto& type = tir.types.get(id);
         if (type.kind == TypeKind::Array && !tir.types.is_copy_value(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Internal, "managed array element in TIR", {});
-        if (tir.types.is_lock(id) && (type.parameters.size() != 1 || !tir.types.is_plain_data(type.parameters.front())))
+        if (tir.types.is_lock(id) && (type.parameters.size() != 1 || !tir.types.is_lock_payload(type.parameters.front())))
             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR lock payload", {});
         if (type.kind == TypeKind::Box && !tir.types.is_plain_data(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box payload", {});

@@ -31,6 +31,9 @@ with tempfile.TemporaryDirectory(prefix="sync ", dir=work) as directory:
     report = run(compiler, program, "--explain-memory")
     assert "synchronized access to Mutex[i32]" in report and "synchronized access to RwLock[i32]" in report
     assert "shared read; unlock checked on every exit" in report
+    for resource in ("Buffer", "Vec[i32]", "Box[i32]"):
+        assert re.search(r"protected " + re.escape(resource) + r" at value \d+ moved into lock without copying", report)
+        assert re.search(r"protected " + re.escape(resource) + r" at value \d+ borrow ends before unlock", report)
     proof = run(compiler, root / "examples/sync.tp", "--explain-memory").split("main:")[-1]
     assert "physical Buffer certificate: carriers=" in proof and "guarded releases=0" in proof
     libraries = ["-pthread", "-licuuc", "-licudata", "-lm", "-o", binary]
@@ -58,6 +61,15 @@ with tempfile.TemporaryDirectory(prefix="sync ", dir=work) as directory:
             assert run(binary) == "ok\n"
         run(compiler, root / "examples/sync.tp", "-o", binary)
         assert run(binary) == "2000\n"
+        run(compiler, root / "examples/sync-managed.tp", "--lto", "thin", "-o", binary)
+        assert run(binary) == "200\n201\n200\n"
+
+    run(compiler, root / "examples/sync-managed.tp", "--emit-llvm", "-o", ir)
+    demo = ir.read_text()
+    assert "@__taipan_vec_clone(" not in demo
+    for op in ("buffer_free", "vec_free", "alloc_free"):
+        assert demo.count("call void @__taipan_" + op + "(") == 1
+    assert demo.count("call void @__taipan_sync_free(") == 3
 
     # Two readers must be able to enter before either releases the lock.
     run(clang, "-O2", root / "tests/sync-readers.c", runtime, *includes, *libraries)
@@ -101,10 +113,84 @@ def main() -> None:
         ("e: auto = Executor(mode=\"local\")\n    with lock.lock() as n:\n        t: auto = Task(wait, executor=e)", "while holding a lock"),
         ("e: auto = Executor(mode=\"local\")\n    t: auto = Task(wait, executor=e)\n    with lock.lock() as n:\n        t.join()", "while holding a lock"),
         ("m: auto = Mutex[i32](True)", "expected i32"),
-        ("m: auto = RwLock[Buffer](Buffer(4))", "plain data"),
+        ("m: auto = RwLock[str](\"text\")", "plain data"),
         ("m: auto = Mutex[Mutex[i32]](lock)", "plain data"),
     ):
         source.write_text(prefix + body + "\n")
         run(compiler, source, "--check", error=msg)
     source.write_text("from std.sync import Mutex\n@no_alloc\ndef main() -> None:\n    m: auto = Mutex[i32](1)\n")
     run(compiler, source, "--check", error="may allocate")
+
+    # Moving into a lock consumes the last use of the unprotected identity.
+    managed = """from std.sync import Mutex, RwLock
+from std.concurrent import Task, Executor
+from alloc import Box
+
+struct Pair:
+    a: Buffer
+    b: Buffer
+
+def read(b: Buffer) -> u32:
+    return b.read(0)
+
+def alias(b: Buffer) -> Buffer:
+    return b
+
+def write(b: Buffer) -> None:
+    b.write(0, 100)
+
+def ignore(buf: Buffer) -> None:
+    return
+
+def mutate_hidden(buf: Buffer) -> None:
+    z: auto = alias(buf)
+    z.write(0, 13)
+
+def main() -> None:
+    b: auto = Buffer(1)
+    v: auto = Vec[i32]()
+    v.append(12)
+    p: auto = Box[i32](11)
+    """
+    for body, msg in (
+        ("x: auto = Mutex[Buffer](b)\n    print(b.read(0))", "live reference"),
+        ("old: auto = b\n    x: auto = Mutex[Buffer](b)\n    print(old.length())", "live reference"),
+        ("other: auto = Pair(b, Buffer(1))\n    x: auto = Mutex[Buffer](b)\n    print(other.a.read(0))", "live reference"),
+        ("v1: auto = v[:]\n    x: auto = Mutex[Vec[i32]](v)\n    print(v1[0])", "live reference"),
+        ("alias_b: auto = alias(b)\n    x: auto = RwLock[Buffer](alias_b)\n    print(b.read(0))", "live reference"),
+        ("x: auto = RwLock[Buffer](b)\n    with x.read() as d:\n        tmp: auto = d", "escape"),
+        ("x: auto = RwLock[Buffer](b)\n    with x.read() as d:\n        write(d)", "read-only"),
+        ("ex: auto = Executor(mode=\"local\")\n    t: auto = Task(read, b, executor=ex)\n    x: auto = Mutex[Buffer](b)\n    print(t.join())", "live Task capture"),
+        ("x: auto = Mutex[Buffer](b)\n    with x.lock() as d:\n        y: auto = RwLock[Buffer](d)", "escape"),
+        ("x: auto = Mutex[Box[i32]](p)\n    y: auto = Mutex[Box[i32]](p)", "live reference"),
+        ("x: auto = Mutex[Buffer](b)\n    with x.lock() as d:\n        d = Buffer(4)", "rebind"),
+        ("x: auto = Mutex[Buffer](b)\n    with x.lock() as d:\n        d.write(0, 14)\n        z: auto = alias(d)", "escape"),
+        ("pair: auto = Pair(b, Buffer(2))\n    g: auto = Mutex[Buffer](pair.a)\n    print(pair.a.length())", "live reference"),
+        ("pool: auto = Executor(mode=\"thread\")\n    t: auto = Task(ignore, b, executor=pool)\n    x: auto = Mutex[Buffer](b)\n    t.join()", "live Task capture"),
+        ("e: auto = Executor(mode=\"local\")\n    m: auto = RwLock[Buffer](b)\n    with m.read() as h:\n        t: auto = Task(read, h, executor=e)", "escape"),
+        ("g: auto = RwLock[Buffer](b)\n    with g.read() as x:\n        mutate_hidden(x)", "read-only"),
+        ("pair: auto = Pair(b, b)\n    g: auto = Mutex[Buffer](pair.a)\n    print(pair.b.length())", "live reference"),
+        ("x: auto = RwLock[Vec[i32]](v)\n    with x.read() as data:\n        data.append(42)", "read-only"),
+        ("x: auto = RwLock[Vec[i32]](v)\n    with x.read() as data:\n        data.pop()", "read-only"),
+        ("x: auto = RwLock[Vec[i32]](v)\n    with x.read() as data:\n        data[0] = 2", "read-only"),
+        ("x: auto = RwLock[Box[i32]](p)\n    with x.read() as data:\n        *data = 1", "read-only"),
+        ("x: auto = RwLock[Buffer](b)\n    with x.read() as data:\n        data.write(0, 7)", "read-only"),
+        ("x: auto = Mutex[Vec[i32]](v)\n    with x.lock() as data:\n        sub: auto = data[:]", "cannot escape"),
+        ("x: auto = Mutex[Buffer](b)\n    with x.lock() as data:\n        a: auto = Pair(data, Buffer(1))", "cannot escape"),
+        ("x: auto = Mutex[Buffer](b)\n    with x.lock() as data:\n        b = data", "cannot escape"),
+        ("x: auto = Mutex[Buffer](b)\n    with x.lock() as data:\n        e: auto = Executor(mode=\"local\")", "while holding a lock"),
+        ("x: auto = Mutex[Buffer](b)\n    again: auto = b", "live reference"),
+        ("x: auto = Mutex[Buffer](b)\n    if v[0] > 0:\n        print(b.length())", "live reference"),
+        ("for i in range(2):\n        x: auto = Mutex[Buffer](b)", "live reference"),
+        ("x: auto = RwLock[Box[i32]](p)\n    print(*p)", "live reference"),
+    ):
+        source.write_text(managed + body + "\n")
+        run(compiler, source, "--check", error=msg)
+
+    for routine, msg in (
+        ("def take(buf: Buffer) -> Mutex[Buffer]:\n    return Mutex[Buffer](buf)", "borrowed parameter"),
+        ("def leak(m: Mutex[Buffer]) -> Buffer:\n    with m.lock() as buf:\n        return buf", "cannot escape"),
+        ("def leak(m: RwLock[Vec[i32]]) -> Vec[i32]:\n    with m.read() as v:\n        return v", "cannot escape"),
+    ):
+        source.write_text("from std.sync import Mutex, RwLock\n" + routine + "\n")
+        run(compiler, source, "--check", error=msg)

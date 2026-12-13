@@ -41,7 +41,11 @@ std::vector<ValueId> operands(const TirValue& value) {
     }
     if (const auto* index = std::get_if<TirSliceIndex>(&value.kind)) return {index->object, index->index};
     if (const auto* call = std::get_if<TirCall>(&value.kind)) return call->arguments;
-    if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) return call->arguments;
+    if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
+        // The acquisition passed to unlock is a lifetime token, not a reader.
+        if (call->builtin == BuiltinId::SyncUnlock) return {call->arguments.at(0)};
+        return call->arguments;
+    }
     if (const auto* construct = std::get_if<TirConstruct>(&value.kind)) return construct->arguments;
     if (const auto* construct = std::get_if<TirEnumConstruct>(&value.kind)) return construct->arguments;
     if (const auto* tag = std::get_if<TirTag>(&value.kind)) return {tag->object};
@@ -137,7 +141,11 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 } else if (acquires_vector(tir.types, value)) origin.insert(id.value);
                 else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call
                     && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate
-                        || call->builtin == BuiltinId::SyncCreate)) origin.insert(id.value);
+                        || call->builtin == BuiltinId::SyncCreate || call->builtin == BuiltinId::SyncWrite
+                        || call->builtin == BuiltinId::SyncRead)) {
+                    origin.insert(id.value);
+                    borrowed = call->builtin == BuiltinId::SyncRead;
+                }
                 else if (std::holds_alternative<TirCall>(value.kind)) origin.insert(id.value);
                 else if (std::holds_alternative<TirField>(value.kind)) origin.insert(id.value);
                 else throw DiagnosticError(DiagnosticKind::Internal, "invalid Buffer value producer", value.span);

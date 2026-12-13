@@ -728,7 +728,8 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   [private executor core](task-executor.md) remains freestanding and allocation-free;
   that does not make the hosted adapter a freestanding source API.
 - [`std.sync`](specification.md#sync) provides hosted `Mutex[T]` and `RwLock[T]`
-  with scoped read or exclusive access to plain data. Task frames retain
+  with scoped read or exclusive access to plain data, Buffer, Vec or Box.
+  Managed payloads move into the lock on their last use. Task frames retain
   shared locks through join. The compiler checks guard exits and rejects
   nested locking or suspension while a guard is active.
 - Integer arithmetic is checked in all builds. Fixed-width bitwise operations
