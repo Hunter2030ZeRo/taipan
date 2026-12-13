@@ -1,0 +1,28 @@
+proto Measured:
+    def value(self) -> f64
+
+@follows(Measured)
+struct Scale:
+    factor: f64
+
+    def double(self) -> None:
+        self.factor = self.factor * 2.0
+
+    def value(self) -> f64:
+        return self.factor
+
+def measure[T: Measured](item: T) -> f64:
+    return item.value()
+
+def calibrate(text: str) -> f64:
+    scale: auto = Scale(float(text))
+    scale.double()
+    return measure(scale)
+
+comptime Label: str = "  Straße  ".strip().upper()
+comptime Factor: f64 = calibrate("1.25")
+
+def main() -> None:
+    assert(Factor == calibrate("1.25"))
+    print(Label)
+    print(Factor)

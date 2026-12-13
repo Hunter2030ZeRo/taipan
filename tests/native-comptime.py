@@ -10,7 +10,9 @@ embedded = sys.argv[6].upper() in ("ON", "TRUE", "1")
 
 
 def run(*args):
-    return subprocess.run(args, capture_output=True, check=True, text=True, timeout=60).stdout
+    result = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, (args, result.stderr)
+    return result.stdout
 
 
 with tempfile.TemporaryDirectory(prefix="comptime ", dir=work) as temporary:
@@ -30,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix="comptime ", dir=work) as temporary:
         assert run(binary) == expected
 
     source = directory / "compare.tp"
-    source.write_text("""from core.mem import size_of, align_of
+    source.write_text(r"""from core.mem import size_of, align_of
 
 struct Record[T, comptime N: i64]:
     flag: bool
@@ -43,21 +45,62 @@ def mix(n: i64) -> i64:
         total = total + (i - 11) // 3 + (i - 11) % 3
     return total
 
+def normalize(text: str) -> str:
+    return text.strip().casefold()[::-1]
+
+def narrow(x: f32) -> f32:
+    return (x + 1.0) - x
+
+proto Addable[R]:
+    def add(self, other: R) -> Self
+
+@follows(Addable[Counter])
+struct Counter:
+    n: i64
+    def add(self, other: Counter) -> Self:
+        return Counter(self.n + other.n)
+    def bump(self) -> None:
+        self.n = self.n + 1
+
+def combine[T: Addable[T]](a: T, b: T) -> T:
+    return a.add(b)
+
+def advance(n: i64) -> i64:
+    current: auto = Counter(n)
+    saved: auto = current
+    current.bump()
+    return combine(saved, current).n
+
 def main() -> None:
     comptime answer: auto = mix(64)
     comptime size: auto = size_of[Record[i32, 2]]()
     comptime alignment: auto = align_of[Record[i32, 2]]()
     comptime data: Array[u8, 3] = [2, 4, 255]
+    comptime text: str = normalize("  Straße\0가  ")
+    comptime rounded: f32 = narrow(16777216.0)
+    comptime inf: f64 = 1.0 / 0.0
+    comptime nan: f64 = 0.0 / 0.0
+    comptime negative_zero: f64 = -0.0
+    comptime result: i64 = advance(20)
     assert(size == size_of[Record[i32, 2]]())
     assert(alignment == align_of[Record[i32, 2]]())
     assert(mix(64) == answer)
+    assert(text == normalize("  Straße\0가  "))
+    assert(rounded == 0.0 and rounded == narrow(16777216.0))
+    assert(inf > 0.0 and 1.0 / negative_zero == -inf)
+    assert(nan != nan)
+    assert(result == 41 and result == advance(20))
     print(answer)
     print(data[-1])
     print(size)
     print(alignment)
+    print(text)
 """)
     run(compiler, source, "--emit-llvm", "-o", ir)
+    code = ir.read_text()
+    for name in ("mix", "normalize", "narrow", "advance"):
+        assert len(re.findall(rf"call .*@{name}\(", code)) == 1, name
     reference = sum((i - 11) // 3 + (i - 11) % 3 for i in range(64))
     for optimization in ("-O0", "-O3"):
         run(clang, optimization, ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
-        assert run(binary) == f"{reference}\n255\n16\n4\n"
+        assert run(binary) == f"{reference}\n255\n16\n4\n가\x00essarts\n"

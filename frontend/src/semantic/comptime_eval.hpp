@@ -16,14 +16,25 @@ struct Value {
     AstNamedType type;
     std::uint64_t bits{};
     std::vector<Value> fields{};
+    std::string text{};
     Scalar scalar_value(Span span) const;
 };
-struct Binding { Value value; bool frozen{}; };
+struct Binding { Value value; bool frozen{}; bool written{}; };
+// Field paths remain valid if evaluating an argument or RHS replaces a
+// parent aggregate. Never hold a reference into its fields during eval().
+struct Place {
+    Binding* root{};
+    std::vector<std::size_t> fields;
+    bool conflict{};
+    Value& get() const;
+    bool overlaps(const Place& other) const;
+};
 using Scope = std::map<std::string, Binding>;
 struct Frame {
     Scope locals;
     ComptimeBindings parameters;
     AstNamedType result{"None", {}};
+    std::vector<Place> receivers;
 };
 
 enum class Exit { Next, Break, Continue, Return };
@@ -31,6 +42,8 @@ struct Flow {
     Exit exit{Exit::Next};
     Value value{AstNamedType{"None", {}}};
 };
+
+void check_type(const AstNamedType& type, const AstNamedType& expected, Span span);
 
 struct Evaluator {
     explicit Evaluator(const Ast& ast) : ast(ast) {}
@@ -45,9 +58,16 @@ struct Evaluator {
     void declare(Frame& frame, const AstVariableStmt& variable, Span span);
     const AstStruct* structure(const std::string& name) const;
     void charge(Span span, std::size_t cost = 1);
+    void validate_value_type(Frame& frame, const AstNamedType& type);
     static Value scalar_value(Scalar value, Span span);
     static Value parameter(const AstNamedType& arg);
 private:
+    Value text_value(std::string text, Span span);
+    Value text_binary(BinaryOp op, const Value& left, const Value& right, Span span);
+    Value text_index(Frame& frame, const Value& value, AstExprId key, Span span);
+    Value text_slice(Frame& frame, const Value& value, const AstSliceExpr& slice, Span span);
+    Value text_method(Frame& frame, const Value& receiver, const std::string& name, const AstCallExpr& call, Span span);
+    std::size_t text_length(const Value& value, Span span);
     std::size_t remaining_ = 1'000'000;
     unsigned depth_{};
     const AstFunction* function(const std::string& name) const;
@@ -57,10 +77,20 @@ private:
                     const AstNamedType& expected, ComptimeBindings& bindings, std::vector<std::optional<Value>>& evaluated);
     Value construct(Frame& frame, const AstStruct& structure, const AstCallExpr& call, Span span,
                     const AstTypeApplyExpr* applied, const AstNamedType& expected);
-    std::string hint(const Frame& frame, AstExprId id) const;
+    AstNamedType type_hint(const Frame& frame, AstExprId id) const;
+    std::string hint(const Frame& frame, AstExprId id) const { return type_hint(frame, id).name; }
     std::size_t field(const Value& value, const std::string& name, Span span) const;
     std::size_t index(Frame& frame, const Value& value, AstExprId key);
-    Value& destination(Frame& frame, AstExprId id);
+    std::optional<Place> destination(Frame& frame, AstExprId id, bool allow_index);
+    void assign(Frame& frame, const Place& place, Value value, Span span);
+    const AstFunction* method(const AstStruct& owner, const std::string& name) const;
+    Value member_call(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
+    Value invoke(Frame& frame, Frame& nested, const AstFunction& target, const AstCallExpr& call, Span span,
+                 std::vector<std::optional<Value>> evaluated = {});
+    bool float_literal(AstExprId id) const;
+    Value numeric_builtin(Frame& frame, const std::string& name, const std::vector<AstExprId>& args,
+                          const AstNamedType& expected, Span span);
+    Value builtin(Frame& frame, const std::string& name, const std::vector<AstExprId>& args, Span span);
     Flow loop(Frame& frame, const AstForStmt& stmt, Span span);
     Flow execute(Frame& frame, const AstStmt& stmt);
     std::pair<std::uint64_t, std::uint64_t> layout(Frame& frame, AstNamedType type);

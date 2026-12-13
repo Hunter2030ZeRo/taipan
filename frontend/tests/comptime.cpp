@@ -95,6 +95,38 @@ def captured() -> i64:
     add: auto = lambda x: x + bias
     return add(count(empty))
 )");
+#if TAIPAN_COMPTIME_ICU
+        (void)analyze_source(R"tp(def banner(text: str, n: i64) -> str:
+    return (text.strip().upper() + "!") * n
+
+comptime label: str = banner("  가\0ß🙂  ", 2)
+comptime:
+    assert(label == "가\0SS🙂!가\0SS🙂!" and len(label) == 12)
+    assert(label[-2] == "🙂" and label[4::-2] == "🙂S가")
+    assert(label.find("🙂") == 4 and label.count("\0") == 2)
+    assert(label.replace("SS", "s", 1) == "가\0s🙂!가\0SS🙂!")
+    assert("Straße".casefold() == "strasse" and "가".isalpha())
+)tp");
+#else
+        reject("comptime x: str = \"가\".upper()\n", "ICU");
+#endif
+        (void)analyze_source(R"tp(def halfway(x: f64, y: f64) -> f64:
+    return (x + y) / 2.0
+
+comptime:
+    assert("!가!".strip("!") == "가" and (2 * "x").isascii())
+    assert(chr(0) == "\0" and char("가") == '가' and ord("🙂") == 128578)
+    assert(str('가') + str(True) + str(None) == "가TrueNone")
+    assert(float(" 2.5e1 ") == 25.0 and str(2.5) == "2.5" and int("ff", 16) == 255)
+    assert(bool("0") and not bool("") and not bool(-0.0))
+    assert(abs(-3.25) == 3.25 and min(1.5, 2) == 1.5 and max([1, 2.5]) == 2.5)
+    assert(sum([1.25, 0.75], 0.5) == 2.5 and sum([], 0.25) == 0.25)
+    assert(halfway(0.25, 0.75) == 1 / 2)
+    assert(f64(f32(16777217.0)) == 16777216.0)
+    assert(1.0 / -0.0 < 0.0)
+    nan: f64 = 0.0 / 0.0
+    assert(nan != nan and not (nan <= nan))
+)tp");
         reject("def f() -> None:\n    comptime a: auto = [1, 2]\n    a[0] = 3\n", "cannot modify a comptime");
         reject("comptime:\n    assert(False)\n", "assertion failed");
         reject("comptime a: u8 = 255 + 1\n", "overflow");
@@ -102,8 +134,38 @@ def captured() -> i64:
         reject("comptime a: auto = 1 << 64\n", "shift");
         reject("comptime a: auto = [1, 2][2]\n", "bounds");
         reject("comptime a: bool = 1\n", "expected bool");
+        reject("comptime a: auto = \"x\" * 10000000\n", "limit");
+        reject("comptime a: auto = float(\"2x\")\n", "invalid numeric");
+        reject("comptime a: auto = int(1.0 / 0.0)\n", "overflow");
+        reject("comptime a: auto = ord(\"ab\")\n", "Unicode scalar");
+        reject("comptime a: auto = \"a\".split()\n", "runtime collection");
         reject("comptime a: auto = Buffer(2)\n", "Buffer");
-        reject("comptime a: auto = 1.0\n", "unsupported");
+        reject("comptime a: auto = \"가\"[1]\n", "bounds");
+        reject("comptime a: auto = \"🙂\"[::0]\n", "zero");
+        reject(R"(struct Counter:
+    n: i64
+    def bump(self) -> None:
+        self.n = self.n + 1
+comptime counter: auto = Counter(0)
+comptime:
+    counter.bump()
+)", "comptime");
+        reject(R"(struct Cell:
+    x: i64
+    def put(self, n: i64) -> i64:
+        self.x = n
+        return n
+comptime:
+    cell: auto = Cell(1)
+    cell.put(cell.put(2))
+)", "overlapping receiver");
+        reject(R"(struct Logger:
+    def log(self) -> None:
+        print(1)
+comptime:
+    logger: auto = Logger()
+    logger.log()
+)", "comptime");
         reject("comptime:\n    unsafe:\n        print(1)\n", "unsafe");
         reject("comptime:\n    for i in range(0, 2, 0):\n        assert(True)\n", "zero");
         reject("comptime:\n    while True:\n        continue\n", "limit");

@@ -593,7 +593,10 @@ just to reach another helper. Embedded ELF linking supplies ICU with as-needed
 selection, and --build-inputs conservatively reports its resolved files for Hiss
 cache fingerprints. Object/LLVM consumers supply the runtime archive and, when
 using Unicode strip/case operations, ICU libraries. The standalone frontend
-continues to require neither LLVM nor ICU. See [builtin functions](builtins.md)
+builds without LLVM. It detects ICU for compile-time Unicode operations. A
+build without ICU diagnoses case mapping, default whitespace stripping and
+Unicode classification at compile time. UTF-8 validation, indexing, search,
+explicit strip sets and `isascii` work in either configuration. See [builtin functions](builtins.md)
 for the expanded Python-style numeric, reduction, truth and character calls.
 
 f32/f64 literals accept decimal and exponent forms (including .5, 1., 1e3).
@@ -707,10 +710,17 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   Generic substitution is implemented through frontend instance elaboration.
 - [Compile-time evaluation](../examples/comptime.tp) supports immutable module
   and local bindings, scoped blocks, ordinary function calls and recursion.
-  The frontend evaluates checked integer, boolean, character, array and plain
-  struct operations before runtime lowering. Generic bodies are prepared after
-  substitution. Configuration-dependent effects, unsafe operations, FFI,
-  managed allocations, method dispatch and floating/string evaluation are excluded.
+  The frontend folds checked integers, IEEE f32/f64 values, booleans, characters,
+  UTF-8 strings, fixed arrays and closed structs before runtime lowering.
+  [String and numeric conversions](../examples/comptime-values.tp) share
+  parsing rules with ordinary constant checking. Stored floats round-trip through
+  typed literals. Strings retain embedded NUL bytes. Calls can use associated
+  functions, instance methods and inferred or explicit generic arguments.
+  Receiver writes are applied to the caller's local field path after the call.
+  Folded generic calls retain their concrete bounds for the usual conformance
+  checks even if no runtime specialization is needed. Generic bodies are
+  prepared after substitution. Unsafe operations, FFI, external effects,
+  managed storage and Vec-based string operations remain excluded.
   Expression depth and evaluation work are bounded. See section 9 of the
   [specification](specification.md) for details.
 - Semantic annotations include lifetime dependency metadata and an `Inferred` access mode.

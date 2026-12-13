@@ -53,6 +53,10 @@ def cols[T, comptime R: i64, comptime C: i64](m: Matrix[T, R, C]) -> i64:
 enum Batch[T, comptime N: i64]:
     Items(xs: Array[T, N])
 
+comptime matrix: auto = Matrix[i32, 2, 2]([[1, 2], [3, 4]])
+comptime:
+    assert(matrix.cells() == 4 and cols(matrix) == 2)
+
 def test(xs: Array[Array[i32, 2], 3]) -> None:
     m: auto = Matrix(xs)
     print(cols(m))
@@ -70,6 +74,10 @@ struct Row:
 
 def take[T: Sized[2]](x: T) -> Array[i32, 2]:
     return x.row()
+
+comptime:
+    assert(take(Row())[0] == 1)
+    assert(take[Row](Row())[1] == 2)
 
 def test() -> None:
     print(take(Row())[0])
@@ -134,14 +142,51 @@ def test() -> None:
         assert(inferred == 3 and inferred == explicit and explicit == literal)
         assert(typed == 42)
         assert(identity(2) + 1 == 3)
+        assert(identity(2.5) == 2.5)
+        assert(identity[str]("가") == "가")
+)");
+        (void)analyze_source(R"(struct Pair[T]:
+    a: T
+    b: T
+    def make(a: T, b: T) -> Self:
+        return Pair[T](a, b)
+    def first(self) -> T:
+        return self.a
+    def swap(self) -> None:
+        tmp: T = self.a
+        self.a = self.b
+        self.b = tmp
+
+def extract[T](p: Pair[T]) -> T:
+    return p.first()
+
+comptime:
+    pair: auto = Pair[str].make("one", "two")
+    saved: auto = pair
+    pair.swap()
+    assert(extract(pair) == "two" and saved.first() == "one")
+    assert(Pair[f32].make(0.25, 0.5).first() == 0.25)
 )");
         reject(R"(proto HasValue:
     def value(self) -> i64
+struct Implicit:
+    def value(self) -> i64:
+        return 1
 def only[T: HasValue](x: T) -> i64:
-    return 1
+    return x.value()
 def test() -> None:
-    comptime x: auto = only(2)
-)", "proto constraints");
+    comptime x: auto = only(Implicit())
+)", "required proto");
+        reject(R"(proto Tagged[comptime N: i64]:
+    def tag(self) -> i64
+@follows(Tagged[1])
+struct First:
+    def tag(self) -> i64:
+        return 1
+def second[T: Tagged[2]](x: T) -> i64:
+    return x.tag()
+comptime x: auto = second[First](First())
+)", "required proto");
         reject(R"(def same[comptime N: i64](a: Array[i32, N], b: Array[i32, N]) -> None:
     return
 def test() -> None:
@@ -167,6 +212,9 @@ def test(xs: Array[i32, 128]) -> None:
     return N
 )", "cannot reassign a comptime parameter");
         reject(R"(def f[comptime N: str]() -> None:
+    return
+)", "comptime parameter");
+        reject(R"(def f[comptime N: f32]() -> None:
     return
 )", "comptime parameter");
         std::cout << "value generic inference, normalization, constraints and diagnostics passed\n";

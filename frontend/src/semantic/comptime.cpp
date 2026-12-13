@@ -22,11 +22,13 @@ struct Prepare {
     explicit Prepare(Ast& ast) : ast(ast), evaluator(ast) { evaluator.load_globals(); }
 
     AstExpr materialize(const Value& value, Span span) {
-        evaluator.charge(span);
+        evaluator.charge(span, 1 + value.text.size());
         const auto& type = value.type;
         if (type.name == "bool") return {AstBoolExpr{value.bits != 0}, span, type};
         if (type.name == "char") return {AstCharExpr{static_cast<std::uint32_t>(value.bits)}, span, type};
         if (integer(type.name)) return {AstIntegerExpr{spelling(value.scalar_value(span))}, span, type};
+        if (floating(type.name)) return {AstFloatExpr{spelling(value.scalar_value(span))}, span, type};
+        if (type.name == "str") return {AstStringExpr{value.text}, span, type};
         std::vector<AstExprId> children;
         for (auto& field : value.fields) children.push_back(ast.add_expr(materialize(field, span)));
         if (type.name == "Array") return {AstArrayExpr{std::move(children)}, span, type};
@@ -206,7 +208,7 @@ struct Prepare {
 }
 
 bool comptime_scalar(const AstNamedType& type) {
-    return type.arguments.empty() && !type.pointers && ct::scalar(type.name);
+    return type.arguments.empty() && !type.pointers && ct::scalar(type.name) && !ct::floating(type.name);
 }
 
 AstNamedType comptime_argument(const Ast& ast, AstNamedType arg, const AstNamedType& expected, const ComptimeBindings& bindings) {

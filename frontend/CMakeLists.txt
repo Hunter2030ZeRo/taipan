@@ -5,6 +5,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include(CTest)
 endif()
 
+if(NOT TARGET ICU::uc)
+    find_package(ICU QUIET COMPONENTS uc data)
+endif()
+
 add_library(taipan_frontend
     src/frontend.cpp
     src/foreign.cpp
@@ -20,7 +24,9 @@ add_library(taipan_frontend
     src/semantic/generic.cpp
     src/semantic/comptime.cpp
     src/semantic/comptime_eval.cpp
+    src/semantic/comptime_call.cpp
     src/semantic/comptime_scalar.cpp
+    src/semantic/comptime_string.cpp
     src/semantic/comptime_layout.cpp
     src/semantic/instantiate.cpp
     src/semantic/pointer.cpp
@@ -32,6 +38,10 @@ add_library(taipan_frontend
 )
 add_library(taipan::frontend ALIAS taipan_frontend)
 target_compile_features(taipan_frontend PUBLIC cxx_std_23)
+if(TARGET ICU::uc)
+    set_property(SOURCE src/semantic/comptime_string.cpp APPEND PROPERTY COMPILE_DEFINITIONS TAIPAN_COMPTIME_ICU=1)
+    target_link_libraries(taipan_frontend PRIVATE ICU::uc ICU::data)
+endif()
 set_target_properties(taipan_frontend PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(taipan_frontend PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -83,6 +93,9 @@ if(BUILD_TESTING)
     add_test(NAME frontend_foreign_pipeline COMMAND taipan_frontend_foreign_tests)
     add_executable(taipan_frontend_comptime_tests tests/comptime.cpp)
     target_link_libraries(taipan_frontend_comptime_tests PRIVATE taipan_frontend)
+    if(TARGET ICU::uc)
+        target_compile_definitions(taipan_frontend_comptime_tests PRIVATE TAIPAN_COMPTIME_ICU=1)
+    endif()
     add_test(NAME frontend_comptime_pipeline COMMAND taipan_frontend_comptime_tests)
     add_executable(taipan_frontend_value_generic_tests tests/value-generics.cpp)
     target_link_libraries(taipan_frontend_value_generic_tests PRIVATE taipan_frontend)

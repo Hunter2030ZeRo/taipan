@@ -271,6 +271,10 @@ public:
   // Layout queries disappear during folding. Keep their concrete subjects
   // for normal semantic validation, including generic protocol constraints.
   mutable std::map<std::string, AstNamedType> comptime_layouts;
+  mutable std::map<std::string, AstNamedType> comptime_values;
+  // Folded calls also need their concrete protocol bounds checked, even if
+  // no runtime specialization of this function is ever emitted.
+  mutable std::map<std::string, AstNamedType> comptime_calls;
   std::vector<AstImport> imports;
   std::vector<AstModuleImport> module_imports;
   std::vector<AstForeignAlias> foreign_types;

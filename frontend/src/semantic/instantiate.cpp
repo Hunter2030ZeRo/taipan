@@ -303,7 +303,12 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
 
 void Semantic::generic_bounds() {
     if (!generics_) return;
-    const auto instances = generics_->instances();
+    auto instances = generics_->instances();
+    for (const auto& [key, call] : ast_.comptime_calls) {
+        const auto* target = generics_->function(call.name);
+        if (!target) throw DiagnosticError(DiagnosticKind::Semantic, "unknown comptime generic: " + call.name, call.span);
+        instances.push_back({key, target->generics, call.arguments, call.span});
+    }
     for (const auto& instance : instances) {
         std::map<std::string, AstNamedType> bindings;
         for (std::size_t i = 0; i < instance.parameters.size(); ++i) bindings.emplace(instance.parameters[i].name, instance.arguments[i]);

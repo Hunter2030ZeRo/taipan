@@ -1230,6 +1230,11 @@ SemanticModel Semantic::analyze() {
     if (!model_.types.has_plain_layout(type))
       throw DiagnosticError(DiagnosticKind::Semantic, "core.mem layout requires plain data or a pointer: " + name, subject.span);
   }
+  for (const auto& [name, subject] : ast_.comptime_values) {
+    const auto type = resolve_type(subject);
+    if (model_.types.has_mutable_resource(type))
+      throw DiagnosticError(DiagnosticKind::Semantic, "comptime: cannot evaluate a managed resource: " + name, subject.span);
+  }
   generic_bounds();
   for (const auto &function : ast_.functions()) {
     locals_.clear();

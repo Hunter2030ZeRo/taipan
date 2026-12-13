@@ -1,48 +1,14 @@
 #include "taipan/semantic/semantic.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/support/integer.h"
-#include "taipan/support/numeric_parse.h"
+#include "comptime_scalar.hpp"
 #include "taipan/support/utf8.h"
 #include "taipan/semantic/bits.hpp"
 #include <bit>
 #include <charconv>
 #include <cmath>
-#include <limits>
 
 namespace taipan {
-namespace {
-// from_chars reports both overflow and rounded-to-zero underflow as range
-// errors. Compare decimal orders without capping the exponent to a fixed size
-// or adding potentially overflowing signed magnitudes.
-double floating_range_result(std::string_view digits) {
-    const bool negative = digits.starts_with('-');
-    if (negative || digits.starts_with('+')) digits.remove_prefix(1);
-    const auto exponent_at = digits.find_first_of("eE");
-    const auto significand = digits.substr(0, exponent_at);
-    const auto dot = significand.find('.');
-    auto order = static_cast<std::int64_t>(dot == std::string_view::npos ? significand.size() : dot);
-    for (const auto ch : significand) {
-        if (ch == '0' || ch == '.') { if (ch != '.') --order; }
-        else break;
-    }
-    bool large = order > 0;
-    if (exponent_at != std::string_view::npos) {
-        auto exponent = digits.substr(exponent_at + 1);
-        const bool minus = exponent.starts_with('-');
-        if (minus || exponent.starts_with('+')) exponent.remove_prefix(1);
-        std::uint64_t magnitude = 0;
-        for (const auto ch : exponent) {
-            const auto digit = static_cast<unsigned>(ch - '0');
-            magnitude = magnitude > (UINT64_MAX - digit) / 10 ? UINT64_MAX : magnitude * 10 + digit;
-        }
-        if (minus) large = order > 0 && magnitude < static_cast<std::uint64_t>(order);
-        else large = order >= 0 ? order > 0 || magnitude > 0
-            : magnitude > static_cast<std::uint64_t>(-(order + 1)) + 1;
-    }
-    const auto value = large ? std::numeric_limits<double>::infinity() : 0.0;
-    return negative ? -value : value;
-}
-}
 std::optional<std::string_view> Semantic::constant_string(AstExprId id) const {
     if (const auto* literal = std::get_if<AstStringExpr>(&ast_.expr(id).kind)) return literal->value;
     if (const auto symbol = model_.expressions.at(id).symbol)
@@ -246,10 +212,7 @@ std::optional<Semantic::IntegerConstant> Semantic::constant_integer(AstExprId id
                 if (!argument) return {};
                 base = static_cast<std::int64_t>(argument->bits);
             }
-            std::int64_t value = 0;
-            const auto error = taipan_parse_integer_text(text->data(), text->size(), base, &value);
-            if (error) throw DiagnosticError(DiagnosticKind::Semantic, taipan_parse_error_message(error), ast_.expr(id).span);
-            return result(static_cast<std::uint64_t>(value));
+            return result(ct::parse_int(*text, base, ast_.expr(id).span).bits);
         }
         if (builtin == BuiltinId::IntConvert)
             if (const auto value = constant_boolean(call->arguments.front())) return result(*value);
@@ -328,19 +291,7 @@ std::optional<double> Semantic::constant_float(AstExprId id) const {
     const std::string* text = nullptr;
     if (const auto* literal = std::get_if<AstFloatExpr>(&kind)) text = &literal->text;
     if (const auto* literal = std::get_if<AstIntegerExpr>(&kind)) text = &literal->text;
-    if (text) {
-        double value{};
-        std::errc error;
-        if (info.type == model_.types.f32()) {
-            float narrowed{};
-            error = std::from_chars(text->data(), text->data() + text->size(), narrowed).ec;
-            value = narrowed;
-        } else error = std::from_chars(text->data(), text->data() + text->size(), value).ec;
-        if (error == std::errc::result_out_of_range) {
-            value = floating_range_result(*text);
-        } else if (error != std::errc{}) return {};
-        return value;
-    }
+    if (text) return ct::float_value(ct::literal(*text, model_.types.name(info.type), ast_.expr(id).span));
     if (const auto* unary = std::get_if<AstNegateExpr>(&kind)) {
         if (const auto input = constant_float(unary->operand)) return round(-*input);
     }
@@ -375,24 +326,9 @@ std::optional<double> Semantic::constant_float(AstExprId id) const {
         }
         if (builtin != BuiltinId::Float32 && builtin != BuiltinId::Float64 && builtin != BuiltinId::FloatConvert) return {};
         if (call->arguments.empty()) return 0;
-        if (builtin == BuiltinId::FloatConvert) if (const auto text = constant_string(call->arguments.front())) {
-            std::size_t size = 0;
-            if (taipan_parse_float_text(text->data(), text->size(), nullptr, &size))
-                throw DiagnosticError(DiagnosticKind::Semantic, "invalid numeric string", ast_.expr(id).span);
-            std::string normalized(size + 1, '\0');
-            (void)taipan_parse_float_text(text->data(), text->size(), normalized.data(), &size);
-            normalized.resize(size);
-            std::string_view input = normalized;
-            if (input.starts_with('+')) input.remove_prefix(1);
-            double value = 0;
-            const auto parsed = std::from_chars(input.data(), input.data() + input.size(), value);
-            if (parsed.ec == std::errc::result_out_of_range) {
-                return floating_range_result(input);
-            }
-            if (parsed.ec != std::errc{} || parsed.ptr != input.data() + input.size())
-                throw DiagnosticError(DiagnosticKind::Semantic, "invalid numeric string", ast_.expr(id).span);
-            return value;
-        }
+        if (builtin == BuiltinId::FloatConvert)
+            if (const auto text = constant_string(call->arguments.front()))
+                return ct::float_value(ct::parse_float(*text, ast_.expr(id).span));
         if (builtin == BuiltinId::FloatConvert)
             if (const auto value = constant_boolean(call->arguments.front())) return *value ? 1.0 : 0.0;
         if (const auto input = constant_float(call->arguments.front())) return round(*input);
