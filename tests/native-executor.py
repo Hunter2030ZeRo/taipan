@@ -249,7 +249,7 @@ CONCURRENT = 'from std.concurrent import Task, Executor\n\n'
 
 PROGRAM = CONCURRENT + '''import std.concurrent as io
 from std.concurrent import read_byte, write_byte
-import std.timer as clock
+import std.time as clock
 @extern("C")
 def open_streams() -> None
 @extern("C")
@@ -841,12 +841,12 @@ def main() -> None:
 
     # Both zero-delay yield and timed suspension must run the other ready
     # callback before resuming. This also exercises mixed std namespaces.
-    source.write_text('''import std.concurrent, std.timer
+    source.write_text('''import std.concurrent, std.time
 from std.concurrent import Task, Executor
 
 def pause(delay: i64) -> None:
     print(1)
-    std.timer.sleep_ms(delay)
+    std.time.sleep_ms(delay)
     print(3)
 
 def mark() -> None:
@@ -865,7 +865,7 @@ def main() -> None:
         assert run(binary).stdout == b"1\n2\n3\n" * 2
 
     # A timer on its own must not pull in the hosted executor or its stacks.
-    source.write_text('''from std.timer import sleep_ms as wait
+    source.write_text('''from std.time import sleep_ms as wait
 def main() -> None:
     wait(0)
     wait(1)
@@ -879,7 +879,7 @@ def main() -> None:
             assert unused not in symbols, symbols
 
     for delay, message in ((-1, "negative sleep_ms duration"), (9223372036854775807, "duration is too large")):
-        source.write_text(f'''from std.timer import sleep_ms
+        source.write_text(f'''from std.time import sleep_ms
 def pause(delay: i64) -> None:
     sleep_ms(delay)
 
@@ -890,7 +890,7 @@ def main() -> None:
         run(binary, failure=True, contains=message, timeout=5)
 
     # Importing the modules alone must not link their hosted providers.
-    source.write_text(CONCURRENT + 'import std.timer\ndef main() -> None:\n    return\n')
+    source.write_text(CONCURRENT + 'import std.time\ndef main() -> None:\n    return\n')
     run(compiler, source, "-o", binary)
     symbols = run("nm", binary).stdout
     assert b"__taipan_task_" not in symbols and b"__taipan_executor_" not in symbols, symbols

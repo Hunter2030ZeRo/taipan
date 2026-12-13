@@ -18,6 +18,7 @@ add_library(memprove STATIC
     src/analysis/resource_carriers.cpp
     src/analysis/execution.cpp
     src/analysis/buffer_lifetime.cpp
+    src/analysis/buffer_bounds.cpp
 )
 add_library(taipan::memprove ALIAS memprove)
 target_compile_features(memprove PUBLIC cxx_std_23)
@@ -63,10 +64,13 @@ if(memprove_lean_available)
     set(native_release ${CMAKE_CURRENT_SOURCE_DIR}/include/analysis/release_rules.hpp)
     set(generated_release ${CMAKE_CURRENT_BINARY_DIR}/release_rules.hpp)
     set(native_buffer_lifetime ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/buffer_lifetime_rules.hpp)
+    set(native_buffer_bounds ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/buffer_bounds_rules.hpp)
     set(generated_buffer_lifetime ${CMAKE_CURRENT_BINARY_DIR}/buffer_lifetime_rules.hpp)
+    set(generated_buffer_bounds ${CMAKE_CURRENT_BINARY_DIR}/buffer_bounds_rules.hpp)
     set(verified_stamp ${CMAKE_CURRENT_BINARY_DIR}/initialization_rules.verified)
     add_custom_command(OUTPUT ${verified_stamp}
-        BYPRODUCTS ${generated_rules} ${generated_permissions} ${generated_execution} ${generated_release} ${generated_buffer_lifetime}
+        BYPRODUCTS ${generated_rules} ${generated_permissions} ${generated_execution} ${generated_release}
+            ${generated_buffer_lifetime} ${generated_buffer_bounds}
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Initialization.lean ${generated_rules}
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Permissions.lean ${generated_permissions}
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Execution.lean ${generated_execution}
@@ -74,16 +78,19 @@ if(memprove_lean_available)
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Identity.lean
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true ManagedIdentity.lean
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run BufferLifetime.lean ${generated_buffer_lifetime}
+        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run BufferBounds.lean ${generated_buffer_bounds}
         COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_rules} ${native_rules}
         COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_permissions} ${native_permissions}
         COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_execution} ${native_execution}
         COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_release} ${native_release}
         COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_buffer_lifetime} ${native_buffer_lifetime}
+        COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_buffer_bounds} ${native_buffer_bounds}
         COMMAND ${CMAKE_COMMAND} -E touch ${verified_stamp}
         DEPENDS ${proof_dir}/Initialization.lean ${proof_dir}/Permissions.lean ${proof_dir}/Execution.lean
             ${proof_dir}/Release.lean ${proof_dir}/Identity.lean ${proof_dir}/ManagedIdentity.lean
             ${native_rules} ${native_permissions} ${native_execution} ${native_release}
             ${proof_dir}/BufferLifetime.lean ${native_buffer_lifetime}
+            ${proof_dir}/BufferBounds.lean ${native_buffer_bounds}
             ${TAIPAN_LEAN_EXECUTABLE}
         WORKING_DIRECTORY ${proof_dir}
         VERBATIM
@@ -125,7 +132,10 @@ if(BUILD_TESTING)
             COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true ManagedIdentity.lean)
         add_test(NAME memprove_buffer_lifetime_theorem
             COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true BufferLifetime.lean)
-        set_tests_properties(memprove_initialization_theorem memprove_permission_theorem memprove_execution_theorem memprove_release_theorem memprove_identity_theorem memprove_managed_identity_theorem memprove_buffer_lifetime_theorem
+        add_test(NAME memprove_buffer_bounds_theorem
+            COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true BufferBounds.lean)
+        set_tests_properties(memprove_initialization_theorem memprove_permission_theorem memprove_execution_theorem memprove_release_theorem memprove_identity_theorem memprove_managed_identity_theorem
+            memprove_buffer_lifetime_theorem memprove_buffer_bounds_theorem
             PROPERTIES WORKING_DIRECTORY ${proof_dir})
     endif()
 endif()

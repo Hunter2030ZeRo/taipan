@@ -5,6 +5,7 @@
 #include <llvm/IR/Module.h>
 
 #include "ir/tir.hpp"
+#include "taipan/semantic/bits.hpp"
 #include "taipan/runtime.h"
 #include "backend/llvm/math.hpp"
 #include "backend/llvm/hosted.hpp"
@@ -106,6 +107,33 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
             builtin = BuiltinId::IntConvert;
         else return lower_math(builder, module, types, *math, call.arguments.size(), argument, argument_type, value.span);
     }
+    if (const auto* bits = bit_function(builtin)) {
+        auto* input = argument(0);
+        auto* width = input->getType();
+        auto intrinsic = [&](llvm::Intrinsic::ID id) {
+            return llvm::Intrinsic::getOrInsertDeclaration(&module, id, {width});
+        };
+        if (bits->counts()) {
+            llvm::Value* count;
+            if (builtin == BuiltinId::BitsCountOnes) count = builder.CreateCall(intrinsic(llvm::Intrinsic::ctpop), {input});
+            else {
+                const auto op = builtin == BuiltinId::BitsLeadingZeros ? llvm::Intrinsic::ctlz : llvm::Intrinsic::cttz;
+                // A zero input returns the operand width, never poison.
+                count = builder.CreateCall(intrinsic(op), {input, builder.getFalse()});
+            }
+            return builder.CreateZExtOrTrunc(count, builder.getInt64Ty());
+        }
+        if (builtin == BuiltinId::BitsReverse) return builder.CreateCall(intrinsic(llvm::Intrinsic::bitreverse), {input});
+        if (builtin == BuiltinId::BitsSwapBytes) {
+            if (width->isIntegerTy(8)) return input;
+            return builder.CreateCall(intrinsic(llvm::Intrinsic::bswap), {input});
+        }
+        // LLVM funnel shifts reduce the distance modulo the bit width. All
+        // supported widths are powers of two, so only the low bits matter.
+        const auto op = builtin == BuiltinId::BitsRotateLeft ? llvm::Intrinsic::fshl : llvm::Intrinsic::fshr;
+        auto* distance = builder.CreateZExtOrTrunc(argument(1), width);
+        return builder.CreateCall(intrinsic(op), {input, input, distance});
+    }
     auto integer64 = [&](llvm::Value* operand, TypeId source) {
         return types.integer_signed(source) ? builder.CreateSExtOrTrunc(operand, builder.getInt64Ty())
                                            : builder.CreateZExtOrTrunc(operand, builder.getInt64Ty());
@@ -201,18 +229,17 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         builder.SetInsertPoint(success);
     };
     switch (builtin) {
-    case BuiltinId::TaskYield: case BuiltinId::SleepMs:
+    case BuiltinId::TaskYield:
     case BuiltinId::TaskWaitReadable: case BuiltinId::TaskWaitWritable:
     case BuiltinId::TaskReadByte: case BuiltinId::TaskWriteByte: {
         const char* name = nullptr;
         switch (builtin) {
         case BuiltinId::TaskYield: name = "__taipan_task_yield"; break;
-        case BuiltinId::SleepMs: name = "__taipan_sleep_ms"; break;
         case BuiltinId::TaskWaitReadable: name = "__taipan_task_wait_readable"; break;
         case BuiltinId::TaskWaitWritable: name = "__taipan_task_wait_writable"; break;
         case BuiltinId::TaskReadByte: name = "__taipan_task_read_byte"; break;
         case BuiltinId::TaskWriteByte: name = "__taipan_task_write_byte"; break;
-        default: llvm_unreachable("invalid timer or task operation");
+        default: llvm_unreachable("invalid task operation");
         }
         std::vector<llvm::Type*> parameters;
         std::vector<llvm::Value*> arguments;

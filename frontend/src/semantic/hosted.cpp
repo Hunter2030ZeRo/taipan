@@ -75,11 +75,14 @@ std::vector<TypeId> Semantic::hosted_arguments(const HostedFunction& fn, const A
     auto fail = [&](const std::string& message) {
         throw DiagnosticError(DiagnosticKind::Semantic, std::string(fn.module()) + "." + std::string(fn.name()) + ": " + message, span);
     };
-    if (!fn.accepts(call.arguments.size())) fail("incorrect argument count");
+    if (!fn.accepts(call.arguments.size())) fail("incorrect argument count for " + std::string(fn.name()));
     check_runtime_symbols(span);
     std::vector<TypeId> parameters;
     for (const auto arg : call.arguments) {
-        if (fn.input == HostedInput::Text) {
+        if (fn.builtin == BuiltinId::TimeSleepMs) {
+            expression(arg, model_.types.i64());
+            parameters.push_back(model_.types.i64());
+        } else if (fn.input == HostedInput::Text) {
             const auto known = known_type(arg).value_or(literal_context(arg));
             if (known != model_.types.string() && known != model_.types.string_literal()) fail("expected str");
             expression(arg, model_.types.string());
@@ -114,6 +117,8 @@ std::vector<TypeId> Semantic::hosted_arguments(const HostedFunction& fn, const A
         if (first && last && *first > *last) fail("empty range");
     } else if (fn.builtin == BuiltinId::RandomSeed) {
         (void)integer(0);
+    } else if (fn.builtin == BuiltinId::TimeSleepMs) {
+        if (const auto ms = integer(0); ms && *ms < 0) fail("sleep_ms duration must not be negative");
     } else if (fn.builtin == BuiltinId::TimeSleep) {
         const auto seconds = constant_float(call.arguments.front());
         const auto whole = integer(0);

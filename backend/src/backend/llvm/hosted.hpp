@@ -52,7 +52,9 @@ llvm::Value* lower_hosted(llvm::IRBuilder<>& builder, llvm::Module& module, cons
     if (fn.result == HostedResult::Text) native = builder.getPtrTy();
     std::vector<llvm::Type*> parameters;
     for (auto* arg : args) parameters.push_back(arg->getType());
-    const auto name = "__taipan_" + std::string(fn.module().substr(4)) + "_" + std::string(fn.name());
+    // The original millisecond timer keeps its runtime ABI.
+    const auto name = fn.builtin == BuiltinId::TimeSleepMs ? "__taipan_sleep_ms"
+        : "__taipan_" + std::string(fn.module().substr(4)) + "_" + std::string(fn.name());
     const auto callee = module.getOrInsertFunction(name, llvm::FunctionType::get(native, parameters, false));
     auto* call = builder.CreateCall(callee, args);
 

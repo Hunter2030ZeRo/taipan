@@ -41,6 +41,56 @@ int main() {
                 "closed straight-line Buffer routine still uses dynamic alias guards");
         require(report.find("physical Buffer certificate: carriers=") != std::string::npos,
                 "physical Buffer certificate not reported");
+        const auto& bounds = plan.functions[0].buffer_bounds;
+        require(bounds && bounds->direct.size() == 4 && verify_buffer_bounds(tir, plan),
+                "constant accesses through a saved binding should be proven");
+        require(llvm.find("__taipan_buffer_read") == std::string::npos
+                && llvm.find("__taipan_buffer_write") == std::string::npos, "proven operations still call the runtime");
+        auto guarded = plan;
+        guarded.functions[0].buffer_bounds.reset();
+        require(emit_llvm(tir, guarded).find("__taipan_buffer_read") != std::string::npos,
+                "missing evidence did not restore a checked read");
+        auto stale = tir;
+        for (auto& value : stale.functions[0].values)
+            if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && op->builtin == BuiltinId::BufferWrite)
+                stale.functions[0].values[op->arguments[2].value].kind = TirInteger{256};
+        require(!verify_buffer_bounds(stale, plan), "stale byte value evidence accepted");
+
+        const auto uncertain = analyze_source(
+            "def read(i: i64) -> u32:\n    b: auto = Buffer(3)\n    return b.read(i)\n");
+        const auto dynamic = lower_tir(uncertain.ast, uncertain.semantics);
+        auto forged = plan_memory(dynamic, analyze_memory(dynamic));
+        auto& proof = forged.functions[0].buffer_bounds.value();
+        require(proof.direct.empty(), "unknown index was assumed safe");
+        for (std::uint32_t i = 0; i < dynamic.functions[0].values.size(); ++i)
+            if (const auto* op = std::get_if<TirBuiltinCall>(&dynamic.functions[0].values[i].kind);
+                op && op->builtin == BuiltinId::BufferRead) proof.direct.insert(i);
+        try {
+            (void)emit_llvm(dynamic, forged);
+            throw std::runtime_error("forged direct Buffer read accepted by LLVM");
+        } catch (const DiagnosticError& error) {
+            require(std::string(error.what()).find("Buffer bounds certificate") != std::string::npos, error.what());
+        }
+        const auto loop_source = analyze_source(
+            "def loop() -> None:\n    b: auto = Buffer(3)\n    for i in range(3):\n        b.write(i, 7)\n");
+        const auto loop = lower_tir(loop_source.ast, loop_source.semantics);
+        auto loop_plan = plan_memory(loop, analyze_memory(loop));
+        auto& loop_bounds = loop_plan.functions[0].buffer_bounds.value();
+        require(loop_bounds.direct.size() == 1, "range guard did not prove write");
+        const auto flow = analyze_control_flow(loop.functions[0]);
+        bool changed = false;
+        for (const auto& block : loop.functions[0].blocks) {
+            if (flow.predecessors[block.id.value].size() < 2) continue;
+            auto& entry = loop_bounds.incoming[block.id.value];
+            if (entry.empty()) continue;
+            // Forcing the header to cover only iteration zero must fail replay.
+            const auto saved = entry;
+            for (auto& fact : entry) if (fact.lo == 0 && fact.hi > 0) fact.hi = 0;
+            if (entry != saved && !verify_buffer_bounds(loop, loop_plan)) { changed = true; break; }
+            entry = saved;
+        }
+        require(changed, "forged loop invariant accepted");
+
         auto invalid_plan = plan;
         auto& drop = invalid_plan.functions[0].buffer_lifetime->drops.front().front();
         drop.action = drop.action == BufferRelease::Direct ? BufferRelease::Skip : BufferRelease::Direct;

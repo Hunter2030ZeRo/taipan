@@ -2,12 +2,19 @@
 #include "taipan/semantic/math.hpp"
 #include "taipan/semantic/hosted.hpp"
 #include "statistics.hpp"
+#include "taipan/semantic/bits.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/support/integer.h"
 #include "taipan/support/numeric_parse.h"
 #include "taipan/support/utf8.h"
 
 namespace taipan {
+
+std::optional<BuiltinId> find_bits_builtin(std::string_view symbol) {
+    for (const auto& function : bit_functions)
+        if (symbol == function.symbol) return function.builtin;
+    return {};
+}
 
 std::optional<BuiltinId> find_math_builtin(std::string_view symbol) {
     for (const auto& function : math_functions)
@@ -23,11 +30,16 @@ std::optional<BuiltinId> find_statistics_builtin(std::string_view symbol) {
 
 std::optional<TypeId> Semantic::builtin_type(BuiltinId builtin, std::string_view name, const AstCallExpr& call) {
     if (const auto* fn = hosted_function(builtin)) return hosted_type(*fn, ast_.expr(call.callee).span);
+    if (const auto* bits = bit_function(builtin)) {
+        if (bits->counts()) return model_.types.i64();
+        if (call.arguments.empty()) return {};
+        return known_type(call.arguments.front());
+    }
     if (is_statistic(builtin)) return model_.types.f64();
     if (const auto* math = math_function(builtin)) return math->return_type(model_.types);
     switch (builtin) {
     case BuiltinId::TaskReadByte: return model_.types.i32();
-    case BuiltinId::TaskYield: case BuiltinId::SleepMs:
+    case BuiltinId::TaskYield:
     case BuiltinId::TaskWaitReadable: case BuiltinId::TaskWaitWritable: case BuiltinId::TaskWriteByte:
     case BuiltinId::Print: case BuiltinId::Assert: return model_.types.void_type();
     case BuiltinId::BufferCreate: return model_.types.buffer();
@@ -108,6 +120,21 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         }
         if (isclose || math->result == MathResult::Integer) check_runtime_symbols(expr.span);
         return finish(math->return_type(model_.types), parameters, builtin);
+    }
+    if (const auto* bits = bit_function(builtin)) {
+        if (call.arguments.size() != bits->arity())
+            fail(std::string("incorrect argument count for std.bits.") + bits->name());
+        std::vector<TypeId> parameters;
+        for (const auto argument : call.arguments) {
+            // Only the value of a width-preserving operation inherits the
+            // expected result type. A rotation distance has its own width.
+            const bool contextual = parameters.empty() && !bits->counts() && expected && model_.types.is_integer(*expected);
+            const auto type = known_type(argument).value_or(contextual ? *expected : literal_context(argument));
+            if (!model_.types.is_integer(type)) fail(std::string(bits->name()) + " requires integer arguments");
+            expression(argument, type);
+            parameters.push_back(type);
+        }
+        return finish(bits->counts() ? model_.types.i64() : parameters.front(), parameters, builtin);
     }
     auto scalar_truth = [&](TypeId type) {
         return model_.types.is_numeric(type) || type == model_.types.boolean() || type == model_.types.character();
@@ -291,7 +318,6 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         return finish(type, {source}, builtin);
     }
     case BuiltinId::TaskYield:
-    case BuiltinId::SleepMs:
     case BuiltinId::TaskWaitReadable:
     case BuiltinId::TaskWaitWritable:
     case BuiltinId::TaskReadByte:
@@ -299,7 +325,7 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         check_runtime_symbols(expr.span);
         std::vector<TypeId> parameters;
         if (builtin != BuiltinId::TaskYield)
-            parameters.push_back(builtin == BuiltinId::SleepMs ? model_.types.i64() : model_.types.i32());
+            parameters.push_back(model_.types.i32());
         if (builtin == BuiltinId::TaskWriteByte) parameters.push_back(model_.types.u8());
         if (call.arguments.size() != parameters.size()) {
             const auto separator = name.rfind("::");
@@ -310,7 +336,7 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         if (!parameters.empty()) {
             if (const auto amount = constant_integer(call.arguments.front()))
                 if (taipan_integer_negative(amount->bits, model_.types.integer_width(parameters.front()), 1))
-                    fail(builtin == BuiltinId::SleepMs ? "sleep_ms duration must not be negative" : "file descriptor must not be negative");
+                    fail("file descriptor must not be negative");
         }
         return finish(builtin == BuiltinId::TaskReadByte ? model_.types.i32() : model_.types.void_type(), parameters, builtin);
     }

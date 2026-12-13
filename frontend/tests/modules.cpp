@@ -61,13 +61,23 @@ def submit() -> i32:
         if (queued.semantics.task_joins.size() != 1) throw std::runtime_error("lost imported module's Task.join()");
         reject(jobs, "import jobs\ndef f() -> None:\n    pool: auto = Executor(mode=\"local\")\n", "std.concurrent");
         reject(jobs, "import std.concurrent as jobs\nimport jobs.extra\n", "cannot extend standard module");
-        reject(jobs, "import std.timer as jobs\nimport jobs.extra\n", "cannot extend standard module");
+        reject(jobs, "import std.time as jobs\nimport jobs.extra\n", "cannot extend standard module");
         reject(jobs, "import std.math as jobs\nimport jobs.extra\n", "cannot extend standard module");
         reject(jobs, "import std.statistics as jobs\nimport jobs.extra\n", "cannot extend standard module");
         reject(files, "from std.statistics import mean\ndef f() -> f64:\n    return mean([])\n", "non-empty");
         reject(files, "from std.statistics import mean\ndef f() -> f64:\n    return mean([True])\n", "numeric");
         reject(files, "from std.statistics import stdev\ndef f() -> f64:\n    return stdev([2])\n", "at least two");
         reject(files, "from std.statistics import variance\ndef f() -> f64:\n    return variance(3)\n", "Array");
+        reject(jobs, "import std.bits as jobs\nimport jobs.extra\n", "cannot extend standard module");
+        reject(files, "from std.bits import count_ones\ndef f() -> i32:\n    return count_ones(2)\n", "expected i32");
+        reject(files, "import std.bits as b\ndef f(x: i16) -> i64:\n    return b.reverse_bits(x)\n", "expected i64");
+        (void)analyze_source(R"(import std.bits
+from std.bits import rotate_right as rotate
+
+@no_alloc
+def transform(x: u16, distance: isize) -> u16:
+    return rotate(std.bits.swap_bytes(x), distance)
+)");
         // Standard modules also type-check in a frontend-only host.
         (void)analyze_source(R"(import std.fs
 import std.path as p
@@ -96,12 +106,12 @@ def show(name: str, n: i16) -> Result[None, i32]:
         reject(files, "import std.time as t\ndef f() -> None:\n    t.sleep(True)\n", "number");
         // Embedded numeric modules work without a module resolver or LLVM.
         (void)analyze_source(R"(import std.math
-import std.timer
+import std.time
 from std.statistics import mean as average
 from std.math import pi as angle, floor
 
 def compute(n: u16) -> i64:
-    std.timer.sleep_ms(0)
+    std.time.sleep_ms(0)
     x: f32 = angle
     result: f64 = std.math.sqrt(n) + std.math.sin(x)
     assert(std.math.isfinite(result))

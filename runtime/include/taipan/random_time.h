@@ -20,7 +20,9 @@ double __taipan_time_perf_counter(uint64_t offset);
 int64_t __taipan_time_perf_counter_ns(uint64_t offset);
 double __taipan_time_process_time(uint64_t offset);
 int64_t __taipan_time_process_time_ns(uint64_t offset);
+/* Both waits pause a local task, or the calling thread outside one. */
 void __taipan_time_sleep(double seconds, uint64_t offset);
+void __taipan_sleep_ms(int64_t delay, uint64_t offset);
 
 #ifdef __cplusplus
 }

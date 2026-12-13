@@ -85,6 +85,44 @@ def main() -> None:
 
 with tempfile.TemporaryDirectory(prefix="random time ", dir=work) as directory:
     source, ir, binary = [Path(directory) / name for name in ("test.tp", "test.ll", "program")]
+    # Both waits suspend without allocating. Verify the transitive effect as
+    # well as the non-suspending clock query in the same namespace.
+    for call in ("sleep(0.001)", "sleep_ms(1)"):
+        source.write_text(f"""import std.time as clock
+@no_alloc
+def pause() -> None:
+    clock.{call}
+
+@no_alloc
+def now() -> i64:
+    return clock.monotonic_ns()
+
+@no_alloc
+def main() -> None:
+    pause()
+    assert(now() >= 0)
+""")
+        report = run(compiler, source, "--explain-memory")
+        assert report.count("effects: allocate=0 suspend=1 spawn=0") == 2, report
+        assert report.count("effects: allocate=0 suspend=0 spawn=0") == 1, report
+    # Inspect suspension without performing descriptor I/O or blocking the test.
+    source.write_text("""import std.concurrent as jobs
+def wait_for_input(fd: i32) -> None:
+    jobs.wait_readable(fd)
+
+def give_way() -> None:
+    jobs.yield_now()
+
+def work() -> i32:
+    return 42
+
+def main() -> None:
+    executor: auto = jobs.Executor(mode="local")
+    task: auto = jobs.Task(work, executor=executor)
+    assert(task.join() == 42)
+""")
+    report = run(compiler, source, "--explain-memory")
+    assert report.count("suspend=1 spawn=0") == 2 and "suspend=1 spawn=1" in report, report
     source.write_text(program)
     expected = "1\n2\n3\n" * 2
     if embedded:

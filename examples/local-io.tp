@@ -1,5 +1,5 @@
 from std.concurrent import Task, Executor, yield_now
-from std.timer import sleep_ms
+from std.time import sleep_ms
 
 def first() -> None:
     print(1)

@@ -43,14 +43,15 @@ namespaces for `.tp` files, rather than a package runtime.
 ## Standard modules
 
 [`std.concurrent`](../std/concurrent.hpp) exports `Task`, `Executor`, yield and I/O helpers.
-[`std.timer`](../std/timer.hpp) exports `sleep_ms`.
 [`std.math`](../std/math.hpp) exports [numeric functions and constants](specification.md#math).
+[`std.bits`](../std/bits.hpp) provides [fixed-width bit counts, reversals and rotations](specification.md#bits).
 [`std.statistics`](../std/statistics.hpp) provides [sequence statistics](specification.md#statistics).
 [`std.io`](../std/io.hpp) and [`std.fs`](../std/fs.hpp) provide synchronous UTF-8 streams and file operations.
 Use `try` or `match` on their `Result[T, i32]` values to handle host errors. File predicates return `bool`.
 [`std.path`](../std/path.hpp) handles POSIX paths without accessing the filesystem.
 [`std.random`](../std/random.hpp) provides per-thread, non-cryptographic random numbers.
-[`std.time`](../std/time.hpp) provides clocks and fractional-second sleep.
+[`std.time`](../std/time.hpp) provides clocks, `sleep(seconds)` and `sleep_ms(milliseconds)`.
+Update older `std.timer` imports to `std.time`.
 See the [hosted API](specification.md#hosted) and [example](../examples/stdlib.tp).
 
 The Stage 0 frontend binds these namespaces before searching for source files. Importing them needs no
@@ -58,10 +59,11 @@ module search path. Execution requires the corresponding runtime support.
 
 ```python
 from std.concurrent import Task, Executor
-from std.timer import sleep_ms
+from std.time import monotonic_ns, sleep, sleep_ms
 import std.math as math
 from std.math import sqrt as root
 from std.statistics import mean, median
+from std.bits import count_ones, rotate_left
 ```
 
 Module aliases, qualified imports and renamed members use the same resolution

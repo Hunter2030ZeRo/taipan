@@ -1,6 +1,6 @@
 #include "taipan/semantic/semantic.hpp"
 #include "concurrent.hpp"
-#include "timer.hpp"
+#include "time.hpp"
 
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/syntax/ast.hpp"
@@ -138,7 +138,7 @@ void Semantic::check_runtime_symbols(Span span) const {
     const std::string_view symbol = declaration.foreign ? declaration.foreign->symbol : name;
     if (symbol.starts_with("__taipan_stats_") || symbol.starts_with("__taipan_io_")
         || symbol.starts_with("__taipan_fs_") || symbol.starts_with("__taipan_path_")
-        || symbol.starts_with("__taipan_random_") || symbol.starts_with("__taipan_time_"))
+        || symbol.starts_with("__taipan_random_") || symbol.starts_with("__taipan_time_") || symbol == "__taipan_sleep_ms")
       throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
     if (symbol.starts_with("__taipan_char_") || symbol.starts_with("__taipan_str_") || symbol.starts_with("__taipan_int_") || symbol.starts_with("__taipan_parse_") || symbol.starts_with("__taipan_array_") || symbol.starts_with("__taipan_slice_") || symbol.starts_with("__taipan_task_") || symbol.starts_with("__taipan_executor_") || symbol == "__taipan_check_shift")
       throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
@@ -791,8 +791,8 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
       return task_expression(id, name->name, expected);
     if (found == functions_.end() && (name->name == concurrent::task.name || name->name == concurrent::executor.name))
       throw DiagnosticError(DiagnosticKind::Semantic, "unknown function: " + name->name + " (import it from std.concurrent)", ast_.expr(call.callee).span);
-    if (found == functions_.end() && name->name == timer::sleep_ms.name)
-      throw DiagnosticError(DiagnosticKind::Semantic, "unknown function: sleep_ms (import it from std.timer)", ast_.expr(call.callee).span);
+    if (found == functions_.end() && name->name == time::sleep_ms.name())
+      throw DiagnosticError(DiagnosticKind::Semantic, "unknown function: sleep_ms (import it from std.time)", ast_.expr(call.callee).span);
     const auto builtin = find_builtin(name->name);
     for (std::size_t i = 0; i < call.argument_names.size(); ++i)
       if (!call.argument_names[i].empty()

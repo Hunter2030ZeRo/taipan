@@ -1,0 +1,12 @@
+import std.bits as bits
+from std.bits import rotate_left
+
+@no_alloc
+def rotate_byte(value: u8) -> u8:
+    return rotate_left(value, 1)
+
+def main() -> None:
+    value: u8 = 129
+    print(bits.count_ones(value))
+    print(rotate_byte(value))
+    print(bits.swap_bytes(u16(4660)))

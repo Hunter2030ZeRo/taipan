@@ -81,6 +81,17 @@ struct BufferLifetimePlan {
     std::vector<std::vector<State>> incoming;
     std::vector<std::vector<BufferDrop>> drops;
 };
+struct BufferBoundsPlan {
+    struct Interval {
+        std::int64_t lo{INT64_MIN}, hi{INT64_MAX};
+        bool operator==(const Interval&) const = default;
+    };
+    // Inclusive bounds for each binding, then each TIR value. A Buffer
+    // records its byte length. Empty rows represent infeasible blocks.
+    using State = std::vector<Interval>;
+    std::vector<State> incoming;
+    std::set<std::uint32_t> direct;
+};
 struct FunctionMemoryPlan {
     std::vector<Placement> places;
     std::vector<std::vector<bool>> initialized_in;
@@ -97,6 +108,8 @@ struct FunctionMemoryPlan {
     std::shared_ptr<const managed::Certificate> managed_identity;
     // Present only when all managed transfers in the routine are covered.
     std::optional<BufferLifetimePlan> buffer_lifetime;
+    // Missing evidence always selects the checked runtime operation.
+    std::optional<BufferBoundsPlan> buffer_bounds;
 };
 struct MemoryPlan {
     std::vector<FunctionMemoryPlan> functions;
@@ -116,6 +129,8 @@ struct AnalysisOptions {
 [[nodiscard]] bool verify_execution_lifetimes(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_array_identities(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_managed_identities(const Tir& tir, const MemoryPlan& plan);
+void infer_buffer_bounds(const Tir& tir, MemoryPlan& plan);
+[[nodiscard]] bool verify_buffer_bounds(const Tir& tir, const MemoryPlan& plan);
 void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan);
 [[nodiscard]] bool verify_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan);
 void infer_execution_lifetimes(const Tir& tir, MemoryPlan& plan);

@@ -228,6 +228,16 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
         report << '\n';
       }
     }
+    std::size_t accesses = 0;
+    for (const auto& value : function.values) {
+      const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+      if (op && (op->builtin == BuiltinId::BufferRead || op->builtin == BuiltinId::BufferWrite)) ++accesses;
+    }
+    if (accesses) {
+      const auto& bounds = plan.functions[i].buffer_bounds;
+      const auto direct = bounds ? bounds->direct.size() : 0;
+      report << "  Buffer bounds: proven=" << direct << "; runtime checks=" << accesses - direct << '\n';
+    }
     if (const auto& physical = plan.functions[i].buffer_lifetime) {
       std::size_t states = 0, direct = 0, skip = 0, guarded = 0;
       for (const auto& block : physical->incoming) states += block.size();

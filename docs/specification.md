@@ -181,7 +181,7 @@ def main() -> None:
 `--module-path DIR`로 추가한 경로를 순서대로 검색한다. 한 파일은 여러 경로로
 불러와도 한 번만 분석한다. 가져온 모듈의 `main`은 일반 함수다.
 순환 import는 진단한다. 상대·와일드카드 import와 패키지 초기화 코드는 미지원이다.
-`std.concurrent`, `std.timer`, `std.math`, `std.statistics`, `std.io`, `std.fs`, `std.path`,
+`std.concurrent`, `std.math`, `std.bits`, `std.statistics`, `std.io`, `std.fs`, `std.path`,
 `std.random`, `std.time`은 컴파일러가 제공하는 표준 모듈이다. 외부 헤더는 17절을 따른다.
 
 ---
@@ -352,6 +352,25 @@ signed `>>`는 부호를 유지하고 unsigned `>>`는 0으로 채운다.
 
 낮은 우선순위부터 `or`, `and`, `not`, 비교, `|`, `^`, `&`, shift,
 `+ -`, `* / // %`, 단항 `- ~`, 호출·인덱싱 순서다. 이항 연산은 왼쪽 결합이다.
+
+<a id="bits"></a>
+
+**구현** · [`std.bits`](../examples/bits.tp)는 부호를 포함한 고정 폭 정수의 비트열을
+직접 다룬다. `i8`부터 `u64`까지의 정수와 `isize`, `usize`에서 사용할 수 있다.
+`bool`, `char`, 실수는 받지 않는다. 모든 연산은 힙 할당과 별도 런타임 호출 없이
+LLVM 내장 연산으로 내려가며 `@no_alloc`에서도 쓸 수 있다.
+
+| 호출 | 동작 | 반환형 |
+|---|---|---|
+| `count_ones(x)` | 1인 비트 수를 센다. | `i64` |
+| `leading_zeros(x)`, `trailing_zeros(x)` | 각각 최상위 또는 최하위 비트부터 연속된 0을 센다. 입력이 0이면 타입의 비트 폭이다. | `i64` |
+| `reverse_bits(x)` | 전체 비트 순서를 뒤집는다. | `x`와 같은 타입 |
+| `swap_bytes(x)` | 바이트 순서를 뒤집는다. 8비트 입력은 그대로 반환한다. | `x`와 같은 타입 |
+| `rotate_left(x, n)`, `rotate_right(x, n)` | 왼쪽 또는 오른쪽으로 밀려난 비트를 반대쪽 끝에 다시 넣는다. | `x`와 같은 타입 |
+
+회전 횟수 `n`은 임의의 정수 타입이며 `x`의 비트 폭으로 나눈 나머지를 사용한다.
+예를 들어 `rotate_left(u8(1), -1)`은 `rotate_right(u8(1), 1)`과 같은 `128`이다.
+`count_ones(i8(-1))`은 `8`이고 `count_ones(-1)`은 기본 정수 타입이 `i64`이므로 `64`다.
 
 ---
 
@@ -1013,8 +1032,11 @@ NUL은 보존한다. 잘못된 UTF-8을 읽으면 `EILSEQ`, 파일 시스템 경
 - `monotonic()`과 `perf_counter()`는 경과 시간 측정용 단조 시계를 사용한다.
 - `process_time()`은 프로세스가 소비한 CPU 시간이다.
 - `sleep(seconds)`는 유한한 0 이상의 초를 받는다. 소수점 이하도 허용한다.
-  `local` 실행기에서는 대기 중 다른 Task에 실행 기회를 준다. 0이면 즉시 양보한다.
-  기존 밀리초 단위 `std.timer.sleep_ms`도 그대로 사용할 수 있다.
+- `sleep_ms(delay)`는 0 이상의 `i64` 밀리초를 받는다.
+
+두 함수 모두 `local` 실행기에서 대기 중 다른 Task에 실행 기회를 준다. 0이면 즉시 양보한다.
+`libmemprove`는 대기 함수와 호출자의 중단 가능성을 추적해 `--explain-memory`에
+`suspend=1`로 표시한다. 대기 자체는 힙 할당이 없어 `@no_alloc`에서도 쓸 수 있다.
 
 다섯 모듈을 함께 사용하는 [실행 예제](../examples/stdlib.tp)는 파일을 생성하지 않고
 임의의 파일 경로와 경과 시간을 출력한다.
@@ -1085,6 +1107,22 @@ def main() -> None:
 바이트 값은 0부터 255까지다. 범위 검사는 safe 접근에 포함되며 동적 오류는
 진단 메시지와 프로세스 종료 코드 1로 종료한다. 이 API는 raw pointer나
 사용자 호출 FFI 경계를 노출하지 않는다.
+
+`libmemprove`는 함수 안에서 정수의 범위와 각 `Buffer`의 길이를 추적한다.
+모든 도달 경로에서 인덱스가 유효하고 쓸 값이 바이트 범위에 있으면 LLVM이 바로
+한 바이트를 읽거나 쓴다. 그 밖의 접근에는 런타임 검사를 유지한다. 쓰기 권한과
+수명에 대한 검사는 별도로 수행한다.
+
+```taipan
+def main() -> None:
+    data: auto = Buffer(4)
+    for i in range(data.length()):
+        data.write(i, 255)
+    print(data.read(3))
+```
+
+위 예제는 `taipanc --explain-memory`에서 `Buffer bounds: proven=2; runtime checks=0`으로
+표시된다. 숫자는 소스에서 생성한 TIR의 접근 지점 수다. 반복 횟수는 세지 않는다.
 
 일반 함수 입력은 읽기 접근을 기본으로 하고, 입력 객체 변경은 컴파일러가
 호출 관계에서 추론한다. 소유 반환값은 호출자에게 전달하며, 빌린 입력의
@@ -1327,9 +1365,9 @@ worker 수는 실행기의 처리 용량이며 작업 개수나 함수의 자동
 
 ### 단일 스레드와 비동기 I/O
 
-밀리초 대기는 `from std.timer import sleep_ms`로 가져온다. 실행기가 없어도 쓸 수 있다.
+시간 대기는 `from std.time import sleep, sleep_ms`로 가져온다. 실행기가 없어도 쓸 수 있다.
 `local` 작업 안에서는 해당 작업만 대기하고, 그 밖에서는 호출한 OS 스레드가 대기한다.
-이전 `std.concurrent.sleep_ms` 경로는 새 모듈로 옮기라는 진단을 낸다.
+이전 `std.timer` 모듈과 `std.concurrent.sleep_ms`의 사용에는 `std.time`으로 옮기라는 진단을 낸다.
 
 나머지 함수는 `std.concurrent`에서 가져온다. `local`은 합류 대기 중 현재 스레드에서
 실행 가능한 작업을 처리한다. 작업이 양보하거나 I/O·타이머를 기다리면 실행 상태를
@@ -1339,6 +1377,7 @@ worker 수는 실행기의 처리 용량이며 작업 개수나 함수의 자동
 | 호출 | 동작 |
 | --- | --- |
 | `yield_now()` | 다른 작업에 실행 기회를 넘긴다. |
+| `sleep(seconds)` | 소수점 이하를 허용하는 초 단위 대기다. 0이면 양보한다. |
 | `sleep_ms(delay)` | `i64` 밀리초 단위로 대기한다. 0은 양보, 음수는 오류다. |
 | `wait_readable(fd)`, `wait_writable(fd)` | `i32` 파일 디스크립터의 읽기·쓰기 준비 또는 종료·오류 이벤트를 기다린다. 준비 상태는 다른 작업이 먼저 소비할 수 있다. |
 | `read_byte(fd)` | 한 바이트를 `i32`로 반환한다. 스트림이 끝나면 `-1`이다. |

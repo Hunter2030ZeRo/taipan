@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <time.h>
 
-/* An optional reference lets an ELF program use std.timer alone without
+/* An optional reference lets an ELF program use std.time alone without
  * extracting the executor, fiber stacks and pthread code from the archive. */
 #pragma weak __taipan_try_local_sleep_until
 

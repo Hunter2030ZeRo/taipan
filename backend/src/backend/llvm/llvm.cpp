@@ -94,6 +94,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the array identity certificate in LLVM lowering", {});
     if (!verify_managed_identities(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the managed identity certificate in LLVM lowering", {});
+    if (!verify_buffer_bounds(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the Buffer bounds certificate in LLVM lowering", {});
     if (!verify_buffer_lifetimes(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the physical Buffer lifetime certificate in LLVM lowering", {});
     if (options.used_units) *options.used_units = 1;
@@ -1159,7 +1161,17 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         auto* handle = definition(builtin->arguments.at(0), value.span);
                         auto* length = builder.CreateExtractValue(handle, {1});
                         if (builtin->builtin == BuiltinId::BufferLength) emitted = length;
-                        else {
+                        else if (memory.buffer_bounds && memory.buffer_bounds->direct.contains(id.value)) {
+                            auto* data = builder.CreateExtractValue(handle, {0});
+                            auto* index = definition(builtin->arguments.at(1), value.span);
+                            auto* address = builder.CreateGEP(builder.getInt8Ty(), data, index, "buffer.byte");
+                            if (builtin->builtin == BuiltinId::BufferWrite) {
+                                auto* byte = definition(builtin->arguments.at(2), value.span);
+                                emitted = builder.CreateStore(builder.CreateTrunc(byte, builder.getInt8Ty()), address);
+                            } else {
+                                emitted = builder.CreateZExt(builder.CreateLoad(builder.getInt8Ty(), address), builder.getInt32Ty());
+                            }
+                        } else {
                             const bool write = builtin->builtin == BuiltinId::BufferWrite;
                             auto* data = builder.CreateExtractValue(handle, {0});
                             auto* index = definition(builtin->arguments.at(1), value.span);

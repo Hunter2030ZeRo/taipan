@@ -3,6 +3,8 @@
 #include "taipan/support/integer.h"
 #include "taipan/support/numeric_parse.h"
 #include "taipan/support/utf8.h"
+#include "taipan/semantic/bits.hpp"
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -155,6 +157,30 @@ std::optional<Semantic::IntegerConstant> Semantic::constant_integer(AstExprId id
         if (callee->second.builtin == BuiltinId::Length)
             if (const auto length = sequence_length(call->arguments.front())) return result(*length);
         const auto builtin = callee->second.builtin;
+        if (builtin && bit_function(*builtin)) {
+            const auto input = constant_integer(call->arguments.front());
+            if (!input) return {};
+            const auto bits = input->bits;
+            const auto w = model_.types.integer_width(input->type);
+            switch (*builtin) {
+            case BuiltinId::BitsCountOnes: return result(std::popcount(bits));
+            case BuiltinId::BitsLeadingZeros: return result(std::countl_zero(bits) - (64 - w));
+            case BuiltinId::BitsTrailingZeros: return result(bits ? std::countr_zero(bits) : w);
+            case BuiltinId::BitsSwapBytes: return result(std::byteswap(bits) >> (64 - w));
+            case BuiltinId::BitsReverse: {
+                std::uint64_t reversed = 0;
+                for (unsigned i = 0; i < w; ++i) reversed = (reversed << 1) | ((bits >> i) & 1);
+                return result(reversed);
+            }
+            case BuiltinId::BitsRotateLeft: case BuiltinId::BitsRotateRight: {
+                const auto distance = constant_integer(call->arguments[1]);
+                if (!distance) return {};
+                const auto left = (*builtin == BuiltinId::BitsRotateLeft ? distance->bits : 0 - distance->bits) % w;
+                return result(left ? (bits << left) | (bits >> (w - left)) : bits);
+            }
+            default: return {};
+            }
+        }
         if (builtin == BuiltinId::Abs) {
             const auto input = constant_integer(call->arguments.front());
             if (!input) return {};

@@ -15,7 +15,7 @@ The C++23 target `memprove` (alias `taipan::memprove`, artifact
 is `analyze_memory(Tir)`, `plan_memory(Tir, Analysis)`,
 `verify_initialization`, `verify_value_definitions`, `verify_resource_carriers`,
 `verify_execution_lifetimes`, `verify_array_identities`,
-`verify_managed_identities` and `verify_buffer_lifetimes` in `analysis/memory.hpp`.
+`verify_managed_identities`, `verify_buffer_bounds` and `verify_buffer_lifetimes` in `analysis/memory.hpp`.
 The TIR
 library is shared with frontends and backends; it does not introduce another IR.
 The middle-end depends on frontend type/diagnostic definitions, TIR and the
@@ -119,7 +119,40 @@ of checked Buffer write operands, including inferred mutable call arguments.
 The storage-count lemma is an abstract cost property, not a proof of optimal
 native allocation or zero-copy code generation.
 
+## Buffer bounds certificates
+
+For each function with byte accesses, the planner propagates inclusive
+intervals for `i64` indices, `u32` bytes and Buffer lengths. A binding copies
+the interval of the assigned value, so rebinding does not change an earlier
+snapshot. The analysis merges alternatives, widens expanding loop bounds
+and refines eligible comparisons on the selected branch. A comparison can
+refine a binding only for an unchanged local read in the current block.
+Address-taken bindings, unknown call results and unsupported expressions
+lose precise bounds.
+
+The entry row starts unconstrained. The checker replays the transfer from
+each certified row and requires every feasible outgoing state to fit the
+successor row. It recomputes the direct access sites and checks the exact set
+before LLVM lowering. For a direct load, the index interval must be
+nonnegative and its maximum strictly below the minimum length. A direct
+store also requires a byte interval inside 0 through 255. The separate
+permission, lifetime and cleanup checks still apply. Missing evidence,
+more than 262144 interval cells per function or a worklist exceeding 32
+visits per block on average leaves runtime checks in place. Inconsistent
+evidence is an internal diagnostic.
+
+`BufferBounds.lean` proves the access rule assuming the intervals cover
+the concrete operands. It also checks interval merge, widening and
+narrowing properties. The C++ transfer functions, TIR semantics, allocation
+and LLVM lowering remain trusted. `--explain-memory` reports static sites
+as `Buffer bounds: proven=N; runtime checks=M`.
+
 ## Structured execution lifetime certificates
+
+The `suspend` effect includes `std.time.sleep`, `sleep_ms`, cooperative
+yields, descriptor waits, byte I/O and scoped task joins. The caller
+inherits the effect. A timer wait alone does not require heap allocation.
+This flag records potential suspension and does not guarantee nonblocking I/O.
 
 `Execution.lean` defines a transition model for each static creation site of
 an Executor or Task. The abstract state is a conservative mask of possible
@@ -403,6 +436,7 @@ lean -DwarningAsError=true --run proof/Permissions.lean src/analysis/permission_
 lean -DwarningAsError=true --run proof/Execution.lean src/analysis/execution_rules.hpp
 lean -DwarningAsError=true --run proof/Release.lean include/analysis/release_rules.hpp
 lean -DwarningAsError=true --run proof/BufferLifetime.lean src/analysis/buffer_lifetime_rules.hpp
+lean -DwarningAsError=true --run proof/BufferBounds.lean src/analysis/buffer_bounds_rules.hpp
 ```
 
 ## Formal model roadmap

@@ -77,12 +77,13 @@ Timers use a monotonic clock. The executor polls for readiness between runnable
 tasks and sleeps in `poll` when all remaining work is waiting. See the
 [example](../examples/local-io.tp) and [two-pipe test](../tests/native-executor.py).
 
-Import `sleep_ms` from `std.timer` and the other functions from `std.concurrent`.
+Import `sleep` and `sleep_ms` from `std.time` and the other functions from `std.concurrent`.
 A timer-only program can sleep without creating an executor or linking the local scheduler.
 
 | Call | Behavior |
 | --- | --- |
 | `yield_now()` | Requeue the current job so another ready job can run. |
+| `sleep(seconds)` | Wait for a finite nonnegative duration in seconds. Fractional seconds are allowed and zero yields. |
 | `sleep_ms(delay)` | Wait for a nonnegative `i64` millisecond duration. Zero yields. |
 | `wait_readable(fd)`, `wait_writable(fd)` | Wait for readiness, hangup or an error on an `i32` descriptor. |
 | `read_byte(fd)` | Return an `i32` in 0–255 or −1 at end of stream. |

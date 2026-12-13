@@ -27,8 +27,9 @@ enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, Buffe
   StringReplace, StringStrip, StringLStrip, StringRStrip, StringUpper, StringLower, StringCasefold,
   StringIsAlpha, StringIsAlnum, StringIsAscii, StringIsDecimal, StringIsDigit, StringIsNumeric,
   StringIsSpace, StringIsLower, StringIsUpper, StringIsTitle, StringIsPrintable,
-  TaskYield, SleepMs, TaskWaitReadable, TaskWaitWritable, TaskReadByte, TaskWriteByte,
+  TaskYield, TaskWaitReadable, TaskWaitWritable, TaskReadByte, TaskWriteByte,
   Abs, Min, Max, Sum, All, Any, BoolConvert, IntConvert, FloatConvert, Ord, Chr, StringConvert, Bin, Oct, Hex,
+  BitsCountOnes, BitsLeadingZeros, BitsTrailingZeros, BitsReverse, BitsSwapBytes, BitsRotateLeft, BitsRotateRight,
   StatsMean, StatsMedian, StatsVariance, StatsPvariance, StatsStdev, StatsPstdev,
   MathSqrt, MathCbrt, MathExp, MathExpm1, MathLog, MathLog2,
   MathLog10, MathLog1p, MathPow, MathFabs, MathHypot, MathCopysign,
@@ -41,11 +42,12 @@ enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, Buffe
   FsReadText, FsWriteText, FsAppendText, FsCurrentDir, FsFileSize, FsMakeDir, FsRemoveDir, FsRemoveFile, FsRename, FsExists, FsIsFile, FsIsDir,
   PathJoin, PathBaseName, PathDirName, PathStem, PathExtension, PathNormalize, PathIsAbsolute,
   RandomSeed, RandomRandom, RandomRandint, RandomRandrange, RandomUniform,
-  TimeTime, TimeTimeNs, TimeMonotonic, TimeMonotonicNs, TimePerfCounter, TimePerfCounterNs, TimeProcessTime, TimeProcessTimeNs, TimeSleep };
+  TimeTime, TimeTimeNs, TimeMonotonic, TimeMonotonicNs, TimePerfCounter, TimePerfCounterNs, TimeProcessTime, TimeProcessTimeNs, TimeSleep, TimeSleepMs };
 
 std::optional<BuiltinId> find_hosted_builtin(std::string_view symbol);
 std::optional<BuiltinId> find_math_builtin(std::string_view symbol);
 
+std::optional<BuiltinId> find_bits_builtin(std::string_view symbol);
 std::optional<BuiltinId> find_statistics_builtin(std::string_view symbol);
 
 inline constexpr bool is_statistic(BuiltinId op) {
@@ -63,13 +65,13 @@ inline bool writes_storage(BuiltinId op) {
 }
 
 inline std::optional<BuiltinId> find_builtin(std::string_view name) {
+  if (name.starts_with("std.bits::")) return find_bits_builtin(name);
   if (name == "print" || name == "Print")
     return BuiltinId::Print;
   if (name == "assert") return BuiltinId::Assert;
   if (name == "std.concurrent::yield_now") return BuiltinId::TaskYield;
   if (name.starts_with("std.math::")) return find_math_builtin(name);
   if (name.starts_with("std.statistics::")) return find_statistics_builtin(name);
-  if (name == "std.timer::sleep_ms") return BuiltinId::SleepMs;
   if (name == "std.concurrent::wait_readable") return BuiltinId::TaskWaitReadable;
   if (name == "std.concurrent::wait_writable") return BuiltinId::TaskWaitWritable;
   if (name == "std.concurrent::read_byte") return BuiltinId::TaskReadByte;

@@ -1,5 +1,6 @@
 #include "analysis/memory.hpp"
 #include "taipan/semantic/math.hpp"
+#include "taipan/semantic/bits.hpp"
 #include "taipan/semantic/hosted.hpp"
 #include "task.hpp"
 
@@ -358,6 +359,8 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         analysis.effects.calls.push_back(task->function);
                         analysis.effects.may_allocate = true;
                         analysis.effects.may_spawn = true;
+                        // Every scoped task has an explicit or automatic join.
+                        analysis.effects.may_suspend = true;
                     }
                     if (const auto* join = std::get_if<TirTaskJoin>(&value.kind)) {
                         if (!analysis_detail::valid_task_join(tir, function, value.type, *join))
@@ -369,11 +372,12 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         for (const auto argument : call->arguments) (void)use(argument, value.span);
                         switch (call->builtin) {
                         case BuiltinId::TaskYield:
-                        case BuiltinId::SleepMs:
                         case BuiltinId::TaskWaitReadable:
                         case BuiltinId::TaskWaitWritable:
                         case BuiltinId::TaskReadByte:
                         case BuiltinId::TaskWriteByte:
+                            analysis.effects.may_suspend = true;
+                            [[fallthrough]];
                         case BuiltinId::Print:
                         case BuiltinId::VecCreate:
                         case BuiltinId::VecAppend:
@@ -474,6 +478,18 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                                 } else if (value.type != payload)
                                     throw DiagnosticError(DiagnosticKind::Internal, "invalid standard call result", value.span);
                                 analysis.effects.may_allocate |= fn->call == HostedCall::Allocate;
+                                analysis.effects.may_suspend |= fn->builtin == BuiltinId::TimeSleep || fn->builtin == BuiltinId::TimeSleepMs;
+                                break;
+                            }
+                            if (const auto* bits = bit_function(call->builtin)) {
+                                if (call->arguments.size() != bits->arity())
+                                    throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR bit operation arity", value.span);
+                                for (const auto arg : call->arguments)
+                                    if (!tir.types.is_integer(function.values.at(arg.value).type))
+                                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR bit operation operand", value.span);
+                                const auto input = function.values.at(call->arguments.front().value).type;
+                                if (value.type != (bits->counts() ? tir.types.i64() : input))
+                                    throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR bit operation result", value.span);
                                 break;
                             }
                             if (is_statistic(call->builtin)) {
@@ -678,6 +694,9 @@ MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis) {
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the array identity certificate", {});
     if (!verify_managed_identities(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the managed identity certificate", {});
+    infer_buffer_bounds(tir, plan);
+    if (!verify_buffer_bounds(tir, plan))
+        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the Buffer bounds certificate", {});
     infer_buffer_lifetimes(tir, plan);
     if (!verify_buffer_lifetimes(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the physical Buffer lifetime certificate", {});

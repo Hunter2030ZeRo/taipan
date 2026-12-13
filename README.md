@@ -18,7 +18,7 @@ Hiss coordinates the total thread budget. See [parallel build and ThinLTO](docs/
 
 The compiler is split into the frontend, shared TIR, `libmemprove` middle-end,
 and LLVM backend. The native C++ checker covers binding initialization,
-TIR value definitions, managed carriers, Buffer write permissions, structured
+TIR value definitions, managed carriers, Buffer write permissions and bounds, structured
 execution lifetimes, Array backing identities, managed field/call summaries,
 last-alias release guards, and interprocedural lifetime certificates for
 Buffer and native `@resource` fields in ordinary and nested structs.
@@ -69,6 +69,8 @@ differences from Python](docs/builtins.md). Import [`std.math`](examples/math.tp
 for floating-point functions, checked integer rounding and constants such as
 `math.pi`. Use [`std.statistics`](examples/statistics.tp) for the mean, median,
 variance and standard deviation of arrays, slices and vectors.
+Use [`std.bits`](examples/bits.tp) for integer bit counts, rotations, bit reversal
+and byte swapping. These operations work without the hosted runtime.
 The [hosted modules](docs/specification.md#hosted) cover standard streams (`std.io`),
 UTF-8 files (`std.fs`), lexical POSIX paths (`std.path`), pseudorandom numbers
 (`std.random`) and clocks (`std.time`). See [stdlib.tp](examples/stdlib.tp).
@@ -82,7 +84,7 @@ dedicated-thread executors can share
 Buffer, Vec and str payloads in read-only arguments, including nested plain structs.
 The [local executor](docs/executors.md#cooperative-local-io) switches tasks on
 explicit yields, timers and supported descriptor waits on one OS thread.
-Import `sleep_ms` from `std.timer` with or without an executor. See [local-io.tp](examples/local-io.tp).
+Import `sleep` or `sleep_ms` from `std.time` with or without an executor. See [local-io.tp](examples/local-io.tp).
 
 `int(text, base=...)` and `float(text)` parse numeric strings with Python-style
 signs, whitespace, separators and Unicode decimal digits. Integer parsing stays

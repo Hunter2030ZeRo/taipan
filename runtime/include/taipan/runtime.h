@@ -44,8 +44,6 @@ double __taipan_stats_variance(const void *data, int64_t n, int64_t stride, uint
 double __taipan_stats_stdev(const void *data, int64_t n, int64_t stride, uint32_t kind,
         uint32_t width, uint64_t offset, uint32_t sample);
 
-/* Hosted std.timer pauses a local task, or the calling thread outside one. */
-void __taipan_sleep_ms(int64_t delay, uint64_t offset);
 void __taipan_int_check(uint32_t failed, uint64_t source_offset);
 uint64_t __taipan_array_index(uint64_t bits, uint32_t width, uint32_t is_signed, uint64_t length, uint64_t source_offset);
 struct taipan_slice_bounds;

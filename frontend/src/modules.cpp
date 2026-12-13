@@ -4,9 +4,10 @@
 #include "taipan/semantic/symbols.hpp"
 #include "taipan/semantic/hosted.hpp"
 #include "concurrent.hpp"
-#include "timer.hpp"
+#include "time.hpp"
 #include "math.hpp"
 #include "statistics.hpp"
+#include "bits.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -131,8 +132,8 @@ struct Namespace {
         if (sealed) module = label;
         auto message = module.empty() ? "module namespace" : "module '" + std::string(module) + "'";
         message += " has no member '" + name + "'";
-        if (sealed && label == concurrent::module && name == timer::sleep_ms.name)
-            message += " (import it from std.timer)";
+        if (sealed && label == concurrent::module && name == time::sleep_ms.name())
+            message += " (import it from std.time)";
         throw DiagnosticError(DiagnosticKind::Semantic, message, span);
     }
 };
@@ -193,8 +194,10 @@ struct Composer {
 
     std::shared_ptr<Namespace> imported_space(const AstModuleImport& item, const Unit& current) {
         std::span<const ModuleExport> exports;
+        if (item.module == bits::module) exports = bits::exports;
         if (item.module == concurrent::module) exports = concurrent::exports;
-        if (item.module == timer::module) exports = timer::exports;
+        if (item.module == "std.timer")
+            throw DiagnosticError(DiagnosticKind::Semantic, "use std.time instead of std.timer", item.span);
         if (item.module == math::module) exports = math::exports;
         if (item.module == statistics::module) exports = statistics::exports;
         const auto hosted = hosted_module(item.module);
