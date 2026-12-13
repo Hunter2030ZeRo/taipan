@@ -6,6 +6,7 @@ message(STATUS "LLVMConfig.cmake: ${LLVM_DIR}")
 
 add_library(taipan_core
     src/driver/driver.cpp
+    src/driver/memory_report.cpp
     src/driver/linker.cpp
 )
 

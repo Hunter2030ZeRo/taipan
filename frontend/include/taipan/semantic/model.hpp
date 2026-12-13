@@ -92,7 +92,12 @@ struct ConstructInfo {
 };
 
 struct EnumVariantInfo { std::string name; std::vector<FieldInfo> fields; };
-struct EnumInfo { AstEnumId id; TypeId type; std::vector<EnumVariantInfo> variants; };
+struct EnumInfo {
+    AstEnumId id;
+    TypeId type;
+    std::vector<EnumVariantInfo> variants;
+    bool standard_result{};
+};
 struct EnumConstructInfo { TypeId type; std::uint32_t variant; };
 struct PatternBinding { std::string name; VariableInfo variable; std::optional<std::uint32_t> field; Span span; };
 struct MatchArmInfo { std::optional<std::uint32_t> tag; std::vector<PatternBinding> bindings; };

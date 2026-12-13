@@ -23,17 +23,15 @@
 #include <sstream>
 
 namespace taipan {
-SourceLocation SourceMap::locate(Span span) const {
-    for (const auto& source : files) if (span.start >= source.base && span.start <= source.base + source.text.size()) {
-        const auto offset = span.start - source.base;
-        const auto line = 1 + std::count(source.text.begin(), source.text.begin() + offset, '\n');
-        const auto newline = offset ? source.text.rfind('\n', offset - 1) : std::string::npos;
-        return {source.path, static_cast<std::size_t>(line), offset - (newline == std::string::npos ? 0 : newline + 1) + 1};
-    }
+static SourceLocation locate_span(const SourceMap& map, Span span, std::string* excerpt = nullptr) {
+    for (const auto& source : map.files)
+        if (span.start >= source.base && span.start <= source.base + source.text.size())
+            return SourceLocation::at(source.path, source.text, span.start - source.base, excerpt);
     return {};
 }
+SourceLocation SourceMap::locate(Span span) const { return locate_span(*this, span); }
 void SourceMap::annotate(DiagnosticError& error) const {
-    if (!error.location && !files.empty()) error.location = locate(error.span);
+    if (!error.location && !files.empty()) error.location = locate_span(*this, error.span, &error.excerpt);
 }
 bool SourceMap::primary(Span span) const { return !files.empty() && span.start <= files.front().text.size(); }
 

@@ -4,8 +4,6 @@
 #include "taipan/support/diagnostic.hpp"
 #include <algorithm>
 #include <functional>
-#include <limits>
-#include <map>
 #include <set>
 
 namespace taipan {
@@ -24,74 +22,60 @@ bool keyword(TokenKind kind) {
         || kind == TokenKind::Not || kind == TokenKind::In || kind == TokenKind::Is
         || kind == TokenKind::Match || kind == TokenKind::Case;
 }
-bool unary(const std::vector<Token>& tokens, std::size_t index, const std::set<std::size_t>& type_stars) {
-    if (type_stars.contains(tokens[index].span.start)) return false;
-    if (tokens[index].kind == TokenKind::Star || tokens[index].kind == TokenKind::Ampersand) {
-        if (!index) return true;
-        const auto previous = tokens[index - 1].kind;
-        return operation(previous) || keyword(previous) || previous == TokenKind::LParen || previous == TokenKind::Comma;
-    }
-    if (tokens[index].kind == TokenKind::Tilde) return true;
-    if (tokens[index].kind != TokenKind::Minus) return false;
+bool unary(const std::vector<Token>& tokens, std::size_t index) {
+    const auto kind = tokens[index].kind;
+    if (kind == TokenKind::Tilde) return true;
+    if (kind != TokenKind::Minus && kind != TokenKind::Star && kind != TokenKind::Ampersand) return false;
     if (!index) return true;
     const auto previous = tokens[index - 1].kind;
     return operation(previous) || keyword(previous) || previous == TokenKind::LParen
-        || previous == TokenKind::Comma || previous == TokenKind::Colon || previous == TokenKind::LBracket;
+        || previous == TokenKind::Comma || previous == TokenKind::Colon || previous == TokenKind::LBracket
+        || previous == TokenKind::Newline || previous == TokenKind::Indent || previous == TokenKind::Dedent;
 }
-std::string line_text(const std::vector<Token>& tokens, const std::set<std::size_t>& type_stars,
-                      const std::set<std::size_t>& bound_colons, bool with_header) {
-    std::string result;
-    unsigned parentheses = 0, brackets = 0;
-    for (std::size_t i = 0; i < tokens.size(); ++i) {
-        const auto kind = tokens[i].kind;
-        if (i) {
-            const auto previous = tokens[i - 1].kind;
-            bool space = true;
-            if (kind == TokenKind::Comma || kind == TokenKind::Colon || kind == TokenKind::RParen
-                    || kind == TokenKind::RBracket || kind == TokenKind::Dot) space = false;
-            else if (type_stars.contains(tokens[i].span.start)) space = false;
-            else if (previous == TokenKind::LParen || previous == TokenKind::LBracket
-                    || previous == TokenKind::Dot || previous == TokenKind::At) space = false;
-            else if (kind == TokenKind::LParen) space = (i == 1 && with_header) || keyword(previous) || previous == TokenKind::Colon
-                || (operation(previous) && !unary(tokens, i - 1, type_stars)
-                    && !(parentheses && previous == TokenKind::Equal));
-            else if (kind == TokenKind::LBracket) space = operation(previous) || keyword(previous) || previous == TokenKind::Comma || previous == TokenKind::Colon;
-            else if (brackets && previous == TokenKind::Colon && !bound_colons.contains(tokens[i - 1].span.start)) space = false;
-            else if (parentheses && (kind == TokenKind::Equal || previous == TokenKind::Equal)) space = false;
-            else if (unary(tokens, i - 1, type_stars)) space = false;
-            if (space) result += ' ';
-        }
-        result += tokens[i].text;
-        if (kind == TokenKind::LParen) ++parentheses;
-        if (kind == TokenKind::RParen && parentheses) --parentheses;
-        if (kind == TokenKind::LBracket) ++brackets;
-        if (kind == TokenKind::RBracket && brackets) --brackets;
-    }
-    return result;
+
+bool needs_space(const std::vector<Token>& tokens, std::size_t i, bool in_call, bool after_slice_colon,
+                 const std::set<std::size_t>& type_stars, const std::set<std::size_t>& with_headers) {
+    const auto kind = tokens[i].kind;
+    const auto previous = tokens[i - 1].kind;
+    if (kind == TokenKind::Comma || kind == TokenKind::Colon || kind == TokenKind::RParen
+        || kind == TokenKind::RBracket || type_stars.contains(tokens[i].span.start)) return false;
+    // Joining "1 .exp" or "1 ._x" would turn the integer into a float.
+    if (kind == TokenKind::Dot) return previous == TokenKind::Integer && i + 1 < tokens.size()
+        && tokens[i + 1].text.find_first_of("eE_") == 0;
+    if (previous == TokenKind::LParen || previous == TokenKind::LBracket || previous == TokenKind::Dot
+        || previous == TokenKind::At || after_slice_colon) return false;
+    if (in_call && (kind == TokenKind::Equal || previous == TokenKind::Equal)) return false;
+    if (!type_stars.contains(tokens[i - 1].span.start) && unary(tokens, i - 1)) return false;
+    if (kind == TokenKind::LParen || kind == TokenKind::LBracket)
+        return with_headers.contains(tokens[i - 1].span.start) || keyword(previous) || operation(previous)
+            || previous == TokenKind::Colon || previous == TokenKind::Comma;
+    return true;
 }
 }
 
 std::string format_source(std::string_view source) {
     const auto lexed = Lexer(source).lex_with_trivia();
-    const auto ast = Parser(lexed.tokens).parse();
+    const auto& tokens = lexed.tokens;
+    const auto ast = Parser(tokens).parse();
+    auto token_at = [&](std::size_t offset) {
+        return std::lower_bound(tokens.begin(), tokens.end(), offset,
+            [](const Token& token, std::size_t position) { return token.span.start < position; });
+    };
     std::set<std::size_t> type_stars, bound_colons, with_headers;
     std::function<void(const AstNamedType&)> type = [&](const AstNamedType& named) {
         for (const auto& argument : named.arguments) type(argument);
         // Only the trailing stars belong to a pointer type. A value
         // argument or an array extent can contain ordinary multiplication.
-        auto remaining = named.pointers;
-        if (!remaining) return;
-        for (auto it = lexed.tokens.rbegin(); it != lexed.tokens.rend() && remaining; ++it) {
-            if (it->span.end > named.span.end || it->kind != TokenKind::Star) continue;
-            type_stars.insert(it->span.start);
-            --remaining;
-        }
+        if (!named.pointers) return;
+        auto end = token_at(named.span.end);
+        for (auto remaining = named.pointers; remaining && end != tokens.begin(); --remaining)
+            type_stars.insert((--end)->span.start);
     };
     auto generics = [&](const auto& parameters) {
         for (const auto& parameter : parameters) if (parameter.bound) {
             type(*parameter.bound);
-            for (const auto& token : lexed.tokens)
-                if (token.kind == TokenKind::Colon && token.span.start >= parameter.span.end && token.span.end <= parameter.bound->span.start) bound_colons.insert(token.span.start);
+            const auto colon = token_at(parameter.span.end);
+            if (colon != tokens.end() && colon->kind == TokenKind::Colon) bound_colons.insert(colon->span.start);
         }
     };
     auto function = [&](const AstFunction& function) {
@@ -108,73 +92,75 @@ std::string format_source(std::string_view source) {
     }
     for (const auto& value : ast.expressions()) if (const auto* application = std::get_if<AstTypeApplyExpr>(&value.kind))
         for (const auto& argument : application->arguments) type(argument);
-    struct Line {
-        std::size_t begin, end;
-        unsigned depth{}, width{};
-        std::vector<Token> tokens;
-        std::string comment;
-    };
-    std::vector<Line> lines;
-    std::size_t begin = 0;
-    for (std::size_t i = 0; i < source.size(); ++i) {
-        if (source[i] != '\r' && source[i] != '\n') continue;
-        lines.push_back({begin, i, 0, 0, {}, {}});
-        if (source[i] == '\r' && i + 1 < source.size() && source[i + 1] == '\n') ++i;
-        begin = i + 1;
-    }
-    if (begin < source.size()) lines.push_back({begin, source.size(), 0, 0, {}, {}});
-    if (lines.empty()) return {};
-    auto line_at = [&](std::size_t offset) -> Line& {
-        auto iterator = std::upper_bound(lines.begin(), lines.end(), offset,
-            [](std::size_t position, const Line& line) { return position < line.begin; });
-        return *std::prev(iterator);
-    };
-    unsigned depth = 0, continuation = 0;
-    for (const auto& token : lexed.tokens) {
-        if (token.kind == TokenKind::Indent) ++depth;
-        else if (token.kind == TokenKind::Dedent) --depth;
-        else if (token.kind != TokenKind::Newline && token.kind != TokenKind::Eof) {
-            auto& line = line_at(token.span.start);
-            if (line.tokens.empty()) line.depth = depth + continuation - ((token.kind == TokenKind::RParen || token.kind == TokenKind::RBracket) && continuation ? 1 : 0);
-            line.tokens.push_back(token);
-            if (token.kind == TokenKind::LParen || token.kind == TokenKind::LBracket) ++continuation;
-            else if (token.kind == TokenKind::RParen || token.kind == TokenKind::RBracket) --continuation;
-        }
-    }
-    for (const auto& trivia : lexed.trivia) {
-        if (trivia.kind != TriviaKind::Comment) continue;
-        auto& line = line_at(trivia.span.start);
-        line.comment = std::string(source.substr(trivia.span.start, trivia.span.end - trivia.span.start));
-        while (!line.comment.empty() && (line.comment.back() == ' ' || line.comment.back() == '\t')) line.comment.pop_back();
-    }
-    for (auto& line : lines) {
-        for (auto i = line.begin; i < line.end && (source[i] == ' ' || source[i] == '\t'); ++i)
-            line.width = source[i] == '\t' ? (line.width / 8 + 1) * 8 : line.width + 1;
-    }
-    std::map<unsigned, std::vector<std::size_t>> code_lines;
-    for (std::size_t i = 0; i < lines.size(); ++i)
-        if (!lines[i].tokens.empty()) code_lines[lines[i].width].push_back(i);
+    // Follow logical tokens across physical line breaks. A wrapped argument
+    // still belongs to the call, and an operator at column one can be binary.
+    auto trivia = lexed.trivia.begin();
+    std::size_t next = 0;
+    std::vector<std::size_t> indentation{0};
+    unsigned parentheses = 0, brackets = 0;
+    bool pending_blank = false, after_header = false, lambda = false, after_slice_colon = false;
     std::string result;
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        auto& line = lines[i];
-        if (line.tokens.empty() && !line.comment.empty() && line.width) {
-            auto distance = std::numeric_limits<std::size_t>::max();
-            if (const auto found = code_lines.find(line.width); found != code_lines.end()) {
-                const auto next = std::lower_bound(found->second.begin(), found->second.end(), i);
-                if (next != found->second.end()) { distance = *next - i; line.depth = lines[*next].depth; }
-                if (next != found->second.begin()) {
-                    const auto previous = *std::prev(next);
-                    if (i - previous <= distance) { distance = i - previous; line.depth = lines[previous].depth; }
-                }
+    for (std::size_t begin = 0; begin < source.size();) {
+        const auto newline = source.find_first_of("\r\n", begin);
+        const auto end = newline == std::string_view::npos ? source.size() : newline;
+        std::size_t width = 0;
+        for (auto i = begin; i < end && (source[i] == ' ' || source[i] == '\t'); ++i)
+            width = source[i] == '\t' ? (width / 8 + 1) * 8 : width + 1;
+        begin = end;
+        if (begin < source.size() && source[begin] == '\r') ++begin;
+        if (begin < source.size() && source[begin] == '\n') ++begin;
+
+        std::string_view comment;
+        while (trivia != lexed.trivia.end() && trivia->span.start < end) {
+            if (trivia->kind == TriviaKind::Comment) {
+                comment = source.substr(trivia->span.start, trivia->span.end - trivia->span.start);
+                while (comment.ends_with(' ') || comment.ends_with('\t')) comment.remove_suffix(1);
             }
-            if (distance == std::numeric_limits<std::size_t>::max()) line.depth = (line.width + 3) / 4;
+            ++trivia;
         }
-        if (!line.tokens.empty() || !line.comment.empty()) result.append(line.depth * 4, ' ');
-        result += line_text(line.tokens, type_stars, bound_colons,
-                            !line.tokens.empty() && with_headers.contains(line.tokens.front().span.start));
-        if (!line.comment.empty()) {
-            if (!line.tokens.empty()) result += "  ";
-            result += line.comment;
+        while (next < tokens.size() && tokens[next].span.start < end) {
+            if (tokens[next].kind == TokenKind::Indent) indentation.push_back(width);
+            else if (tokens[next].kind == TokenKind::Dedent) indentation.pop_back();
+            else if (tokens[next].kind != TokenKind::Newline) break;
+            ++next;
+        }
+        const auto first = next;
+        while (next < tokens.size() && tokens[next].span.start < end) ++next;
+        if (first == next && comment.empty()) {
+            pending_blank = !result.empty();
+            continue;
+        }
+        if (pending_blank) result += '\n';
+        pending_blank = false;
+
+        auto depth = indentation.size() - 1 + parentheses + brackets;
+        if (first == next && !parentheses && !brackets) {
+            // Comments have no indentation tokens. Use the current block
+            // stack, including a body whose first statement is still ahead.
+            const auto level = std::lower_bound(indentation.begin(), indentation.end(), width);
+            if (level != indentation.end()) depth = level - indentation.begin();
+            else if (after_header) ++depth;
+        } else if (first != next && (tokens[first].kind == TokenKind::RParen || tokens[first].kind == TokenKind::RBracket)) {
+            --depth;
+        }
+        result.append(depth * 4, ' ');
+        for (auto i = first; i < next; ++i) {
+            const auto& token = tokens[i];
+            if (i != first && needs_space(tokens, i, parentheses != 0, after_slice_colon, type_stars, with_headers))
+                result += ' ';
+            result += token.text;
+            after_slice_colon = token.kind == TokenKind::Colon && brackets && !lambda && !bound_colons.contains(token.span.start);
+            if (token.kind == TokenKind::Lambda) lambda = true;
+            if (token.kind == TokenKind::Colon) lambda = false;
+            if (token.kind == TokenKind::LParen) ++parentheses;
+            if (token.kind == TokenKind::RParen) --parentheses;
+            if (token.kind == TokenKind::LBracket) ++brackets;
+            if (token.kind == TokenKind::RBracket) --brackets;
+        }
+        if (first != next) after_header = tokens[next - 1].kind == TokenKind::Colon;
+        if (!comment.empty()) {
+            if (first != next) result += "  ";
+            result += comment;
         }
         result += '\n';
     }

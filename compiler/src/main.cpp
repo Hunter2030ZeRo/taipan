@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <filesystem>
@@ -25,6 +24,7 @@ int main(int argc, char** argv) {
             std::cout << "usage: taipanc [--check | --emit-llvm | --emit-object | --emit-executable | --explain-memory] source.tp [-o output] [--test name]\n";
             std::cout << "default: executable output beside source, using its name without the extension\n";
             std::cout << "--build-inputs: report native link and compiler library inputs as JSON\n";
+            std::cout << "--explain-memory=json: emit a versioned libmemprove report with source locations\n";
             std::cout << "foreign options: -I DIR -D NAME[=VALUE] -L DIR -l NAME --link-object FILE\n";
             std::cout << "--module-path DIR: additional Taipan source module search root\n";
             std::cout << "--target NAME: select a code generation and link target (default: native)\n";
@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
         else if (argument == "--emit-object") output = taipan::OutputKind::Object;
         else if (argument == "--emit-executable") output = taipan::OutputKind::Executable;
         else if (argument == "--explain-memory") output = taipan::OutputKind::Memory;
+        else if (argument == "--explain-memory=json") output = taipan::OutputKind::MemoryJson;
         else if (argument == "-o" && i + 1 < argc) output_path = argv[++i];
         else if (argument == "--module-path" && i + 1 < argc) options.module_paths.push_back(argv[++i]);
         else if ((argument == "-I" || argument == "-D" || argument == "-L" || argument == "-l" || argument == "--link-object") && i + 1 < argc) {
@@ -143,15 +144,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     } catch (const taipan::DiagnosticError& error) {
-        if (error.location && !error.location->path.empty() && error.location->path != "<memory>") {
-            std::cerr << error.location->path << ':' << error.location->line << ':' << error.location->column << ": " << error.what() << '\n';
-            return 1;
-        }
-        const auto offset = std::min(error.span.start, source.size());
-        const auto line = 1 + std::count(source.begin(), source.begin() + offset, '\n');
-        const auto newline = offset ? source.rfind('\n', offset - 1) : std::string::npos;
-        const auto column = offset - (newline == std::string::npos ? 0 : newline + 1) + 1;
-        std::cerr << input_path << ':' << line << ':' << column << ": " << error.what() << '\n';
+        std::cerr << taipan::render_diagnostic(error, input_path, source);
         return 1;
     } catch (const std::exception& error) {
         std::cerr << "internal compiler error: " << error.what() << '\n';

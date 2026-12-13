@@ -2,6 +2,9 @@
 #include "taipan/frontend.hpp"
 #include "taipan/syntax/lexer.hpp"
 #include "taipan/support/diagnostic.hpp"
+#include "format_cases.hpp"
+#include "lint_cases.hpp"
+#include "diagnostic_cases.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -21,6 +24,9 @@ void reject(const std::string& source, const std::string& message) {
 
 int main() {
     try {
+        test_format_cases();
+        test_lint_cases();
+        test_diagnostic_cases();
         const std::string source = "# heading\r\ndef f( a:i32,_b:i64 )->i32:\r\n"
             "\t# body comment\r\n\tvalue:i32=a+-2   # keep # text\r\n\treturn value   \r\n";
         const auto formatted = taipan::format_source(source);

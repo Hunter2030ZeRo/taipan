@@ -1,0 +1,135 @@
+#include "driver/memory_report.hpp"
+#include "analysis/memory.hpp"
+#include "taipan/frontend.hpp"
+
+#include <llvm/Support/FormatVariadic.h>
+#include <llvm/Support/JSON.h>
+#include <algorithm>
+#include <map>
+
+namespace taipan {
+namespace {
+using llvm::json::Array;
+using llvm::json::Object;
+
+Object location(const SourceMap& sources, Span span) {
+    const auto origin = sources.locate(span);
+    return Object{{"path", origin.path}, {"line", origin.line}, {"column", origin.column}};
+}
+
+// TIR also has compiler-generated places. Only attach a name when a semantic
+// symbol maps to a source binding, even when names shadow each other.
+std::map<SymbolId, std::string> binding_names(const FrontendResult& frontend) {
+    std::map<SymbolId, std::string> names;
+    for (const auto& [id, variable] : frontend.semantics.variables) {
+        const auto& kind = frontend.ast.stmt(id).kind;
+        if (const auto* decl = std::get_if<AstVariableStmt>(&kind)) names[variable.symbol] = decl->name;
+        else if (const auto* loop = std::get_if<AstForStmt>(&kind)) names[variable.symbol] = loop->name;
+        else if (const auto* guard = std::get_if<AstWithStmt>(&kind)) names[variable.symbol] = guard->name;
+    }
+    for (const auto& [id, arms] : frontend.semantics.matches)
+        for (const auto& arm : arms) for (const auto& binding : arm.bindings)
+            names[binding.variable.symbol] = binding.name;
+    return names;
+}
+
+Object releases(const FunctionMemoryPlan& plan, bool storage) {
+    if (!plan.buffer_lifetime)
+        return Object{{"status", storage ? "guarded" : "not_applicable"}};
+    std::size_t direct = 0, skip = 0, guarded = 0;
+    for (const auto& block : plan.buffer_lifetime->drops)
+        for (const auto& drop : block) {
+            direct += drop.action == BufferRelease::Direct;
+            skip += drop.action == BufferRelease::Skip;
+            guarded += drop.action == BufferRelease::Guarded;
+        }
+    return Object{{"status", "certified"}, {"direct", direct}, {"skipped", skip}, {"guarded", guarded}};
+}
+
+Array decisions(const SourceMap& sources, const TirFunction& function,
+                const FunctionMemoryPlan& memory, const MemoryPlan& plan) {
+    Array events;
+    for (std::size_t id = 0; id < function.values.size(); ++id) {
+        const auto& value = function.values[id];
+        auto event = [&](const char* kind) {
+            events.push_back(Object{{"kind", kind}, {"location", location(sources, value.span)}});
+        };
+        if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
+            switch (call->builtin) {
+            case BuiltinId::BufferRead:
+            case BuiltinId::BufferWrite:
+                events.push_back(Object{{"kind", call->builtin == BuiltinId::BufferRead ? "buffer_read" : "buffer_write"},
+                    {"location", location(sources, value.span)},
+                    {"bounds", memory.buffer_bounds && memory.buffer_bounds->direct.contains(id) ? "proven" : "runtime"}});
+                break;
+            case BuiltinId::SyncRead: event("shared_lock"); break;
+            case BuiltinId::SyncWrite: event("exclusive_lock"); break;
+            default: break;
+            }
+        } else if (std::holds_alternative<TirTaskJoin>(value.kind)) {
+            event("explicit_join");
+        } else if (std::holds_alternative<TirTaskCreate>(value.kind) && plan.automatic_task_joins.contains(value.span)) {
+            event("possible_automatic_join");
+        }
+    }
+    return events;
+}
+}
+
+std::string memory_report_json(const FrontendResult& frontend, const Tir& tir,
+                               const Analysis& analysis, const MemoryPlan& plan) {
+    const auto names = binding_names(frontend);
+    Array functions;
+    for (std::size_t i = 0; i < tir.functions.size(); ++i) {
+        const auto& function = tir.functions[i];
+        const auto& declaration = frontend.ast.function(function.id);
+        const auto& facts = analysis.functions.at(i);
+        const auto& memory = plan.functions.at(i);
+        Array bindings;
+        for (std::size_t j = 0; j < function.places.size(); ++j) {
+            const auto& place = function.places[j];
+            const auto& fact = facts.places.at(j);
+            const auto name = names.find(place.symbol);
+            Array aliases;
+            for (auto alias : fact.aliases) aliases.push_back(alias.value);
+            bindings.push_back(Object{
+                {"id", j}, {"name", place.parameter ? declaration.parameters.at(*place.parameter).name
+                                                     : name == names.end() ? std::string{} : name->second},
+                {"type", std::string(tir.types.name(place.type))}, {"location", location(frontend.sources, place.span)},
+                {"mutable", fact.mutability == BindingMutability::Mutable},
+                {"storage", tir.types.get(place.type).kind == TypeKind::Slice ? "borrowed view"
+                            : memory.places.at(j) == Placement::OwnedHeap ? "managed"
+                            : memory.places.at(j) == Placement::Stack ? "stack" : "register"},
+                {"initial_group", fact.initial_value_group.value}, {"aliases", std::move(aliases)},
+                {"last_read_instruction", fact.last_read ? llvm::json::Value(*fact.last_read) : llvm::json::Value(nullptr)}});
+        }
+        std::size_t cleanups = 0;
+        for (const auto& block : memory.cleanups) cleanups += block.size();
+        Array dependencies;
+        for (const auto parameter : facts.slice_return_parameters)
+            dependencies.push_back(Object{{"kind", "slice"}, {"parameter", parameter}});
+        for (const auto& dependency : facts.resource_returns) {
+            Array result_path, source_path;
+            for (const auto field : dependency.result_fields) result_path.push_back(field);
+            for (const auto field : dependency.parameter_fields) source_path.push_back(field);
+            dependencies.push_back(Object{{"kind", dependency.receiver ? "receiver" : "result"},
+                {"parameter", dependency.parameter}, {"fields", std::move(result_path)},
+                {"parameter_fields", std::move(source_path)}});
+        }
+        auto managed = [&](const auto& item) { return tir.types.has_mutable_resource(item.type); };
+        const bool storage = std::ranges::any_of(function.places, managed) || std::ranges::any_of(function.values, managed);
+        functions.push_back(Object{
+            {"name", function.name}, {"location", location(frontend.sources, declaration.span)},
+            {"foreign", function.foreign.has_value()}, {"may_allocate", facts.effects.may_allocate},
+            {"may_spawn", facts.effects.may_spawn}, {"may_suspend", facts.effects.may_suspend},
+            {"bindings", std::move(bindings)}, {"cleanup_points", cleanups},
+            {"dependencies", std::move(dependencies)},
+            {"writes_checked", facts.buffer_writes_checked}, {"releases", releases(memory, storage)},
+            {"decisions", decisions(frontend.sources, function, memory, plan)}});
+    }
+    return llvm::formatv("{0}\n", llvm::json::Value(Object{
+        {"version", 1}, {"engine", "libmemprove"}, {"source", frontend.sources.files.front().path},
+        {"lean_checked_initialization_rules", has_verified_initialization_rules()},
+        {"functions", std::move(functions)}})).str();
+}
+}

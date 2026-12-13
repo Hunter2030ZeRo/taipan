@@ -11,7 +11,7 @@
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::cerr << "usage: taipan-tools <fmt|lint|tests> source.tp [--module-path DIR] [-I DIR] [-D NAME=VALUE]\n";
+        std::cerr << "usage: taipan-tools <fmt|lint|tests> source.tp [--module-path DIR] [-I DIR] [-D NAME=VALUE] [--allow CODE]\n";
         return 2;
     }
     const std::string mode = argv[1];
@@ -26,14 +26,13 @@ int main(int argc, char** argv) {
             std::cerr << origin->path << ':' << origin->line << ':' << origin->column;
             return;
         }
-        const auto offset = std::min(span.start, source.size());
-        const auto line = 1 + std::count(source.begin(), source.begin() + offset, '\n');
-        const auto newline = offset ? source.rfind('\n', offset - 1) : std::string::npos;
-        std::cerr << argv[2] << ':' << line << ':' << offset - (newline == std::string::npos ? 0 : newline + 1) + 1;
+        const auto fallback = taipan::SourceLocation::at(argv[2], source, span.start);
+        std::cerr << fallback.path << ':' << fallback.line << ':' << fallback.column;
     };
     try {
         taipan::ForeignResolver resolver;
         std::vector<std::string> module_paths;
+        std::vector<std::string> allowed;
 #ifdef TAIPAN_IMPORT_HOST
         taipan::ImportOptions options;
         options.source_path = argv[2];
@@ -41,6 +40,7 @@ int main(int argc, char** argv) {
         for (int i = 3; i < argc; ++i) {
             const std::string argument = argv[i];
             if (argument == "--module-path" && i + 1 < argc) module_paths.push_back(argv[++i]);
+            else if (mode == "lint" && argument == "--allow" && i + 1 < argc) allowed.emplace_back(argv[++i]);
 #ifdef TAIPAN_IMPORT_HOST
             else if ((argument == "-I" || argument == "-D") && i + 1 < argc)
                 (argument == "-I" ? options.includes : options.defines).push_back(argv[++i]);
@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
         if (mode == "fmt") std::cout << taipan::format_source(source);
         else if (mode == "lint") {
             for (const auto& warning : taipan::lint_source(source, resolver, modules)) {
+                if (std::ranges::find(allowed, warning.code) != allowed.end()) continue;
                 location(warning.span, warning.location);
                 std::cerr << ": warning[" << warning.code << "]: " << warning.message << '\n';
             }
@@ -70,7 +71,8 @@ int main(int argc, char** argv) {
         }
         return 0;
     } catch (const taipan::DiagnosticError& error) {
-        location(error.span, error.location); std::cerr << ": " << error.what() << '\n'; return 1;
+        std::cerr << taipan::render_diagnostic(error, argv[2], source);
+        return 1;
     } catch (const std::exception& error) {
         std::cerr << "frontend tool error: " << error.what() << '\n'; return 1;
     }

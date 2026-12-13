@@ -1,4 +1,5 @@
 #include "driver/driver.hpp"
+#include "driver/memory_report.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -167,6 +168,8 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
     return {};
   if (output == OutputKind::Llvm || output == OutputKind::Object)
     return llvm;
+  if (output == OutputKind::MemoryJson)
+    return memory_report_json(frontend, tir, analysis, plan);
   std::ostringstream report;
     report << "libmemprove binding initialization: "
            << (has_verified_initialization_rules() ? "native C++ certificate check (Lean-verified rules)" : "native C++ certificate check (Lean verification not run at build time)")

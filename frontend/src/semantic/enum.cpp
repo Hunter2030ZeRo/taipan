@@ -40,6 +40,7 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
     }
     if (kind != TypeKind::Enum || state[type] == 2) return;
     const auto id = enum_types_.at(type);
+    const bool standard_result = is_result(type);
     const auto& source = ast_.enums().at(id.value);
     if (state[type] == 1)
         throw DiagnosticError(DiagnosticKind::Semantic, "recursive value enum layout: " + source.name, source.span);
@@ -61,7 +62,7 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
             if (!field_names.insert(field.name).second)
                 throw DiagnosticError(DiagnosticKind::Semantic, "duplicate enum field: " + field.name, field.span);
             // Result[None, E] carries the None value, not a void expression.
-            const auto field_type = generics_ && generics_->is_result(id) && field.type.name == "None"
+            const auto field_type = standard_result && field.type.name == "None"
                 && field.type.arguments.empty() && !field.type.pointers ? model_.types.none() : resolve_type(field.type);
             if (model_.types.get(field_type).resource)
                 throw DiagnosticError(DiagnosticKind::Semantic, "resource enum payload awaits aggregate ownership contracts", field.span);
@@ -80,6 +81,7 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
     }
     model_.types.set_variants(type, std::move(fields), std::move(sizes));
     model_.enums[id.value].variants = std::move(variants);
+    model_.enums[id.value].standard_result = standard_result;
     state[type] = 2;
     self_type_ = saved_self;
 }

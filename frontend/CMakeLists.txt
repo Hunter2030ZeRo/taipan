@@ -10,6 +10,7 @@ if(NOT TARGET ICU::uc)
 endif()
 
 add_library(taipan_frontend
+    src/diagnostic.cpp
     src/frontend.cpp
     src/foreign.cpp
     src/modules.cpp

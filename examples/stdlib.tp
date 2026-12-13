@@ -17,4 +17,5 @@ def main() -> None:
         case Result.Ok(_):
             return
         case Result.Err(code):
-            io.write_error("I/O error " + str(code) + "\n")
+            # Reporting the original failure is best effort.
+            _ignored: auto = io.write_error("I/O error " + str(code) + "\n")
