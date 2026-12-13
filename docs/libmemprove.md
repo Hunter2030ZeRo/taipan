@@ -254,7 +254,7 @@ Unsafe FFI and thread safety of external handles remain outside the proof.
 
 #### Owned Buffer, Vec and Box payloads
 
-At construction, `libmemprove` checks the unprotected identity's last use.
+At construction and replacement, `libmemprove` checks the incoming identity's last use.
 It follows aliases through calls, field projections and control flow. A
 live view, another use of any matching carrier, a borrowed input or a Task
 still retaining that identity prevents transfer. Even a Task argument its
@@ -270,20 +270,35 @@ physical specialization applies, replay checks that no old carrier or input
 pin retains the transferred identity. Other paths use guarded RAII with the
 same checked transfer lists.
 
-A guard borrows a stable handle. It can mutate the contents under exclusive
-access, including a Vec whose element storage reallocates. It cannot rebind,
-store or return that handle, export a slice, or give it to a Task. Helper
-calls returning plain data or None are checked against transitive write
-summaries. Every normal exit retires the borrow before releasing the lock.
-The final lock owner releases the child with its type's existing destructor
-and then destroys the lock. No lifetime counter or payload clone is added.
+A writer can mutate the contents or replace the entire payload. In TIR,
+`SyncReplace` takes the original lock and a same-typed last-use value.
+The next instruction must install its result in the active guard binding.
+The backend updates the protected handle under the existing lock, then
+retires the old version through ordinary RAII. At every exit a writer
+reads the current binding and a reader ends the original borrow. The final
+lock owner destroys the last child and then the lock.
+
+A protected Vec slice pins its backing version in the guard's cleanup
+scope. A replacement can therefore coexist with views of an earlier
+version. In-place writes still require the affected views to be dead.
+The transfer checker marks every guarded Vec version and follows alias
+edges through views, assignments, sub-slices and function returns. At
+unlock it rejects live guarded views, including those of retired versions.
+A slice variable declared outside the guard may be used entirely inside it.
+Ordinary array snapshots and detached Vec values keep their existing
+semantics. The protected handle itself cannot escape or be given to a Task.
+No lifetime counter or payload clone is added by replacement.
 
 In `BufferLifetime.lean`, `lock_alias_cleared` proves that a covered slot
 cannot retain the transferred identity and that unrelated identities survive.
 `lock_child_once` assumes a valid pinned borrow trace and proves that the
 transfer and borrows neither allocate nor release the child, with one child
-release over a complete lifetime. The C++ projection, coverage of aliases
-and correspondence to generated code remain trusted.
+release over a complete lifetime. `lock_replace_once` treats the retiring
+and incoming identities separately. For distinct identities, a remaining
+pin defers release of the old child until its carriers drain. Under the same
+borrow assumptions the new child is released once over its complete lifetime.
+The C++ projection, coverage of aliases and correspondence to generated code
+remain trusted.
 
 On a host with Clang ThreadSanitizer, run
 `TAIPAN_TEST_TSAN=1 ctest --test-dir build -R 'native_(executor|sync)_pipeline' --output-on-failure`

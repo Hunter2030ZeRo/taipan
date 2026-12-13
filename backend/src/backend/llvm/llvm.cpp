@@ -1080,7 +1080,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     if (auto* core = lower_core_builtin(builder, module, tir.types, function, *builtin, value,
                             type, definition, materialize_array, checked_integer)) {
                         emitted = core;
-                    } else if (builtin->builtin == BuiltinId::SyncCreate || builtin->builtin == BuiltinId::SyncUnlock
+                    } else if (builtin->builtin == BuiltinId::SyncCreate || builtin->builtin == BuiltinId::SyncReplace
+                            || builtin->builtin == BuiltinId::SyncUnlock
                             || builtin->builtin == BuiltinId::SyncRead || builtin->builtin == BuiltinId::SyncWrite) {
                         if (cross) require_cross_runtime("__taipan_sync_lock", value.span);
                         auto* ptr = builder.getPtrTy();
@@ -1098,6 +1099,13 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                             builder.CreateStore(first, builder.CreateCall(data, {emitted}));
                             if (tir.types.is_storage(lock.parameters.front()))
                                 transfer_to_lock(id, builtin->arguments.front(), first);
+                        } else if (builtin->builtin == BuiltinId::SyncReplace) {
+                            // The previous version stays in ordinary RAII
+                            // slots until its last guard-local view is done.
+                            const auto arg = builtin->arguments.at(1);
+                            emitted = definition(arg, value.span);
+                            builder.CreateStore(emitted, builder.CreateCall(data, {first}));
+                            transfer_to_lock(id, arg, emitted);
                         } else if (builtin->builtin == BuiltinId::SyncUnlock) {
                             if (builtin->arguments.size() == 2) {
                                 const auto arg = builtin->arguments.back();

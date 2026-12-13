@@ -268,9 +268,11 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
             if ((builtin && builtin->builtin == BuiltinId::BufferCreate && value.type == types.buffer())
                 || (builtin && builtin->builtin == BuiltinId::BoxCreate && types.is_box(value.type))
                 || (builtin && builtin->builtin == BuiltinId::SyncCreate && types.is_lock(value.type))
-                // A scoped borrow is disjoint from all external carriers.
-                // Its temporary identity ends at Transfer, never at a free.
-                || (builtin && (builtin->builtin == BuiltinId::SyncRead || builtin->builtin == BuiltinId::SyncWrite)
+                // An incoming payload is isolated by the checked move. The
+                // final version returns to the lock. Old versions follow RAII
+                // through any outstanding guard-local slice backing slots.
+                || (builtin && (builtin->builtin == BuiltinId::SyncRead || builtin->builtin == BuiltinId::SyncWrite
+                                || builtin->builtin == BuiltinId::SyncReplace)
                     && types.is_storage(value.type))
                 || acquires_vector(types, value)
                 || (construct && types.get(value.type).resource)) {

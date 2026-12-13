@@ -136,6 +136,62 @@ def test() -> u32:
     throw std::runtime_error("managed unlock without original borrow accepted");
 }
 
+void check_protected_replacement() {
+    using namespace taipan;
+    const auto front = analyze_source(R"(from std.sync import Mutex
+def run() -> i32:
+    lock: auto = Mutex[Vec[i32]](Vec[i32]())
+    with lock.lock() as items:
+        items.append(7)
+        old: auto = items[:]
+        items = Vec[i32]()
+        items.append(old[0] + 1)
+        return items[0]
+)");
+    const auto tir = lower_tir(front.ast, front.semantics);
+    const auto plan = plan_memory(tir, analyze_memory(tir));
+    const auto& memory = plan.functions.front();
+    require(memory.managed_identity && memory.buffer_lifetime && verify_managed_identities(tir, plan)
+        && verify_buffer_lifetimes(tir, plan), "replacement or retained view not certified");
+    unsigned direct = 0;
+    for (const auto& block : memory.buffer_lifetime->drops)
+        for (const auto& drop : block) direct += drop.action == BufferRelease::Direct;
+    require(direct == 2, "expected a retired Vec and a final lock release");
+
+    auto reject = [](const Tir& broken) {
+        try { check_lock_lifetimes(broken); }
+        catch (const DiagnosticError&) { return; }
+        throw std::runtime_error("invalid replacement or slice backing accepted");
+    };
+    const auto& f = tir.functions.front();
+    unsigned checked = 0;
+    for (const auto& block : f.blocks) for (std::size_t i = 0; i < block.instructions.size(); ++i) {
+        const auto* id = std::get_if<ValueId>(&block.instructions[i]);
+        if (!id) continue;
+        const auto& value = f.values[id->value];
+        if (const auto* view = std::get_if<TirSlice>(&value.kind)) {
+            auto broken = tir;
+            auto& points = broken.functions.front().blocks[block.id.value].cleanups;
+            const auto pos = std::ranges::find_if(points, [&](const auto& p) { return p.before_instruction > i; });
+            points.insert(pos, TirCleanup{i + 1, {view->object}, {}, {}, {}});
+            reject(broken);
+            ++checked;
+        }
+        const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+        if (!op || op->builtin != BuiltinId::SyncReplace) continue;
+        auto broken = tir;
+        std::get<TirBuiltinCall>(broken.functions.front().values[id->value].kind).arguments.front() = op->arguments.back();
+        reject(broken);
+        auto bad = plan;
+        auto forged = std::make_shared<managed::Certificate>(*memory.managed_identity);
+        require(forged->lock_transfers.erase(id->value) == 1, "missing transfer for replacement");
+        bad.functions.front().managed_identity = forged;
+        require(!verify_managed_identities(tir, bad), "unverified replacement transfer accepted");
+        ++checked;
+    }
+    require(checked == 2, "expected one slice and one replacement");
+}
+
 void check_task_frame_lifetimes() {
     using namespace taipan;
     const auto front = analyze_source(R"(from std.concurrent import Task, Executor
@@ -419,6 +475,7 @@ int main() {
         check_task_frame_lifetimes();
         check_lock_scopes();
         check_managed_locks();
+        check_protected_replacement();
         check_explicit_joins();
         // Enumerate small carrier sequences independently of the guard code.
         // Exactly one release is expected for any nonempty active group only

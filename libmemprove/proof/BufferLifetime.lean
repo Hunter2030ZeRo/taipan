@@ -233,6 +233,28 @@ theorem lock_child_once (aliases : List Bool) {borrows : List Event}
   rw [allocations, appendLast, noAlloc]
   rfl
 
+-- Project an exclusive replacement onto its two resource identities. The
+-- old payload's remaining carriers (including any slice backings) are
+-- drained at guard exit. The new payload follows the usual lock transfer
+-- and final drop.
+theorem lock_replace_once {oldId newId : Nat} (distinct : newId ≠ oldId)
+    (remaining aliases : List Bool) {borrows : List Event}
+    (scope : Trace true borrows true) (pin : ∀ e ∈ borrows, e.others = true) :
+    let replace : Event := ⟨true, present remaining, decide (newId = oldId), false⟩
+    let retired := replace :: drain false remaining
+    let held := lockTransfer aliases ++ borrows
+    Trace true retired false ∧ released replace = !(present remaining) ∧
+      releases retired = 1 ∧ allocations held = 0 ∧ releases held = 0 ∧
+      releases (⟨false, false, true, true⟩ :: (held ++ [⟨true, false, false, false⟩])) = 1 := by
+  dsimp only
+  rw [decide_eq_false distinct]
+  refine ⟨?_, ?_, ?_, lock_child_once aliases scope pin⟩
+  · exact Trace.next (e := ⟨true, present remaining, false, false⟩) rfl
+      (by simpa [after] using drain_trace false remaining)
+  · simp [released, release]
+  · rw [releases, drain_count]
+    cases present remaining <;> rfl
+
 theorem chain_trace {a b frames} (chain : Chain a frames b) : Trace a frames.flatten b := by
   induction chain with
   | done => exact Trace.done
@@ -284,6 +306,7 @@ def rulesHeader : String :=
 #print axioms append_trace
 #print axioms lock_alias_cleared
 #print axioms lock_child_once
+#print axioms lock_replace_once
 #print axioms chain_trace
 #print axioms fresh_return_once
 #print axioms relabel_same

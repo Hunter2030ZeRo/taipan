@@ -218,8 +218,9 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
         const auto& op = std::get<TirBuiltinCall>(function.values[site].kind);
         const auto payload = function.values.at(op.arguments.back().value).type;
         report << "  protected " << tir.types.name(payload) << " at value " << site
-               << (op.builtin == BuiltinId::SyncCreate ? " moved into lock without copying; release with last lock owner"
-                                                       : " borrow ends before unlock") << '\n';
+               << (op.builtin == BuiltinId::SyncCreate ? " moved into lock without copying; owned until replacement or last lock release"
+                   : op.builtin == BuiltinId::SyncReplace ? " replaces payload without copying; previous views expire within guard"
+                                                          : " borrow ends before unlock") << '\n';
       }
       if (const auto* join = std::get_if<TirTaskJoin>(&function.values[site].kind)) {
         report << "  explicit join of Task " << join->task.value << " at value " << site

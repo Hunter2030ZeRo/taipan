@@ -86,6 +86,9 @@ struct AliasFlow {
     // A read-only binding stays read-only across projections and borrowed
     // call results. A fresh assignment severs the link to this marker.
     std::optional<std::size_t> readonly_box;
+    // Follow views of every version protected by the current guard, even
+    // after the binding moves on to a different allocation.
+    std::optional<std::size_t> protected_vec;
     std::vector<Aliases> incoming;
 };
 void fresh(Aliases& state, std::size_t destination) {
@@ -195,6 +198,14 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
             for (std::size_t i = 0; i < construct->arguments.size(); ++i) if (prefix(path, construct->fields[i])) roots = source(construct->arguments[i], Path(path.begin() + 1, path.end()));
         } else if (const auto* load = std::get_if<TirLoad>(&value.kind)) roots = source(load->pointer, {});
         if (roots.empty()) fresh(state, destination); else reference(state, destination, roots);
+        if (flow.protected_vec && tir.types.is_vec(value.type)) {
+            const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+            if (op && (op->builtin == BuiltinId::SyncRead || op->builtin == BuiltinId::SyncWrite
+                       || op->builtin == BuiltinId::SyncReplace)) {
+                state[destination].insert(*flow.protected_vec);
+                state[*flow.protected_vec].insert(destination);
+            }
+        }
     }
 }
 // End a borrow at its lexical join, including a join on an outgoing edge.
@@ -235,7 +246,9 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
     for (const auto& place : function.places)
         for (const auto& [path, kind] : shapes.get(place.type))
             if (tir.types.is_box(kind)) result.readonly_box = result.ids.size() + result.readers.size();
-    Aliases empty(result.ids.size() + result.readers.size() + result.readonly_box.has_value());
+    auto count = result.ids.size() + result.readers.size() + result.readonly_box.has_value();
+    if (retain_all) result.protected_vec = count++;
+    Aliases empty(count);
     for (std::size_t i = 0; i < empty.size(); ++i) empty[i].insert(i);
     result.incoming.resize(function.blocks.size(), empty);
     std::vector<Aliases> outgoing(function.blocks.size(), empty);
@@ -675,7 +688,8 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
     const auto& values = function.values;
     auto payload = [&](const TirValue& value) -> std::optional<ValueId> {
         const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
-        if (!op || (op->builtin != BuiltinId::SyncCreate && op->builtin != BuiltinId::SyncUnlock))
+        if (!op || (op->builtin != BuiltinId::SyncCreate && op->builtin != BuiltinId::SyncReplace
+                    && op->builtin != BuiltinId::SyncUnlock))
             return {};
         if (op->builtin == BuiltinId::SyncUnlock && op->arguments.size() != 2) return {};
         const auto id = op->arguments.back();
@@ -707,14 +721,21 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
                     if (reader != links.end() && *reader < alias.ids.size() + alias.readers.size())
                         throw DiagnosticError(DiagnosticKind::Semantic, "lock transfer conflicts with a live Task capture", value.span);
                     const auto& after = live.after[block.value][i];
+                    const bool unlock = std::get<TirBuiltinCall>(value.kind).builtin == BuiltinId::SyncUnlock;
                     auto& moved = transfers[id->value];
                     for (const auto& [slot, index] : alias.ids) {
-                        if (!links.contains(index)) continue;
+                        const bool guarded = unlock && relations[index].contains(*alias.protected_vec);
+                        if (!links.contains(index) && !guarded) continue;
                         const auto& demand = slot.value ? after.values : after.places;
-                        if (demand[slot.index].contains(slot.path))
+                        const bool needed = demand[slot.index].contains(slot.path);
+                        const auto type = slot.value ? values[slot.index].type : function.places[slot.index].type;
+                        if (guarded && needed && tir.types.get(type).kind == TypeKind::Slice)
+                            throw DiagnosticError(DiagnosticKind::Semantic,
+                                "a Slice of a protected Vec cannot escape its with block", value.span);
+                        if (!links.contains(index)) continue;
+                        if (needed)
                             throw DiagnosticError(DiagnosticKind::Semantic,
                                 "lock transfer conflicts with a live reference to the protected resource", value.span);
-                        const auto type = slot.value ? values[slot.index].type : function.places[slot.index].type;
                         // A dead slice holds no release responsibility.
                         if (shapes.get(type).at(slot.path) == values[arg->value].type) moved.push_back(slot);
                     }

@@ -729,9 +729,10 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   that does not make the hosted adapter a freestanding source API.
 - [`std.sync`](specification.md#sync) provides hosted `Mutex[T]` and `RwLock[T]`
   with scoped read or exclusive access to plain data, Buffer, Vec or Box.
-  Managed payloads move into the lock on their last use. Task frames retain
-  shared locks through join. The compiler checks guard exits and rejects
-  nested locking or suspension while a guard is active.
+  Creation and exclusive replacement move a managed payload on its last use.
+  [Guard-local Vec views](../examples/sync-slices.tp) can retain an old version
+  across replacement. Task frames retain shared locks through join. The compiler
+  rejects escaping views, nested locking and suspension while a guard is active.
 - Integer arithmetic is checked in all builds. Fixed-width bitwise operations
   and left shifts retain the specified bit-discard behavior.
 - Multiline declarations/expressions, general iterables, stored range values,

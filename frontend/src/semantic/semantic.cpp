@@ -24,8 +24,6 @@ void Semantic::check_import_alias(std::string_view name, Span span) const {
 void Semantic::check_guard_rebind(SymbolId symbol, Span span) const {
   if (read_guards_.contains(symbol))
     throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", span);
-  if (managed_guards_.contains(symbol))
-    throw DiagnosticError(DiagnosticKind::Semantic, "cannot rebind a managed lock binding; mutate the protected value in place", span);
 }
 
 TypeId Semantic::resolve_type(const AstNamedType &type) {
@@ -1041,7 +1039,6 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
       locals_.emplace(guard->name, LocalSymbol{symbol, element});
       model_.variables.emplace(id, VariableInfo{symbol, element});
       if (read) read_guards_.insert(symbol);
-      else if (model_.types.is_storage(element)) managed_guards_.insert(symbol);
       next = statements(guard->body, return_type);
       locals_ = outer;
       narrowed_.clear();

@@ -1,0 +1,16 @@
+from std.sync import RwLock
+
+def head[T](view: Slice[T]) -> T:
+    return view[0]
+
+def main() -> None:
+    data: auto = RwLock[Vec[i32]](Vec[i32]())
+    with data.write() as items:
+        items.append(10)
+        items.append(20)
+        previous: auto = items[:]
+        items = Vec[i32]()
+        items.append(head(previous) + previous[1])
+        print(previous[0])
+    with data.read() as items:
+        print(head(items[:]))

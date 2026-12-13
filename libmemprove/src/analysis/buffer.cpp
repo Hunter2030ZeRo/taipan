@@ -141,7 +141,8 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 } else if (acquires_vector(tir.types, value)) origin.insert(id.value);
                 else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call
                     && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate
-                        || call->builtin == BuiltinId::SyncCreate || call->builtin == BuiltinId::SyncWrite
+                        || call->builtin == BuiltinId::SyncCreate || call->builtin == BuiltinId::SyncReplace
+                        || call->builtin == BuiltinId::SyncWrite
                         || call->builtin == BuiltinId::SyncRead)) {
                     origin.insert(id.value);
                     borrowed = call->builtin == BuiltinId::SyncRead;

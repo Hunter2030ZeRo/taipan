@@ -482,6 +482,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::VecPop:
                         case BuiltinId::SyncRead:
                         case BuiltinId::SyncWrite:
+                        case BuiltinId::SyncReplace:
                         case BuiltinId::SyncUnlock:
                         case BuiltinId::BoxGet:
                         case BuiltinId::BoxSet:

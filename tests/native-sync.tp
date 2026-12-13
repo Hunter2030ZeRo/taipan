@@ -133,6 +133,108 @@ def guarded_error(m: Mutex[Box[i32]]) -> Result[i32, i32]:
         step: auto = try decide(False)
         return Result.Ok(*box + step)
 
+def replace_bytes(m: Mutex[Buffer], flag: bool) -> u32:
+    next_buf: auto = Buffer(2)
+    next_buf.write(1, 20)
+    with m.lock() as data:
+        if flag:
+            data = next_buf
+            return data.read(1)
+        data = Buffer(3)
+        data.write(2, 30)
+    return 30
+
+def replace_error(m: Mutex[Box[i32]]) -> Result[i32, i32]:
+    with m.lock() as box:
+        box = Box[i32](*box + 1)
+        step: auto = try decide(False)
+        return Result.Ok(*box + step)
+
+def replace_count(cell: Shared[Box[i32]]) -> None:
+    for _ in range(100):
+        with cell.write() as box:
+            box = Box[i32](*box + 1)
+
+def head(view: Slice[i32]) -> i32:
+    return view[0]
+
+def viewed(cell: Shared[Vec[i32]]) -> i32:
+    with cell.read() as items:
+        rev: Slice[i32] = items[::-1]
+        assert(head(rev[1:]) == 20)
+        return head(rev)
+
+def check_replacement() -> None:
+    m: auto = Mutex[Buffer](Buffer(1))
+    assert(replace_bytes(m, True) == 20)
+    with m.lock() as data:
+        assert(data.length() == 2 and data.read(1) == 20)
+    assert(replace_bytes(m, False) == 30)
+    with m.lock() as data:
+        assert(data.length() == 3 and data.read(2) == 30)
+
+    cell: auto = Shared[Vec[i32]](Vec[i32]())
+    next_items: auto = Vec[i32]()
+    next_items.append(10)
+    next_items.append(20)
+    with cell.write() as items:
+        items = next_items
+        view: auto = items[1:]
+        assert(head(view) == 20)
+        items.append(30)
+    assert(viewed(cell) == 30)
+    outside: auto = Vec[i32]()
+    temporary: auto = outside[:]
+    with cell.read() as items:
+        temporary = items[:]
+        assert(head(temporary) == 10)
+    for i in range(3):
+        with cell.write() as items:
+            old: auto = items[:]
+            items = Vec[i32]()
+            items.append(old[0] + 1)
+            assert(head(old) + 1 == items[0])
+            if i == 0:
+                continue
+            break
+    with cell.read() as items:
+        assert(head(items[:]) == 12)
+    with cell.write() as items:
+        items = Vec[i32]()
+        items.append(42)
+        previous: auto = items[:]
+        items = Vec[i32]()
+        items.append(57)
+        assert(head(previous) == 42 and items[0] == 57)
+
+    nested: auto = Mutex[Vec[Vec[i32]]](Vec[Vec[i32]]())
+    with nested.lock() as rows:
+        rows.append(Vec[i32]())
+        rows[0].append(21)
+        old_row: auto = rows[0][:]
+        rows = Vec[Vec[i32]]()
+        rows.append(Vec[i32]())
+        rows[0].append(head(old_row) * 2)
+        assert(head(old_row) == 21 and rows[0][0] == 42)
+
+    slot: auto = Mutex[Box[i32]](Box[i32](40))
+    match replace_error(slot):
+        case Result.Err(e):
+            assert(e == 7)
+        case Result.Ok(_v):
+            assert(False)
+    with slot.lock() as box:
+        assert(*box == 41)
+
+    shared: auto = Shared[Box[i32]](Box[i32](0))
+    pool: auto = Executor(mode="pool", workers=2)
+    left: auto = Task(replace_count, shared, executor=pool)
+    right: auto = Task(replace_count, shared, executor=pool)
+    left.join()
+    right.join()
+    with shared.read() as box:
+        assert(*box == 200)
+
 def shared_work() -> None:
     m: auto = acquire_bytes(True)
     initial: auto = Vec[i32]()
@@ -177,6 +279,7 @@ def shared_work() -> None:
 def main() -> None:
     check_managed(False)
     check_managed(True)
+    check_replacement()
     shared_work()
     m: auto = Mutex[i32](0)
     r: auto = sync.RwLock[i32](0)

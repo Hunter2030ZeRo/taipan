@@ -165,11 +165,16 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       }
       return place;
     };
-    auto emit_value = [&](TirValueKind kind, TypeId type, Span span) {
+    auto guard_for = [&](PlaceId place) -> CleanupScope* {
+      for (auto it = scopes.rbegin(); it != scopes.rend(); ++it)
+        if (it->lock && it->lock->binding == place) return &*it;
+      return nullptr;
+    };
+    auto emit_value = [&](TirValueKind kind, TypeId type, Span span, std::vector<ValueId>* retained = nullptr) {
       const ValueId result{static_cast<std::uint32_t>(function.values.size())};
       function.values.push_back({std::move(kind), type, span});
       function.blocks.at(current->value).instructions.push_back(result);
-      if (tir.types.is_resource(type)) scopes.back().values.push_back(result);
+      if (tir.types.is_resource(type)) (retained ? *retained : scopes.back().values).push_back(result);
       if (std::holds_alternative<TirTaskCreate>(function.values.back().kind)
           || std::holds_alternative<TirExecutorCreate>(function.values.back().kind)) {
         auto scope = scopes.rbegin();
@@ -187,12 +192,15 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         if (scope.lock) {
           const auto& lock = *scope.lock;
           std::vector<ValueId> args{lock.handle};
-          // Managed payloads stay in the lock. End the borrow of the original
-          // handle on both kinds of guard, without creating a new owner.
+          // A writer may have replaced the original allocation on any path.
+          // This read belongs to just this exit, not a shared lexical scope.
+          std::vector<ValueId> exit_values;
           const auto payload = function.places.at(lock.binding.value).type;
-          if (tir.types.is_storage(payload)) args.push_back(lock.acquisition);
-          else if (lock.write) args.push_back(emit_value(TirRead{lock.binding}, payload, lock.span));
+          if (lock.write) args.push_back(emit_value(TirRead{lock.binding}, payload, lock.span, &exit_values));
+          else if (tir.types.is_storage(payload)) args.push_back(lock.acquisition);
           emit_value(TirBuiltinCall{BuiltinId::SyncUnlock, std::move(args)}, tir.types.void_type(), lock.span);
+          if (!exit_values.empty())
+            block.cleanups.push_back({block.instructions.size(), std::move(exit_values), {}, {}, {}});
         }
         if (scope.values.empty() && scope.places.empty() && scope.tasks.empty() && scope.executors.empty()) continue;
         block.cleanups.push_back({block.instructions.size(),
@@ -345,7 +353,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         if (tir.types.get(resolved.type).kind == TypeKind::Slice) {
           auto path = tir.types.is_vec(semantics.expressions.at(value->object).type)
               ? vector_path(value->object) : std::vector<ValueId>{expression(value->object)};
-          const auto object = path.front();
+          auto object = path.front();
           path.erase(path.begin());
           const auto start = value->start ? std::optional{expression(*value->start)} : std::nullopt;
           const auto stop = value->stop ? std::optional{expression(*value->stop)} : std::nullopt;
@@ -355,10 +363,17 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
             // A view can survive rebinding or a temporary owner's cleanup.
             // Retain the handle only after evaluating all bounds: in a loop a
             // bound can still read the previous view backed by this slot.
-            const PlaceId slot{static_cast<std::uint32_t>(function.places.size())};
-            function.places.push_back({SymbolId{next_symbol++}, source_type, {}, expr.span});
-            scopes.front().places.push_back(slot);
-            function.blocks.at(current->value).instructions.push_back(TirAssign{slot, object, expr.span});
+            const auto* read = std::get_if<TirRead>(&function.values.at(object.value).kind);
+            if (auto* guard = read ? guard_for(read->place) : nullptr) {
+              // Pin this version through the guard, even if the binding is
+              // replaced. Evaluating bounds cannot rebind the local handle.
+              object = emit_value(*read, source_type, expr.span, &guard->values);
+            } else {
+              const PlaceId slot{static_cast<std::uint32_t>(function.places.size())};
+              function.places.push_back({SymbolId{next_symbol++}, source_type, {}, expr.span});
+              scopes.front().places.push_back(slot);
+              function.blocks.at(current->value).instructions.push_back(TirAssign{slot, object, expr.span});
+            }
           }
           kind = TirSlice{object, start, stop, step, std::move(path)};
         } else {
@@ -503,6 +518,12 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
     };
     std::vector<LoopTargets> loops;
     auto assign_place = [&](PlaceId place, ValueId value, Span span) {
+      const auto type = function.places.at(place.value).type;
+      if (auto* guard = tir.types.is_storage(type) ? guard_for(place) : nullptr) {
+        if (const auto* read = std::get_if<TirRead>(&function.values.at(value.value).kind);
+            read && read->place == place) return;
+        value = emit_value(TirBuiltinCall{BuiltinId::SyncReplace, {guard->lock->handle, value}}, type, span);
+      }
       function.blocks.at(current->value).instructions.push_back(TirAssign{place, value, span});
     };
     auto jump = [&](BlockId target) {
@@ -525,7 +546,15 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
           assign_place(binding, payload, stmt.span);
           // Keep the original receiver alive even if its source binding is replaced.
           const auto& acquire = std::get<TirBuiltinCall>(function.values.at(payload.value).kind);
-          scopes.back().lock = LockScope{acquire.arguments.at(0), payload, binding, acquire.builtin == BuiltinId::SyncWrite, stmt.span};
+          const bool write = acquire.builtin == BuiltinId::SyncWrite;
+          scopes.back().lock = LockScope{acquire.arguments.at(0), payload, binding, write, stmt.span};
+          if (write && tir.types.is_storage(local.type)) {
+            // The binding now owns the writer's active version. A replaced
+            // version needs to survive only if another carrier pins it.
+            std::erase(scopes.back().values, payload);
+            auto& block = function.blocks.at(current->value);
+            block.cleanups.push_back({block.instructions.size(), {payload}, {}, {}, {}});
+          }
           statements(guard->body);
         } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
           const auto pointer = expression(store->pointer);
@@ -545,8 +574,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         } else if (const auto *assign = std::get_if<AstAssignStmt>(&stmt.kind)) {
           const auto &local = semantics.assignments.at(id);
           const auto value = expression(assign->value);
-          function.blocks.at(current->value).instructions.push_back(
-              TirAssign{places.at(local.symbol), value, stmt.span});
+          assign_place(places.at(local.symbol), value, stmt.span);
         } else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&stmt.kind)) {
           auto value = expression(assign->value);
           if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(assign->target).kind);

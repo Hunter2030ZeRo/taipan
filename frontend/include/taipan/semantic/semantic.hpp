@@ -80,7 +80,6 @@ private:
     unsigned unsafe_depth_{};
     std::set<std::string> assigned_names_;
     std::set<SymbolId> read_guards_;
-    std::set<SymbolId> managed_guards_;
     void check_guard_rebind(SymbolId symbol, Span span) const;
     std::map<SymbolId, AstExprId> constant_initializers_;
     unsigned statements(const std::vector<AstStmtId>& body, TypeId return_type);
