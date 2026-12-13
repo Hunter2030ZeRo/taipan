@@ -1,6 +1,11 @@
 add_library(taipan_runtime STATIC
     src/executor.c
     src/timer.c
+    src/time.c
+    src/random.c
+    src/file_system.c
+    src/streams.c
+    src/path.c
     src/task.c
     src/builtins.c
     src/statistics.c

@@ -69,6 +69,9 @@ differences from Python](docs/builtins.md). Import [`std.math`](examples/math.tp
 for floating-point functions, checked integer rounding and constants such as
 `math.pi`. Use [`std.statistics`](examples/statistics.tp) for the mean, median,
 variance and standard deviation of arrays, slices and vectors.
+The [hosted modules](docs/specification.md#hosted) cover standard streams (`std.io`),
+UTF-8 files (`std.fs`), lexical POSIX paths (`std.path`), pseudorandom numbers
+(`std.random`) and clocks (`std.time`). See [stdlib.tp](examples/stdlib.tp).
 The [minimal runtime and Task/async
 design](docs/runtime-and-tasks.md) separates current support from proposed
 freestanding execution. The [private Task executor core](docs/task-executor.md)

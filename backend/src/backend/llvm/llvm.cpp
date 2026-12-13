@@ -238,6 +238,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind)) {
             const auto op = call->builtin;
             if (const auto* math = math_function(op)) runtime_symbols.insert(math->name());
+            if (const auto* fn = hosted_function(op)) reserve_hosted_symbols(*fn, runtime_symbols);
             if (is_statistic(op)) {
                 runtime_symbols.insert({"abort", "memcpy", "strlen", "write", "_Exit"});
                 if (op == BuiltinId::StatsMedian) runtime_symbols.insert({"malloc", "free", "qsort"});

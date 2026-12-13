@@ -10,6 +10,7 @@
 
 namespace taipan {
 class GenericContext;
+struct HostedFunction;
 
 class Semantic {
 public:
@@ -54,6 +55,8 @@ private:
     void refine_condition(AstExprId id, bool truth);
     std::optional<TypeId> known_type(AstExprId id);
     TypeId literal_context(AstExprId id) const;
+    TypeId hosted_type(const HostedFunction& fn, Span span);
+    std::vector<TypeId> hosted_arguments(const HostedFunction& fn, const AstCallExpr& call, Span span);
     std::optional<TypeId> builtin_type(BuiltinId builtin, std::string_view name, const AstCallExpr& call);
     TypeId builtin_expression(AstExprId id, BuiltinId builtin, std::string_view name, std::optional<TypeId> expected);
     TypeId task_call_type(std::string_view name, const AstCallExpr& call);

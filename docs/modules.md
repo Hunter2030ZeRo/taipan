@@ -46,6 +46,13 @@ namespaces for `.tp` files, rather than a package runtime.
 [`std.timer`](../std/timer.hpp) exports `sleep_ms`.
 [`std.math`](../std/math.hpp) exports [numeric functions and constants](specification.md#math).
 [`std.statistics`](../std/statistics.hpp) provides [sequence statistics](specification.md#statistics).
+[`std.io`](../std/io.hpp) and [`std.fs`](../std/fs.hpp) provide synchronous UTF-8 streams and file operations.
+Use `try` or `match` on their `Result[T, i32]` values to handle host errors. File predicates return `bool`.
+[`std.path`](../std/path.hpp) handles POSIX paths without accessing the filesystem.
+[`std.random`](../std/random.hpp) provides per-thread, non-cryptographic random numbers.
+[`std.time`](../std/time.hpp) provides clocks and fractional-second sleep.
+See the [hosted API](specification.md#hosted) and [example](../examples/stdlib.tp).
+
 The Stage 0 frontend binds these namespaces before searching for source files. Importing them needs no
 module search path. Execution requires the corresponding runtime support.
 

@@ -36,8 +36,14 @@ enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, Buffe
   MathAcos, MathAtan, MathAtan2, MathDegrees, MathRadians, MathFloor,
   MathCeil, MathTrunc, MathIsfinite, MathIsinf, MathIsnan,
   MathExp2, MathSinh, MathCosh, MathTanh, MathAsinh, MathAcosh, MathAtanh,
-  MathErf, MathErfc, MathNextafter, MathIsclose };
+  MathErf, MathErfc, MathNextafter, MathIsclose,
+  IoReadLine, IoReadAll, IoWrite, IoWriteLine, IoWriteError, IoFlush,
+  FsReadText, FsWriteText, FsAppendText, FsCurrentDir, FsFileSize, FsMakeDir, FsRemoveDir, FsRemoveFile, FsRename, FsExists, FsIsFile, FsIsDir,
+  PathJoin, PathBaseName, PathDirName, PathStem, PathExtension, PathNormalize, PathIsAbsolute,
+  RandomSeed, RandomRandom, RandomRandint, RandomRandrange, RandomUniform,
+  TimeTime, TimeTimeNs, TimeMonotonic, TimeMonotonicNs, TimePerfCounter, TimePerfCounterNs, TimeProcessTime, TimeProcessTimeNs, TimeSleep };
 
+std::optional<BuiltinId> find_hosted_builtin(std::string_view symbol);
 std::optional<BuiltinId> find_math_builtin(std::string_view symbol);
 
 std::optional<BuiltinId> find_statistics_builtin(std::string_view symbol);
@@ -68,6 +74,7 @@ inline std::optional<BuiltinId> find_builtin(std::string_view name) {
   if (name == "std.concurrent::wait_writable") return BuiltinId::TaskWaitWritable;
   if (name == "std.concurrent::read_byte") return BuiltinId::TaskReadByte;
   if (name == "std.concurrent::write_byte") return BuiltinId::TaskWriteByte;
+  if (name.starts_with("std.")) return find_hosted_builtin(name);
   if (name == "range") return BuiltinId::Range;
   if (name == "Buffer") return BuiltinId::BufferCreate;
   if (name == "f32") return BuiltinId::Float32;

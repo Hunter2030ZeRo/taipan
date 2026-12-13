@@ -14,6 +14,7 @@ add_library(taipan_frontend
     src/syntax/format.cpp
     src/semantic/semantic.cpp
     src/semantic/builtins.cpp
+    src/semantic/hosted.cpp
     src/semantic/task.cpp
     src/semantic/enum.cpp
     src/semantic/generic.cpp

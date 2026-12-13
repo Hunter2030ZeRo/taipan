@@ -7,6 +7,7 @@
 #include "ir/tir.hpp"
 #include "taipan/runtime.h"
 #include "backend/llvm/math.hpp"
+#include "backend/llvm/hosted.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/runtime.h"
 
@@ -96,6 +97,8 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
     auto builtin = call.builtin;
     auto argument_type = [&](std::size_t index) { return function.values.at(call.arguments.at(index).value).type; };
     auto argument = [&](std::size_t index) { return definition(call.arguments.at(index), value.span); };
+    if (const auto* fn = hosted_function(builtin))
+        return lower_hosted(builder, module, *fn, type(value.type), type(types.string()), argument, value.span);
     if (const auto* math = math_function(builtin)) {
         // floor/ceil/trunc of an integer must preserve all 64 bits before
         // the checked conversion, even beyond f64's exact integer range.

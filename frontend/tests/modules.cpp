@@ -68,6 +68,32 @@ def submit() -> i32:
         reject(files, "from std.statistics import mean\ndef f() -> f64:\n    return mean([True])\n", "numeric");
         reject(files, "from std.statistics import stdev\ndef f() -> f64:\n    return stdev([2])\n", "at least two");
         reject(files, "from std.statistics import variance\ndef f() -> f64:\n    return variance(3)\n", "Array");
+        // Standard modules also type-check in a frontend-only host.
+        (void)analyze_source(R"(import std.fs
+import std.path as p
+import std.random as r
+from std.io import write_line as line
+from std.time import sleep
+
+def show(name: str, n: i16) -> Result[None, i32]:
+    r.seed(n)
+    sleep(r.uniform(0, 0.001))
+    path: auto = p.join("a", "b", name)
+    assert(p.is_absolute(path) == False)
+    text: auto = try std.fs.read_text(path)
+    return line(text)
+)");
+        reject(jobs, "import std.fs as jobs\nimport jobs.extra\n", "cannot extend standard module");
+        reject(files, "import std.path as p\ndef f() -> str:\n    return p.join(\"a\")\n", "argument count");
+        reject(files, "import std.fs as fs\ndef f() -> bool:\n    return fs.exists(1)\n", "str");
+        reject(files, "from std.io import read_line\ndef f() -> str:\n    return read_line()\n", "expected str");
+        reject(files, "from std.io import write\ndef f() -> None:\n    write(True)\n", "str");
+        reject(files, "import std.random as r\ndef f() -> i64:\n    return r.randrange(1, 4, 0)\n", "step");
+        reject(files, "import std.random as r\ndef f() -> i64:\n    return r.randrange(0)\n", "empty range");
+        reject(files, "import std.random as r\ndef f() -> i64:\n    return r.randint(2, 1)\n", "empty range");
+        reject(files, "import std.random as r\ndef f() -> None:\n    r.seed(1.2)\n", "integer");
+        reject(files, "import std.time as t\ndef f() -> None:\n    t.sleep(-0.1)\n", "nonnegative");
+        reject(files, "import std.time as t\ndef f() -> None:\n    t.sleep(True)\n", "number");
         // Embedded numeric modules work without a module resolver or LLVM.
         (void)analyze_source(R"(import std.math
 import std.timer

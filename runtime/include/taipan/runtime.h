@@ -2,6 +2,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "taipan/path.h"
+#include "taipan/random_time.h"
+#include "taipan/text_io.h"
 
 #ifdef __cplusplus
 extern "C" {

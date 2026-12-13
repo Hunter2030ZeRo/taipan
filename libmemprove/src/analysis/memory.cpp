@@ -1,5 +1,6 @@
 #include "analysis/memory.hpp"
 #include "taipan/semantic/math.hpp"
+#include "taipan/semantic/hosted.hpp"
 #include "task.hpp"
 
 #include <algorithm>
@@ -458,6 +459,23 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::Range:
                             throw DiagnosticError(DiagnosticKind::Internal, "range iterable reached value analysis", value.span);
                         default: {
+                            if (const auto* fn = hosted_function(call->builtin)) {
+                                if (call->arguments.size() != fn->arity)
+                                    throw DiagnosticError(DiagnosticKind::Internal, "invalid standard call arity", value.span);
+                                for (const auto arg : call->arguments)
+                                    if (function.values.at(arg.value).type != fn->input_type(tir.types))
+                                        throw DiagnosticError(DiagnosticKind::Internal, "invalid standard call operand", value.span);
+                                const auto payload = fn->value_type(tir.types);
+                                if (fn->checked_result()) {
+                                    const auto& result = tir.types.get(value.type);
+                                    if (result.kind != TypeKind::Enum || result.variant_sizes != std::vector<std::uint32_t>{1, 1}
+                                            || result.parameters != std::vector<TypeId>{payload, tir.types.i32()})
+                                        throw DiagnosticError(DiagnosticKind::Internal, "invalid standard call Result layout", value.span);
+                                } else if (value.type != payload)
+                                    throw DiagnosticError(DiagnosticKind::Internal, "invalid standard call result", value.span);
+                                analysis.effects.may_allocate |= fn->call == HostedCall::Allocate;
+                                break;
+                            }
                             if (is_statistic(call->builtin)) {
                                 if (call->arguments.size() != 1 || value.type != tir.types.f64())
                                     throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR statistic signature", value.span);

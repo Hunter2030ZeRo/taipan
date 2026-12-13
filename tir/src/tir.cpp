@@ -1,4 +1,5 @@
 #include "ir/tir.hpp"
+#include "taipan/semantic/hosted.hpp"
 
 #include "taipan/support/diagnostic.hpp"
 #include <functional>
@@ -408,9 +409,33 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
             arguments = vector_path(object);
           else arguments.push_back(expression(object));
         }
+        const auto* hosted = callee.builtin ? hosted_function(*callee.builtin) : nullptr;
         if (callee.builtin == BuiltinId::VecLength) arguments = vector_path(value->arguments.at(0));
-        else for (const auto argument : value->arguments)
-          arguments.push_back(expression(argument));
+        else for (const auto argument : value->arguments) {
+          auto input = expression(argument);
+          // Normalize each operand before evaluating the next one. In particular,
+          // an out-of-range u64 must fail before a later argument's side effects.
+          if (hosted) {
+            const auto target = hosted->input_type(tir.types);
+            if (function.values.at(input.value).type != target) {
+              const auto conversion = target == tir.types.i64() ? BuiltinId::IntConvert : BuiltinId::FloatConvert;
+              input = emit_value(TirBuiltinCall{conversion, {input}}, target, ast.expr(argument).span);
+            }
+          }
+          arguments.push_back(input);
+        }
+        if (callee.builtin == BuiltinId::RandomRandrange) {
+          if (arguments.size() == 1)
+            arguments.insert(arguments.begin(), emit_value(TirInteger{0}, tir.types.i64(), expr.span));
+          if (arguments.size() == 2)
+            arguments.push_back(emit_value(TirInteger{1}, tir.types.i64(), expr.span));
+        }
+        if (callee.builtin == BuiltinId::PathJoin && arguments.size() > 2) {
+          auto prefix = arguments.front();
+          for (std::size_t i = 1; i + 1 < arguments.size(); ++i)
+            prefix = emit_value(TirBuiltinCall{BuiltinId::PathJoin, {prefix, arguments[i]}}, tir.types.string(), expr.span);
+          arguments = {prefix, arguments.back()};
+        }
         // Preserve evaluation order, then canonicalize keyword-only tolerances.
         if (callee.builtin == BuiltinId::MathIsclose) {
           const auto tolerance = [&](std::string_view name, const char* fallback) {

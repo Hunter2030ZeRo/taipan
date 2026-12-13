@@ -1,5 +1,6 @@
 #include "taipan/semantic/semantic.hpp"
 #include "taipan/semantic/math.hpp"
+#include "taipan/semantic/hosted.hpp"
 #include "statistics.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/support/integer.h"
@@ -21,6 +22,7 @@ std::optional<BuiltinId> find_statistics_builtin(std::string_view symbol) {
 }
 
 std::optional<TypeId> Semantic::builtin_type(BuiltinId builtin, std::string_view name, const AstCallExpr& call) {
+    if (const auto* fn = hosted_function(builtin)) return hosted_type(*fn, ast_.expr(call.callee).span);
     if (is_statistic(builtin)) return model_.types.f64();
     if (const auto* math = math_function(builtin)) return math->return_type(model_.types);
     switch (builtin) {
@@ -75,6 +77,10 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         if (model_.types.is_integer(type)) validate_integer_constant(id);
         return type;
     };
+    if (const auto* fn = hosted_function(builtin)) {
+        const auto parameters = hosted_arguments(*fn, call, expr.span);
+        return finish(hosted_type(*fn, expr.span), parameters, builtin);
+    }
     if (const auto* math = math_function(builtin)) {
         const bool isclose = builtin == BuiltinId::MathIsclose;
         if (isclose) count(2, 4, "isclose expects two numbers and optional rel_tol and abs_tol");

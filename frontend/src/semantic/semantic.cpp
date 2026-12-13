@@ -136,7 +136,9 @@ void Semantic::check_runtime_symbols(Span span) const {
   for (const auto& [name, function] : functions_) {
     const auto& declaration = ast_.function(function.id);
     const std::string_view symbol = declaration.foreign ? declaration.foreign->symbol : name;
-    if (symbol.starts_with("__taipan_stats_"))
+    if (symbol.starts_with("__taipan_stats_") || symbol.starts_with("__taipan_io_")
+        || symbol.starts_with("__taipan_fs_") || symbol.starts_with("__taipan_path_")
+        || symbol.starts_with("__taipan_random_") || symbol.starts_with("__taipan_time_"))
       throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
     if (symbol.starts_with("__taipan_char_") || symbol.starts_with("__taipan_str_") || symbol.starts_with("__taipan_int_") || symbol.starts_with("__taipan_parse_") || symbol.starts_with("__taipan_array_") || symbol.starts_with("__taipan_slice_") || symbol.starts_with("__taipan_task_") || symbol.starts_with("__taipan_executor_") || symbol == "__taipan_check_shift")
       throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);

@@ -22,6 +22,7 @@ Taipan은 Python의 익숙한 문법으로 네이티브 시스템 프로그램�
 | [객체와 공통 동작을 어떻게 정의하는가](#objects) | `struct`, `proto`, `@follows(P)`, 타입 제네릭 | `class`와 구현 상속은 두지 않는다. |
 | [짧은 함수를 어떻게 쓰는가](#closures) | `lambda x: x + offset`, 외부 값 읽기 캡처 | 선언 시점의 값을 보존한다. 호출 범위를 벗어나는 클로저는 미지원이다. |
 | [무엇을 import 없이 쓰는가](#builtins) | `print`, `len`, `sum`, `int` 등 내장 호출 | 범용 `comptime`은 방향이다. 사용자 매크로 문법은 없다. |
+| [파일, 경로, 난수와 시간은 어떻게 다루는가](#hosted) | `std.io`, `std.fs`, `std.path`, `std.random`, `std.time` | `Result`로 입출력 오류를 처리한다. |
 | [수학 함수는 어디에 있는가](#math) | `std.math`의 함수와 상수, [`std.statistics`](#statistics)의 통계 연산 | 호스트는 필요할 때 `libm`을 링크한다. |
 | [대입하면 복사되는가](#bindings) | 이전 논리적 값 보존, 변경 추론, 충돌 검사, RAII | 표현에 필요한 저장 공간은 컴파일러가 선택한다. GC와 숨은 RC는 금지한다. |
 | [작업은 언제 끝나는가](#tasks) | `std.concurrent`, `job.join()`, 자동 합류 경고 | 스코프를 나가기 전에 합류한다. [채널](#channels)은 설계 단계다. |
@@ -180,7 +181,8 @@ def main() -> None:
 `--module-path DIR`로 추가한 경로를 순서대로 검색한다. 한 파일은 여러 경로로
 불러와도 한 번만 분석한다. 가져온 모듈의 `main`은 일반 함수다.
 순환 import는 진단한다. 상대·와일드카드 import와 패키지 초기화 코드는 미지원이다.
-`std.concurrent`, `std.timer`, `std.math`, `std.statistics`는 컴파일러가 제공하는 표준 모듈이다. 외부 헤더는 17절을 따른다.
+`std.concurrent`, `std.timer`, `std.math`, `std.statistics`, `std.io`, `std.fs`, `std.path`,
+`std.random`, `std.time`은 컴파일러가 제공하는 표준 모듈이다. 외부 헤더는 17절을 따른다.
 
 ---
 
@@ -934,6 +936,89 @@ def main() -> None:
 나머지 다섯 함수는 입력이 이미 준비되어 있으면 추가 힙 할당 없이 동작한다.
 현재 통계 모듈의 실행에는 호스트 제공자가 필요하다.
 
+<a id="hosted"></a>
+
+## 9.4 입출력, 파일과 경로
+
+**구현** · 호스트에서 제공하는 표준 모듈이다. `import std.fs as fs`와
+`from std.fs import read_text`처럼 가져온다. 여러 단어로 된 새 이름은
+`read_text`나 `is_file`처럼 밑줄로 구분한다. 기존 문자열 메서드인
+`islower()`, `isalpha()`의 표기는 유지한다.
+
+`std.io`와 `std.fs`의 실패 가능한 작업은 `Result[T, i32]`를 반환한다.
+성공하면 `Result.Ok(value)`, 실패하면 `Result.Err(code)`이고 `code`는 호스트의
+오류 번호다. 아래 표의 성공 값이 `None`인 경우도 `try`로 오류를 전달할 수 있다.
+
+```taipan
+import std.io as io
+import std.fs as fs
+from std.path import join
+
+def show(folder: str, name: str) -> Result[None, i32]:
+    text: auto = try fs.read_text(join(folder, name))
+    try io.write(text)
+    return io.flush()
+```
+
+| 호출 | 성공 값 | 동작 |
+|---|---|---|
+| `io.read_line()` | `str` | 표준 입력에서 한 줄을 읽는다. 줄바꿈을 보존해 빈 줄 `"\n"`과 입력 끝 `""`을 구별한다. |
+| `io.read_all()` | `str` | 표준 입력의 남은 내용을 끝까지 읽는다. |
+| `io.write(text)`, `io.write_line(text)` | `None` | 표준 출력에 쓴다. `write_line`은 끝에 LF 하나를 추가한다. |
+| `io.write_error(text)`, `io.flush()` | `None` | 각각 표준 오류에 그대로 쓰거나 표준 출력의 버퍼를 비운다. |
+| `fs.current_dir()`, `fs.read_text(path)` | `str` | 현재 작업 디렉터리 또는 파일 전체를 읽는다. |
+| `fs.write_text(path, text)`, `fs.append_text(path, text)` | `None` | 파일을 덮어쓰거나 끝에 덧붙인다. 파일이 없으면 생성한다. |
+| `fs.file_size(path)` | `i64` | 바이트 단위 크기를 얻는다. |
+| `fs.make_dir(path)`, `fs.remove_dir(path)` | `None` | 디렉터리 한 단계만 생성하거나 빈 디렉터리를 삭제한다. |
+| `fs.rename(src, dst)`, `fs.remove_file(path)` | `None` | POSIX 규칙에 따라 경로를 변경하거나 파일을 삭제한다. |
+
+`fs.exists(path)`, `fs.is_file(path)`, `fs.is_dir(path)`는 `bool`을 직접 반환한다.
+심볼릭 링크를 따라가며 조회에 실패하면 `False`다. 텍스트는 UTF-8이고 데이터 안의
+NUL은 보존한다. 잘못된 UTF-8을 읽으면 `EILSEQ`, 파일 시스템 경로에 NUL을 넣으면
+`EINVAL`로 실패한다. 입출력은 동기식이므로 `local` 실행기에서도 호출 스레드가
+대기할 수 있다. 쓰기가 실패하면 일부 데이터가 이미 기록되었을 수 있다.
+
+`std.path`는 파일 시스템에 접근하지 않고 POSIX 경로 문자열만 다룬다.
+
+- `join(first, second, ...)`은 두 개 이상의 경로를 연결한다. 중간에 절대 경로가 나오면
+  그 앞의 경로는 버린다. `is_absolute(path)`는 첫 글자가 `/`인지 검사한다.
+- `base_name(path)`과 `dir_name(path)`은 마지막 구성 요소와 그 앞의 디렉터리를 반환한다.
+  `base_name("src/")`는 빈 문자열이다.
+- `stem(path)`과 `extension(path)`은 마지막 이름에서 확장자를 분리한다.
+  `"a/b.tar.gz"`에서는 `"b.tar"`와 `".gz"`가 나온다. `".env"`의 확장자는 비어 있다.
+- `normalize(path)`는 중복 구분자와 `.`, `..`를 정리한다. 빈 경로는 `"."`로 바꾼다.
+  심볼릭 링크는 해석하지 않는다.
+
+## 9.5 난수와 시간
+
+**구현** · `std.random`은 OS 스레드마다 SplitMix64 상태 하나를 두고 첫 사용 시
+자동으로 초기화한다. 같은 스레드의 Task들은 이 상태를 공유한다. 암호 용도로 쓸 수 없다.
+
+| 호출 | 반환형 | 동작 |
+|---|---|---|
+| `seed(n)` | `None` | 현재 스레드의 수열을 다시 시작한다. 같은 시드와 호출 순서로 재현할 수 있다. |
+| `random()` | `f64` | 0 이상 1 미만의 균등 난수 |
+| `uniform(a, b)` | `f64` | 두 수 사이에서 실수 하나를 뽑는다. 반올림으로 끝점이 나올 수 있다. |
+| `randint(a, b)` | `i64` | 양 끝을 모두 포함해 정수 하나를 뽑는다. |
+| `randrange(stop)`, `randrange(start, stop[, step])` | `i64` | `range`와 같은 수열에서 정수 하나를 뽑는다. 끝값은 제외하며 음수 간격도 허용한다. |
+
+정수 인자는 `i64` 범위에서 받는다. 빈 범위와 0인 간격은 상수로 판별 가능하면
+컴파일할 때 진단하고, 그 외에는 실행 중 호출 지점에서 오류로 종료한다.
+
+`std.time`의 시계는 기본적으로 초 단위 `f64`를 반환한다.
+`time_ns()`, `monotonic_ns()`, `perf_counter_ns()`, `process_time_ns()`는
+같은 시각을 나노초 단위 `i64`로 표현한다.
+
+- `time()`은 Unix 기준 시각이다. 시스템 시계 조정의 영향을 받는다.
+- `monotonic()`과 `perf_counter()`는 경과 시간 측정용 단조 시계를 사용한다.
+- `process_time()`은 프로세스가 소비한 CPU 시간이다.
+- `sleep(seconds)`는 유한한 0 이상의 초를 받는다. 소수점 이하도 허용한다.
+  `local` 실행기에서는 대기 중 다른 Task에 실행 기회를 준다. 0이면 즉시 양보한다.
+  기존 밀리초 단위 `std.timer.sleep_ms`도 그대로 사용할 수 있다.
+
+다섯 모듈을 함께 사용하는 [실행 예제](../examples/stdlib.tp)는 파일을 생성하지 않고
+임의의 파일 경로와 경과 시간을 출력한다.
+
 ---
 
 # 10. 선언 속성 · attributes
@@ -1093,7 +1178,8 @@ str/Buffer 같은 관리 자원의 직접 주소, pointer를 포함하는 구조
 컴파일러가 진단한다. `unsafe:` 안에서도 제약이 유지된다. 외부 선언에 붙이면
 바인딩 작성자가 보증하는 계약이다. `Buffer`와 실행기 생성, 수 또는 문자의 `str` 변환,
 `bin`·`oct`·`hex`, `casefold`, `std.statistics.median`, 문자열에서 실수로의 변환은
-할당 가능성이 있는 연산이다.
+할당 가능성이 있는 연산이다. `std.io`의 모든 호출과 파일 내용 읽기·쓰기, `fs.current_dir()`,
+새 문자열을 만드는 `std.path` 함수도 이 제약을 받는다.
 
 ```taipan
 @no_alloc

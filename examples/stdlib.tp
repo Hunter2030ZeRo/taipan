@@ -1,0 +1,20 @@
+import std.fs as fs
+import std.io as io
+import std.path as path
+import std.random as random
+import std.time as time
+
+def report() -> Result[None, i32]:
+    start: auto = time.monotonic_ns()
+    directory: auto = try fs.current_dir()
+    name: auto = "sample-" + str(random.randint(1, 100)) + ".txt"
+    try io.write_line(path.join(directory, name))
+    try io.write_line(str(time.monotonic_ns() - start) + " ns")
+    return io.flush()
+
+def main() -> None:
+    match report():
+        case Result.Ok(_):
+            return
+        case Result.Err(code):
+            io.write_error("I/O error " + str(code) + "\n")

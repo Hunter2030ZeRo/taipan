@@ -2,6 +2,7 @@
 #include "taipan/syntax/lexer.hpp"
 #include "taipan/syntax/parser.hpp"
 #include "taipan/semantic/symbols.hpp"
+#include "taipan/semantic/hosted.hpp"
 #include "concurrent.hpp"
 #include "timer.hpp"
 #include "math.hpp"
@@ -196,12 +197,15 @@ struct Composer {
         if (item.module == timer::module) exports = timer::exports;
         if (item.module == math::module) exports = math::exports;
         if (item.module == statistics::module) exports = statistics::exports;
-        if (!exports.empty()) {
+        const auto hosted = hosted_module(item.module);
+        if (!exports.empty() || !hosted.empty()) {
             auto& space = standard_spaces[item.module];
             if (!space) {
                 space = std::make_shared<Namespace>(Namespace{item.module, false, {}, true});
                 for (const auto& member : exports)
                     space->members.emplace(member.name, Binding{member.symbol, {}, {}});
+                for (const auto& fn : hosted)
+                    space->members.emplace(fn.name(), Binding{std::string(fn.symbol), {}, {}});
             }
             return space;
         }
