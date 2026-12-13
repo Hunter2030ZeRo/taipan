@@ -25,6 +25,7 @@ Directories expand to .tp files for build, check, explain, test, fmt and lint.
   -o, --output PATH        build/run output (default: source without extension)
   -j, --jobs N             maximum parallel jobs (default: at most 4)
   --cache-dir PATH        build/run cache directory (default: .hiss/cache beside output)
+  --explain-cache         build/run: explain cache hits and rebuilds on stderr
   --rebuild               build/run: rebuild even when inputs are unchanged
   --threads N|auto        total compiler thread budget (default: auto, at most 8)
   --lto thin|off          enable ThinLTO for build/run/test (default: off)
@@ -45,6 +46,7 @@ Directories expand to .tp files for build, check, explain, test, fmt and lint.
 type options struct {
 	command, output, compiler, tools string
 	cacheDir                         string
+	explainCache                     bool
 	target                           string
 	files, arguments                 []string
 	foreignArgs                      []string
@@ -92,6 +94,11 @@ func parse(args []string) (options, error) {
 			o.deny = true
 		case "--rebuild":
 			o.rebuild = true
+		case "--explain-cache":
+			if o.command != "build" && o.command != "run" {
+				return o, errors.New("--explain-cache requires build or run")
+			}
+			o.explainCache = true
 		case "--time-report":
 			o.timeReport = true
 		case "--target":

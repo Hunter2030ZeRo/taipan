@@ -32,7 +32,10 @@ func TestBuildCompilerHelper(t *testing.T) {
 	args = args[1:]
 	if len(args) >= 1 && args[0] == "--build-inputs" {
 		executable, _ := os.Executable()
-		json.NewEncoder(os.Stdout).Encode(buildInputs{Version: 1, Files: []string{filepath.Join(dir, "runtime.a"), executable}})
+		_, err := os.Stat(filepath.Join(dir, "uncacheable"))
+		cacheable := os.IsNotExist(err)
+		json.NewEncoder(os.Stdout).Encode(buildInputs{Version: 1, Cacheable: &cacheable,
+			Files: []string{args[1], filepath.Join(dir, "runtime.a"), executable}})
 		os.Exit(0)
 	}
 	if len(args) < 3 || args[1] != "-o" {
@@ -204,6 +207,63 @@ func TestIncrementalBuildInvalidatesContentToolchainAndArtifacts(t *testing.T) {
 	build(1)
 	build(2, "--rebuild")
 	build(0)
+}
+
+func TestExplainCache(t *testing.T) {
+	dir, compiler, files := buildFixture(t)
+	if _, err := parse([]string{"check", files[0], "--explain-cache"}); err == nil {
+		t.Fatal("check accepted --explain-cache")
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := files[0]
+	output := strings.TrimSuffix(source, ".tp")
+	record := filepath.Join(dir, ".hiss", "cache", digestValues(output)+".json")
+	build := func(reason string, args ...string) {
+		t.Helper()
+		code, log := invokeBuild(t, compiler, files[:1], append(args, "--explain-cache")...)
+		if code != 0 || !strings.Contains(log, "CACHE "+source+": "+reason) || strings.Contains(log, "private-value") {
+			t.Fatalf("expected %q, got %d %s", reason, code, log)
+		}
+	}
+	build("miss (no cache record)")
+	if code, log := invokeBuild(t, compiler, files[:1]); code != 0 || log != "FRESH "+source+"\n" {
+		t.Fatalf("default output or cache key changed: %d %s", code, log)
+	}
+	write(source, "source2")
+	build("miss (source changed)")
+	write(filepath.Join(dir, "runtime.a"), "runtime2")
+	build("miss (dependency changed: " + fmt.Sprintf("%q", filepath.Join(dir, "runtime.a")) + ")")
+	build("miss (forced by --rebuild)", "--rebuild")
+	write(output, "damaged")
+	build("miss (output changed)")
+	if err := os.Remove(output); err != nil {
+		t.Fatal(err)
+	}
+	build("miss (output missing)")
+	write(record, "broken")
+	build("miss (invalid cache record)")
+	write(record, `{"version":1}`)
+	build("miss (cache format changed)")
+	t.Setenv("HISS_TEST_SECRET", "private-value")
+	build("miss (build environment changed)")
+	build("miss (compiler options changed)", "-D", "KEY=private-value")
+	if data, err := os.ReadFile(record); err != nil || bytes.Contains(data, []byte("private-value")) {
+		t.Fatal("missing cache record or secret written to disk")
+	}
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), []string{"run", "--compiler", compiler, source, "--explain-cache",
+		"-D", "KEY=private-value"}, nil, &stdout, &stderr)
+	if code != 0 || stdout.String() != "ran\n" || !strings.Contains(stderr.String(), "hit (inputs and output match)") {
+		t.Fatalf("unexpected run result: %d %s %s", code, stdout.String(), stderr.String())
+	}
+	write(filepath.Join(dir, "uncacheable"), "")
+	build("miss (incomplete build inputs)")
+	build("miss (incomplete build inputs)")
 }
 
 func TestBuildJobsOverlapAndSerialMode(t *testing.T) {

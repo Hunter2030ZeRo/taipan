@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -27,10 +28,18 @@ type buildInputs struct {
 	Entrypoint *bool    `json:"entrypoint,omitempty"`
 }
 
+const cacheVersion = 2
+
+// Store digests only. Raw flags, environment values and input paths can
+// contain private information and must not be copied into the cache.
 type buildRecord struct {
-	Version int    `json:"version"`
-	Key     string `json:"key"`
-	Binary  string `json:"binary"`
+	Version      int               `json:"version"`
+	Source       string            `json:"source"`
+	Compiler     string            `json:"compiler"`
+	Options      string            `json:"options"`
+	Environment  string            `json:"environment"`
+	Dependencies map[string]string `json:"dependencies"`
+	Binary       string            `json:"binary"`
 }
 
 func digestFile(path string) (string, error) {
@@ -182,34 +191,92 @@ func protectBuildInputs(output string, paths []string) error {
 	return nil
 }
 
-func fingerprint(paths, environment []string) (string, error) {
-	values := []string{"hiss-build-v1", runtime.GOOS, runtime.GOARCH}
-	values = append(values, environment...)
+func fingerprint(target buildTarget, compiler string, paths, args []string, environment string) (buildRecord, error) {
+	source, err := digestFile(target.source)
+	if err != nil {
+		return buildRecord{}, err
+	}
+	record := buildRecord{
+		Version:      cacheVersion,
+		Source:       digestValues(target.source, source),
+		Options:      digestValues(append([]string{target.output, "--emit-executable"}, args...)...),
+		Environment:  environment,
+		Dependencies: make(map[string]string),
+	}
 	for _, path := range paths {
+		if path == target.source {
+			continue
+		}
 		digest, err := digestFile(path)
 		if err != nil {
-			return "", err
+			return buildRecord{}, err
 		}
-		values = append(values, path, digest)
+		if path == compiler {
+			record.Compiler = digestValues(path, digest)
+		} else {
+			record.Dependencies[digestValues(path)] = digest
+		}
 	}
-	return digestValues(values...), nil
+	return record, nil
 }
 
-func cacheHit(recordPath, key, output string) bool {
+// Report the first difference in a stable order. Only use paths obtained
+// from this compiler invocation, never strings read from a cache record.
+func (r buildRecord) changed(old buildRecord, paths []string) string {
+	switch {
+	case r.Source != old.Source:
+		return "source changed"
+	case r.Compiler != old.Compiler:
+		return "compiler changed"
+	case r.Options != old.Options:
+		return "compiler options changed"
+	case r.Environment != old.Environment:
+		return "build environment changed"
+	case len(r.Dependencies) != len(old.Dependencies):
+		return "dependency list changed"
+	}
+	for _, path := range paths {
+		key := digestValues(path)
+		if digest, ok := r.Dependencies[key]; ok && digest != old.Dependencies[key] {
+			return fmt.Sprintf("dependency changed: %q", path)
+		}
+	}
+	return ""
+}
+
+func (r buildRecord) cacheMiss(recordPath, output string, paths []string) string {
 	data, err := os.ReadFile(recordPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "no cache record"
+	}
 	if err != nil {
-		return false
+		return "unreadable cache record"
 	}
 	var record buildRecord
-	if json.Unmarshal(data, &record) != nil || record.Version != 1 || record.Key != key {
-		return false
+	if json.Unmarshal(data, &record) != nil || record.Version == 0 {
+		return "invalid cache record"
+	}
+	if record.Version != cacheVersion {
+		return "cache format changed"
+	}
+	if record.Dependencies == nil || record.Binary == "" || record.Source == "" || record.Compiler == "" || record.Options == "" || record.Environment == "" {
+		return "invalid cache record"
+	}
+	if reason := r.changed(record, paths); reason != "" {
+		return reason
 	}
 	info, err := os.Stat(output)
+	if errors.Is(err, os.ErrNotExist) {
+		return "output missing"
+	}
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 {
-		return false
+		return "output unavailable or not executable"
 	}
 	digest, err := digestFile(output)
-	return err == nil && digest == record.Binary
+	if err != nil || digest != record.Binary {
+		return "output changed"
+	}
+	return ""
 }
 
 func writeRecord(path string, record buildRecord) error {
@@ -232,18 +299,10 @@ func writeRecord(path string, record buildRecord) error {
 	return os.Rename(file.Name(), path)
 }
 
-func buildOne(ctx context.Context, o options, target buildTarget, compiler string, paths, environment []string, toolchain string) result {
-	fail := func(err error) result { return result{code: 1, err: fmt.Sprintf("%s: %v\n", target.source, err)} }
-	if err := protectBuildInputs(target.output, paths); err != nil {
-		return fail(err)
-	}
-	trackedInputs := toolchain
-	if trackedInputs == "" && len(paths) != 0 {
-		var err error
-		trackedInputs, err = fingerprint(paths, environment)
-		if err != nil {
-			return fail(err)
-		}
+func buildOne(ctx context.Context, o options, target buildTarget, compiler, environment string) result {
+	var report string
+	fail := func(err error) result {
+		return result{code: 1, err: report + fmt.Sprintf("%s: %v\n", target.source, err)}
 	}
 	cacheDir := o.cacheDir
 	if cacheDir == "" {
@@ -260,20 +319,39 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler strin
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
-	if toolchain != "" {
-		current, err := fingerprint(paths, environment)
-		if err != nil || current != toolchain {
-			return fail(errors.New("toolchain inputs changed before build; retry"))
-		}
+	// Discover inputs after waiting for the lock. No pre-lock dependency
+	// list can go stale while waiting, and each file is hashed once per pass.
+	args := o.compilerArgs()
+	paths, inputErr := compilerInputs(ctx, compiler, target.source, args)
+	if inputErr != nil {
+		report = fmt.Sprintf("hiss: %v\n", inputErr)
 	}
-	source, err := digestFile(target.source)
+	if err := protectBuildInputs(target.output, paths); err != nil {
+		return fail(err)
+	}
+	record, err := fingerprint(target, compiler, paths, args, environment)
 	if err != nil {
 		return fail(err)
 	}
-	key := digestValues(append([]string{toolchain, target.source, source, target.output, "--emit-executable"}, o.compilerArgs()...)...)
 	recordPath := filepath.Join(cacheDir, digestValues(target.output)+".json")
-	if toolchain != "" && !o.rebuild && cacheHit(recordPath, key, target.output) {
-		return result{err: "FRESH " + target.source + "\n"}
+	var reason string
+	switch {
+	case inputErr != nil:
+		reason = "incomplete build inputs"
+	case o.rebuild:
+		reason = "forced by --rebuild"
+	default:
+		reason = record.cacheMiss(recordPath, target.output, paths)
+	}
+	if o.explainCache {
+		if reason == "" {
+			report += fmt.Sprintf("CACHE %s: hit (inputs and output match)\n", target.source)
+		} else {
+			report += fmt.Sprintf("CACHE %s: miss (%s)\n", target.source, reason)
+		}
+	}
+	if reason == "" {
+		return result{err: report + "FRESH " + target.source + "\n"}
 	}
 	file, err := os.CreateTemp(filepath.Dir(target.output), ".hiss-build-*")
 	if err != nil {
@@ -285,27 +363,29 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler strin
 		return fail(err)
 	}
 	defer os.Remove(temporary)
-	r := capture(ctx, compiler, append([]string{target.source, "-o", temporary}, o.compilerArgs()...)...)
-	r.err = "BUILD " + target.source + "\n" + r.err
+	r := capture(ctx, compiler, append([]string{target.source, "-o", temporary}, args...)...)
+	r.err = report + "BUILD " + target.source + "\n" + r.err
 	if r.code != 0 {
 		return r
 	}
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
-	nextSource, err := digestFile(target.source)
-	if err != nil || nextSource != source {
-		return fail(errors.New("source changed during build; retry"))
-	}
-	if trackedInputs != "" {
-		nextPaths, err := compilerInputs(ctx, compiler, target.source, o.compilerArgs())
-		if (err != nil && len(nextPaths) == 0) || strings.Join(nextPaths, "\n") != strings.Join(paths, "\n") {
+	if len(paths) != 0 {
+		nextPaths, err := compilerInputs(ctx, compiler, target.source, args)
+		if (err != nil) != (inputErr != nil) || !slices.Equal(nextPaths, paths) {
 			return fail(errors.New("build dependencies changed during build; retry"))
 		}
-		nextToolchain, err := fingerprint(paths, environment)
-		if err != nil || nextToolchain != trackedInputs {
-			return fail(errors.New("toolchain inputs changed during build; retry"))
-		}
+	}
+	next, err := fingerprint(target, compiler, paths, args, environment)
+	if err != nil {
+		return fail(err)
+	}
+	if change := next.changed(record, paths); change != "" {
+		return fail(fmt.Errorf("%s during build; retry", change))
+	}
+	if ctx.Err() != nil {
+		return fail(ctx.Err())
 	}
 	info, err := os.Stat(temporary)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 {
@@ -324,8 +404,9 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler strin
 	if err := os.Rename(temporary, target.output); err != nil {
 		return fail(err)
 	}
-	if toolchain != "" {
-		if err := writeRecord(recordPath, buildRecord{Version: 1, Key: key, Binary: binary}); err != nil {
+	if inputErr == nil {
+		record.Binary = binary
+		if err := writeRecord(recordPath, record); err != nil {
 			r.err += fmt.Sprintf("cache not saved: %v\n", err)
 		}
 	}
@@ -346,19 +427,11 @@ func runBuild(ctx context.Context, o options, files []string, compiler string, s
 	}
 	environment := os.Environ()
 	sort.Strings(environment)
+	host := digestValues(append([]string{runtime.GOOS, runtime.GOARCH}, environment...)...)
 	var tasks []func(context.Context) result
 	for _, target := range targets {
 		tasks = append(tasks, func(ctx context.Context) result {
-			paths, inputErr := compilerInputs(ctx, compiler, target.source, o.compilerArgs())
-			var toolchain string
-			if inputErr == nil {
-				toolchain, inputErr = fingerprint(paths, environment)
-			}
-			r := buildOne(ctx, o, target, compiler, paths, environment, toolchain)
-			if inputErr != nil {
-				r.err = fmt.Sprintf("hiss: %v\n", inputErr) + r.err
-			}
-			return r
+			return buildOne(ctx, o, target, compiler, host)
 		})
 	}
 	code := 0

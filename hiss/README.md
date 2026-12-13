@@ -54,6 +54,7 @@ build/hiss/hiss build app.tp another-app.tp --jobs 4
 build/hiss/hiss build apps/ --jobs 4
 build/hiss/hiss build app.tp --rebuild
 build/hiss/hiss run app.tp --cache-dir /tmp/hiss-cache
+build/hiss/hiss run app.tp --explain-cache
 ```
 
 `build`와 `run`은 성공한 실행 파일의 캐시 기록을 사용한다. 기본 기록 위치는 출력
@@ -68,6 +69,17 @@ Taipan import의 전이 `.tp` 파일도 추적하므로 라이브러리 모듈 �
 컴파일 옵션을 캐시 키에 포함한다. 아직 검색 결과를 완전히 추적하지 못하는
 `-L/-l` 빌드는 재사용을 끄고 빌드한다. 자세한 범위는 [interop](../docs/interop.md)를 참고한다.
 `--rebuild`는 캐시 일치 여부와 관계없이 재빌드한 뒤 성공 기록을 갱신한다.
+
+`--explain-cache`를 붙이면 각 진입 파일의 캐시 판정을 표준 오류에 출력한다.
+재사용할 수 없으면 처음 확인한 사유를 표시한다. 예를 들어 가져온 모듈이 바뀌면
+`miss (dependency changed: "/project/geometry.tp")`, 실행 파일까지 일치하면
+`hit (inputs and output match)`가 나온다. 소스, 컴파일러, 옵션, 환경, 의존성 목록,
+출력 파일, 기록 손상과 강제 빌드도 구분한다. 이 옵션은 캐시 키에 영향을 주지 않는다.
+
+출력 잠금을 얻은 뒤 의존성을 조회하고 같은 경로의 파일은 검사 단계마다 한 번만
+해시한다. 실제로 컴파일한 경우 결과를 교체하기 전에 의존성 목록과 내용을 다시
+확인한다. 기록 형식 2는 입력별 해시를 저장하며 환경 변수와 옵션 원문은 기록하지
+않는다. 이전 형식의 캐시는 첫 빌드에서 한 번 갱신한다.
 
 빌드 상태 `BUILD`/`FRESH`는 표준 오류로 출력한다. 병렬 작업의 진단은 파일 순서로
 모아서 출력한다. `run`의 표준 출력은 실행 프로그램의 출력에 사용한다.
