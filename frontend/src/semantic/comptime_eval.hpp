@@ -19,7 +19,7 @@ struct Value {
     std::string text{};
     Scalar scalar_value(Span span) const;
 };
-struct Binding { Value value; bool frozen{}; bool written{}; };
+struct Binding { Value value; bool frozen{}; bool written{}; bool narrowed{}; };
 // Field paths remain valid if evaluating an argument or RHS replaces a
 // parent aggregate. Never hold a reference into its fields during eval().
 struct Place {
@@ -35,12 +35,16 @@ struct Frame {
     ComptimeBindings parameters;
     AstNamedType result{"None", {}};
     std::vector<Place> receivers;
+    std::set<std::uint64_t> borrowed_vectors;
 };
+
+// A failed try exits the current evaluated function, including nested expressions.
+struct Propagate { Value error; };
 
 enum class Exit { Next, Break, Continue, Return };
 struct Flow {
     Exit exit{Exit::Next};
-    Value value{AstNamedType{"None", {}}};
+    Value value{AstNamedType{"", {}}};
 };
 
 void check_type(const AstNamedType& type, const AstNamedType& expected, Span span);
@@ -56,18 +60,32 @@ struct Evaluator {
     Value eval(Frame& frame, AstExprId id, AstNamedType expected = {"auto", {}});
     Flow block(Frame& frame, const std::vector<AstStmtId>& body, bool scoped = true);
     void declare(Frame& frame, const AstVariableStmt& variable, Span span);
+    const AstEnum* enumeration(const std::string& name) const;
     const AstStruct* structure(const std::string& name) const;
     void charge(Span span, std::size_t cost = 1);
     void validate_value_type(Frame& frame, const AstNamedType& type);
     static Value scalar_value(Scalar value, Span span);
     static Value parameter(const AstNamedType& arg);
 private:
+    std::optional<Value> enum_value(Frame& frame, const AstMemberExpr& member, const AstCallExpr* call,
+                                    Span span, const AstNamedType& expected);
+    Flow match(Frame& frame, const AstMatchStmt& stmt, Span span);
+    Value vector_slice(Frame& frame, Value source, const AstSliceExpr& slice, Span span);
+    Value vector_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
     Value text_value(std::string text, Span span);
     Value text_binary(BinaryOp op, const Value& left, const Value& right, Span span);
     Value text_index(Frame& frame, const Value& value, AstExprId key, Span span);
     Value text_slice(Frame& frame, const Value& value, const AstSliceExpr& slice, Span span);
     Value text_method(Frame& frame, const Value& receiver, const std::string& name, const AstCallExpr& call, Span span);
     std::size_t text_length(const Value& value, Span span);
+    Binding* narrow_optional(Frame& frame, AstExprId id);
+    void narrow(Frame& frame, AstExprId condition, bool truth);
+    // Vec and Slice bits name a compiler-local revision, never an address.
+    // Rebinding keeps snapshots alive. A subsequent read of an alias after
+    // in-place mutation is a conflict, even across a slice projection.
+    std::uint64_t next_vector_{1};
+    std::set<std::uint64_t> invalid_vectors_;
+    void mutate_vector(Frame& frame, Value& vector, Span span);
     std::size_t remaining_ = 1'000'000;
     unsigned depth_{};
     const AstFunction* function(const std::string& name) const;

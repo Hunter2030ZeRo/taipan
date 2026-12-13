@@ -312,6 +312,8 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         std::vector<ValueId> arguments;
         if (const auto* call = std::get_if<AstCallExpr>(&expr.kind))
           for (const auto arg : call->arguments) arguments.push_back(expression(arg));
+        else if (const auto* fields = std::get_if<AstArrayExpr>(&expr.kind))
+          for (const auto arg : fields->elements) arguments.push_back(expression(arg));
         kind = TirEnumConstruct{constructor->second.variant, std::move(arguments)};
       } else if (std::holds_alternative<AstNoneExpr>(expr.kind)) kind = TirNone{};
       else if (const auto* test = std::get_if<AstIsNoneExpr>(&expr.kind)) {
@@ -336,6 +338,19 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
       else if (const auto* value = std::get_if<AstBitNotExpr>(&expr.kind))
         kind = TirBitNot{expression(value->operand)};
       else if (const auto* array = std::get_if<AstArrayExpr>(&expr.kind)) {
+        if (tir.types.is_vec(resolved.type)) {
+          // Reify folded fields with the same ownership and cleanup path as
+          // Vec[str]() followed by append. The source split never runs here.
+          const auto vec = emit_value(TirBuiltinCall{BuiltinId::VecCreate, {}}, resolved.type, expr.span);
+          for (auto item : array->elements) {
+            // The store copies the literal bytes into vector-owned storage.
+            // A static field needs no managed temporary or cleanup slot.
+            const auto& text = std::get<AstStringExpr>(ast.expr(item).kind);
+            const auto field = emit_value(TirStringLiteral{text.value}, tir.types.string_literal(), expr.span);
+            emit_value(TirBuiltinCall{BuiltinId::VecAppend, {vec, field}}, tir.types.void_type(), expr.span);
+          }
+          return finish(vec);
+        }
         std::vector<ValueId> elements;
         for (const auto value : array->elements) elements.push_back(expression(value));
         kind = TirArray{std::move(elements)};

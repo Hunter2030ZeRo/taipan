@@ -106,10 +106,123 @@ comptime:
     assert(label.find("🙂") == 4 and label.count("\0") == 2)
     assert(label.replace("SS", "s", 1) == "가\0s🙂!가\0SS🙂!")
     assert("Straße".casefold() == "strasse" and "가".isalpha())
+    assert(".".join("  가　나\t다  ".split()) == "가.나.다")
+    assert(".".join("  a  b  ".split(maxsplit=0)) == "a  b  ")
+    assert(".".join("  a  b  ".rsplit(None, 0)) == "  a  b")
+    assert(".".join("  a  b  c  ".rsplit(maxsplit=1)) == "  a  b.c")
+    assert(len(" \t\r\n".split()) == 0)
 )tp");
 #else
         reject("comptime x: str = \"가\".upper()\n", "ICU");
+        reject("comptime x: auto = \"a b\".split()\n", "ICU");
 #endif
+        (void)analyze_source(R"tp(enum Entry[T]:
+    Item(number: T, label: str)
+    Failure(code: i32)
+    Missing
+
+enum Packet:
+    Data(entry: Entry[i64])
+    End
+
+struct Cursor:
+    index: i64
+    def next(self) -> Packet:
+        self.index = self.index + 1
+        return Packet.Data(Entry.Item(self.index, "ok"))
+
+def describe(packet: Packet) -> str:
+    match packet:
+        case Packet.Data(entry):
+            match entry:
+                case Entry.Item(number, label):
+                    return label + str(number)
+                case Entry.Failure(code):
+                    return str(code)
+                case Entry.Missing:
+                    return "missing"
+        case Packet.End:
+            return "end"
+
+def read(value: Optional[i64]) -> Result[i64, str]:
+    match value:
+        case None:
+            return Result.Err("missing")
+        case n:
+            return Result.Ok(n + 1)
+
+def format_result(result: Result[i64, str]) -> str:
+    match result:
+        case Result.Ok(n):
+            return str(n)
+        case Result.Err(message):
+            return message
+
+comptime Envelope: Packet = Packet.Data(Entry[i64].Item(42, "id="))
+comptime:
+    assert(describe(Envelope) == "id=42" and describe(Packet.End) == "end")
+    assert(describe(Packet.Data(Entry.Failure(-7))) == "-7")
+    assert(describe(Packet.Data(Entry.Missing)) == "missing")
+    assert(format_result(read(None)) == "missing" and format_result(read(41)) == "42")
+    cursor: auto = Cursor(0)
+    match cursor.next():
+        case Packet.Data(payload):
+            assert(cursor.index == 1)
+            match payload:
+                case Entry.Item(n, _):
+                    assert(n == 1)
+                case _:
+                    assert(False)
+        case _:
+            assert(False)
+    assert(cursor.index == 1)
+    n: i64 = 0
+    for i in range(5):
+        match i < 2:
+            case True:
+                continue
+            case False:
+                n = n + i
+                break
+    assert(n == 2)
+    match None:
+        case None:
+            assert(True)
+
+def selected() -> str:
+    comptime item: Entry[i64] = Entry.Item(3, "local")
+    comptime name: str = describe(Packet.Data(item))
+    return name
+)tp");
+        (void)analyze_source(R"tp(def total_size(text: str) -> i64:
+    parts: Vec[str] = text.split(sep="::")
+    count: i64 = 0
+    for word in parts:
+        count = count + len(word)
+    return count
+
+comptime Parts: Vec[str] = "가\0::🙂::::".split("::")
+comptime:
+    assert(len(Parts) == 4 and Parts[-3] == "🙂" and Parts[-1] == "")
+    assert("|".join(Parts) == "가\0|🙂||")
+    assert(".".join(Parts[::-2]) == ".🙂")
+    words: auto = Vec[str]()
+    words.append("left")
+    words.append("right")
+    words[0] = "new"
+    assert(words.pop() == "right" and "".join(words) == "new")
+    assert(total_size("가\0::🙂::::") == 3)
+    assert(".".join("".split(",")) == "" and len("".split(",")) == 1)
+    assert(".".join("a,b,c".split(maxsplit=1, sep=",")) == "a.b,c")
+    assert(".".join("a,b,c".rsplit(sep=",", maxsplit=1)) == "a,b.c")
+    assert(".".join("aaa".rsplit("aa")) == "a.")
+    assert(".".join("a,b".rsplit(",", 0)) == "a,b")
+    assert(".".join("a\0b\0".split("\0", -1)) == "a.b.")
+    assert(".".join("가🙂b🙂".split("🙂")) == "가.b.")
+    assert(len("".splitlines()) == 0 and "".join("".splitlines()) == "")
+    assert("|".join("x\r\n\r\ny\n".splitlines()) == "x||y")
+    assert("|".join("x\r\ny\n".splitlines(keepends=True)) == "x\r\n|y\n")
+)tp");
         (void)analyze_source(R"tp(def halfway(x: f64, y: f64) -> f64:
     return (x + y) / 2.0
 
@@ -138,7 +251,112 @@ comptime:
         reject("comptime a: auto = float(\"2x\")\n", "invalid numeric");
         reject("comptime a: auto = int(1.0 / 0.0)\n", "overflow");
         reject("comptime a: auto = ord(\"ab\")\n", "Unicode scalar");
-        reject("comptime a: auto = \"a\".split()\n", "runtime collection");
+        (void)analyze_source(R"tp(def check(flag: bool) -> Result[i64, str]:
+    if flag:
+        return Result.Ok(21)
+    return Result.Err("err")
+
+def test(flag: bool) -> Result[str, str]:
+    n: i64 = try check(flag)
+    return Result.Ok(str(n * 2))
+
+def get(v: Optional[str]) -> str:
+    if v is None:
+        return "missing"
+    return v
+
+comptime No: Optional[str] = None
+comptime Yes: Optional[str] = "yes"
+comptime Ok: Result[str, str] = test(True)
+comptime Err: Result[str, str] = test(False)
+comptime:
+    assert(get(Yes) == "yes" and get(No) == "missing")
+
+def main() -> None:
+    print(get(No))
+    print(get(Yes))
+    match Ok:
+        case Result.Ok(n):
+            print(n)
+        case _:
+            print("error")
+    match Err:
+        case Result.Err(reason):
+            print(reason)
+        case _:
+            print("wrong")
+)tp");
+        (void)analyze_source(R"tp(comptime Maybe: Optional[i32] = 42
+comptime:
+    match Maybe:
+        case None:
+            assert(False)
+        case x:
+            assert(Maybe == x)
+def main() -> None:
+    match Maybe:
+        case None:
+            print("bad")
+        case x:
+            print(x)
+)tp");
+        const std::string choice = "enum Choice:\n    A(n: i64)\n    B\ncomptime:\n";
+        reject(choice + "    match Choice.B:\n        case Choice.B:\n            assert(True)\n", "non-exhaustive");
+        reject(choice + R"(    match Choice.B:
+        case _:
+            assert(True)
+        case Choice.A(n):
+            assert(False)
+)", "unreachable match");
+        reject(choice + R"(    match Choice.B:
+        case Choice.B:
+            assert(True)
+        case Choice.B:
+            assert(False)
+)", "duplicate match");
+        reject(choice + R"(    match Choice.B:
+        case Choice.B:
+            assert(True)
+        case Choice.A():
+            assert(False)
+)", "binding count");
+        reject(choice + R"(    match Choice.B:
+        case Choice.B:
+            assert(True)
+        case Other.A(value):
+            assert(False)
+)", "pattern must name a variant");
+        reject(choice + R"(    match Choice.A(1):
+        case Choice.A(value):
+            assert(value == 1)
+        case _:
+            assert(False)
+    assert(value == 1)
+)", "value");
+        reject(choice + "    x: auto = Choice.A\n", "argument count");
+        reject(choice + "    x: auto = Choice.A(True)\n", "expected i64");
+        reject(choice + "    x: auto = Choice.Other\n", "unknown enum variant");
+        reject("comptime x: auto = \"abc\".split(\"\")\n", "empty separator");
+        reject("comptime x: auto = \"abc\".rsplit(\"a\", maxsplit=True)\n", "expected i64");
+        reject("comptime x: auto = \"abc\".split(sep=\"a\", sep=\"b\")\n", "unknown or repeated");
+        reject("comptime x: auto = \"abc\".splitlines(keepends=\"x\")\n", "expected bool");
+        reject("comptime x: auto = \"\".join(\"abc\")\n", "Vec");
+        reject("comptime x: auto = \"a,b\".split(\",\")[2]\n", "bounds");
+        reject(R"(comptime:
+    parts: auto = "a,b".split(",")
+    view: auto = parts[:]
+    parts.append("c")
+    assert(len(view) == 2)
+)", "after mutation");
+        reject(R"(comptime:
+    parts: auto = "a,b".split(",")
+    for text in parts:
+        parts.pop()
+)", "iterated");
+        reject(R"(comptime Parts: Vec[str] = "a,b".split(",")
+def update() -> None:
+    Parts.append("c")
+)", "cannot modify");
         reject("comptime a: auto = Buffer(2)\n", "Buffer");
         reject("comptime a: auto = \"가\"[1]\n", "bounds");
         reject("comptime a: auto = \"🙂\"[::0]\n", "zero");

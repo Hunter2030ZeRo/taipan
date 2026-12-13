@@ -388,6 +388,17 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     const auto concrete = resolve_type(*expr.constant_type);
     if (expected) require_type(concrete, *expected, expr.span);
     expected = concrete;
+    if (const auto* fields = std::get_if<AstArrayExpr>(&expr.kind)) {
+      const auto kind = model_.types.get(concrete).kind;
+      if (kind == TypeKind::Vec || kind == TypeKind::Optional) {
+        const auto element = model_.types.get(concrete).parameters.front();
+        if (kind == TypeKind::Vec) check_runtime_symbols(expr.span);
+        else model_.enum_constructors.emplace(id, EnumConstructInfo{concrete, fields->elements.empty() ? 0u : 1u});
+        for (auto field : fields->elements) expression(field, element);
+        model_.expressions.emplace(id, ExpressionInfo{concrete, {}, {}});
+        return concrete;
+      }
+    }
   }
   if (const auto constructor = enum_constructor(id)) {
     const auto type = construct_enum(id, *constructor);

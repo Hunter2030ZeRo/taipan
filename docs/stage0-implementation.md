@@ -719,8 +719,18 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   Receiver writes are applied to the caller's local field path after the call.
   Folded generic calls retain their concrete bounds for the usual conformance
   checks even if no runtime specialization is needed. Generic bodies are
-  prepared after substitution. Unsafe operations, FFI, external effects,
-  managed storage and Vec-based string operations remain excluded.
+  prepared after substitution.
+- [Enum and string evaluation](../examples/comptime-match.tp) stores the active
+  tag and payload of a concrete enum, Optional or Result. Match evaluates its
+  subject once, validates every pattern and executes one scoped arm. A failed
+  `try` propagates to the enclosing evaluated Result function. String splitting
+  produces a bounded `Vec[str]`. Its fields support indexing, slices, iteration
+  and joining. Only local, unborrowed vectors permit in-place updates. A later
+  use of a stale alias or slice is diagnosed. Each runtime read of a folded
+  vector constructs owned storage from static UTF-8 fields through the ordinary
+  Vec creation, append and cleanup path. Intermediate collections used only by
+  the evaluator require no runtime storage. Unsafe operations, FFI, external
+  effects and other managed storage such as Buffer or Box remain excluded.
   Expression depth and evaluation work are bounded. See section 9 of the
   [specification](specification.md) for details.
 - Semantic annotations include lifetime dependency metadata and an `Inferred` access mode.

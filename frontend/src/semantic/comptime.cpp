@@ -29,11 +29,21 @@ struct Prepare {
         if (integer(type.name)) return {AstIntegerExpr{spelling(value.scalar_value(span))}, span, type};
         if (floating(type.name)) return {AstFloatExpr{spelling(value.scalar_value(span))}, span, type};
         if (type.name == "str") return {AstStringExpr{value.text}, span, type};
+        if (type.name == "None") return {AstNoneExpr{}, span};
         std::vector<AstExprId> children;
         for (auto& field : value.fields) children.push_back(ast.add_expr(materialize(field, span)));
-        if (type.name == "Array") return {AstArrayExpr{std::move(children)}, span, type};
+        // Only the active elements cross the boundary. constant_type distinguishes
+        // these closed payload lists from source-level array literals.
+        if (type.name == "Array" || type.name == "Vec" || type.name == "Optional")
+            return {AstArrayExpr{std::move(children)}, span, type};
+        if (type.name == "Slice") {
+            auto owned = ast.add_expr({AstArrayExpr{std::move(children)}, span, AstNamedType{"Vec", span, type.arguments}});
+            return {AstSliceExpr{owned, {}, {}, {}}, span, type};
+        }
         auto callee = ast.add_expr({AstNameExpr{type.name}, span});
         if (!type.arguments.empty()) callee = ast.add_expr({AstTypeApplyExpr{callee, type.arguments}, span});
+        if (const auto* e = evaluator.enumeration(type.name))
+            callee = ast.add_expr({AstMemberExpr{callee, e->variants.at(value.bits).name}, span});
         return {AstCallExpr{callee, std::move(children)}, span, type};
     }
 
@@ -54,6 +64,12 @@ struct Prepare {
             if constexpr (requires { node.operand; }) child(node.operand);
             else if constexpr (std::is_same_v<T, AstBinaryExpr>) { child(node.lhs); child(node.rhs); }
             else if constexpr (std::is_same_v<T, AstCallExpr>) {
+                if (const auto* member = std::get_if<AstMemberExpr>(&ast.expr(node.callee).kind);
+                    member && (member->name == "append" || member->name == "pop")) {
+                    if (const auto* name = std::get_if<AstNameExpr>(&ast.expr(member->object).kind))
+                        if (const auto* b = evaluator.lookup(frame, name->name); b && b->value.type.name == "Vec")
+                            fail(span, "cannot modify a comptime binding: " + name->name);
+                }
                 child(node.callee);
                 for (auto arg : node.arguments) child(arg);
             } else if constexpr (std::is_same_v<T, AstTypeApplyExpr>) {
@@ -138,10 +154,13 @@ struct Prepare {
                 expr(match->value);
                 for (auto& arm : match->arms) {
                     auto names = runtime;
-                    for (auto& name : arm.pattern.fields) {
+                    auto bind = [&](const std::string& name) {
+                        if (name == "_") return;
                         check_name(frame, name, arm.span);
                         names.insert(name);
-                    }
+                    };
+                    for (const auto& name : arm.pattern.fields) bind(name);
+                    if (arm.pattern.kind == AstPattern::Kind::Binding) bind(arm.pattern.name);
                     body(frame, arm.body, std::move(names));
                 }
             } else if (auto* guard = std::get_if<AstWithStmt>(&stmt.kind)) {

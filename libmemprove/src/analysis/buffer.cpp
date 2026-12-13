@@ -310,7 +310,12 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                         element = tir.types.get(element).parameters.front();
                     }
                     const auto result = input ? tir.types.void_type() : op == BuiltinId::VecLength ? tir.types.i64() : element;
-                    if (value.type != result || (input && arg(end) != element))
+                    // A folded Vec[str] initializer appends static UTF-8 bytes.
+                    // Only a literal may use the non-owning representation.
+                    const bool literal = op == BuiltinId::VecAppend && element == tir.types.string()
+                        && arg(end) == tir.types.string_literal()
+                        && std::holds_alternative<TirStringLiteral>(function.values.at(arguments[end].value).kind);
+                    if (value.type != result || (input && arg(end) != element && !literal))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec element or index", value.span);
                     writes[0] = writes_storage(op);
                     break;

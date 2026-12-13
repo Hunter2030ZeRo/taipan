@@ -1,0 +1,23 @@
+enum Record:
+    Field(name: str, value: str)
+    Invalid
+
+def parse(text: str) -> Record:
+    parts: auto = text.split("=", maxsplit=1)
+    if len(parts) == 2:
+        return Record.Field(parts[0].strip(), parts[1].strip())
+    return Record.Invalid
+
+def format_record(record: Record) -> str:
+    match record:
+        case Record.Field(name, value):
+            return name.upper() + ": " + " / ".join(value.split(","))
+        case Record.Invalid:
+            return "invalid"
+
+comptime Header: Record = parse(" languages = Taipan,Go,Rust ")
+comptime Label: str = format_record(Header)
+
+def main() -> None:
+    print(Label)
+    assert(Label == format_record(Header))

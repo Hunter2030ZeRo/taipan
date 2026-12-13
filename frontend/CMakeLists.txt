@@ -25,6 +25,8 @@ add_library(taipan_frontend
     src/semantic/comptime.cpp
     src/semantic/comptime_eval.cpp
     src/semantic/comptime_call.cpp
+    src/semantic/comptime_enum.cpp
+    src/semantic/comptime_vector.cpp
     src/semantic/comptime_scalar.cpp
     src/semantic/comptime_string.cpp
     src/semantic/comptime_layout.cpp

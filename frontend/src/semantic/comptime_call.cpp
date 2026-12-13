@@ -6,12 +6,21 @@
 namespace taipan::ct {
 Value Evaluator::call(Frame& frame, const AstCallExpr& call, Span span, const AstNamedType& expected) {
     const auto& kind = ast.expr(call.callee).kind;
-    if (auto* member = std::get_if<AstMemberExpr>(&kind)) return member_call(frame, *member, call, span);
+    if (auto* member = std::get_if<AstMemberExpr>(&kind)) {
+        if (auto value = enum_value(frame, *member, &call, span, expected)) return std::move(*value);
+        return member_call(frame, *member, call, span);
+    }
     const auto* apply = std::get_if<AstTypeApplyExpr>(&kind);
     const auto* callee = std::get_if<AstNameExpr>(apply ? &ast.expr(apply->object).kind : &kind);
     if (!callee || lookup(frame, callee->name)) fail(span, "expected a direct call to a Taipan function");
     const auto& name = callee->name;
     const auto& args = call.arguments;
+    if (name == "Vec" && apply) {
+        const auto type = resolve(frame, {name, span, apply->arguments});
+        validate_value_type(frame, type);
+        if (!args.empty()) fail(span, "Vec[T]() takes no arguments");
+        return {type};
+    }
     if (auto* s = structure(name)) return construct(frame, *s, call, span, apply, expected);
     for (const auto& label : call.argument_names)
         if (!label.empty()) fail(span, "named arguments require a struct constructor");
@@ -76,8 +85,16 @@ Value Evaluator::invoke(Frame& frame, Frame& nested, const AstFunction& target, 
             nested.locals.emplace(p.name, Binding{std::move(*evaluated[i])});
         } else nested.locals.emplace(p.name, Binding{eval(frame, args[i], type)});
     }
+    for (const auto& [name, binding] : nested.locals)
+        if (binding.value.type.name == "Vec" || binding.value.type.name == "Slice")
+            nested.borrowed_vectors.insert(binding.value.bits);
     nested.result = resolve(nested, target.return_type);
-    auto flow = block(nested, target.body, false);
+    Flow flow;
+    try {
+        flow = block(nested, target.body, false);
+    } catch (Propagate& failure) {
+        return std::move(failure.error);
+    }
     if (flow.exit != Exit::Return && (flow.exit != Exit::Next || nested.result.name != "None"))
         fail(span, "function did not return a value");
     return std::move(flow.value);
@@ -140,12 +157,13 @@ Value Evaluator::numeric_builtin(Frame& frame, const std::string& name, const st
 Value Evaluator::builtin(Frame& frame, const std::string& name, const std::vector<AstExprId>& args, Span span) {
     if (name == "assert" && args.size() == 1) {
         if (!eval(frame, args.front(), {"bool", span}).bits) fail(span, "assertion failed");
-        return {{"None", span}};
+        return {{"", span}};
     }
     if (name == "len" && args.size() == 1) {
         const auto value = eval(frame, args.front());
         if (value.type.name == "str") return scalar_value({"i64", text_length(value, span)}, span);
-        if (value.type.name != "Array") fail(span, "len requires a fixed array or str");
+        if (value.type.name != "Array" && value.type.name != "Vec" && value.type.name != "Slice")
+            fail(span, "len requires an Array, Vec, Slice or str");
         return scalar_value({"i64", value.fields.size()}, span);
     }
     if (args.empty()) {
@@ -189,7 +207,11 @@ Value Evaluator::builtin(Frame& frame, const std::string& name, const std::vecto
             }
             fail(span, "invalid conversion from str to " + name);
         }
-        if (name == "bool" && value.type.name == "Array")
+        if (value.type.name == "None") {
+            if (name == "str") return text_value("None", span);
+            if (name == "bool") return scalar_value({"bool", 0}, span);
+        }
+        if (name == "bool" && (value.type.name == "Array" || value.type.name == "Vec" || value.type.name == "Slice"))
             return scalar_value({"bool", !value.fields.empty()}, span);
         auto input = value.scalar_value(span);
         if (name == "ord") {
@@ -219,9 +241,6 @@ const AstFunction* Evaluator::method(const AstStruct& owner, const std::string& 
 }
 
 Value Evaluator::member_call(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span) {
-    for (const auto& label : call.argument_names)
-        if (!label.empty()) fail(span, "methods require positional arguments");
-
     // Associated functions have a type on the left. An instance is evaluated
     // once, before arguments, with an optional path for receiver write-back.
     const auto& object = ast.expr(member.object);
@@ -237,12 +256,15 @@ Value Evaluator::member_call(Frame& frame, const AstMemberExpr& member, const As
         if (applied) owner.arguments = applied->arguments;
         owner = resolve(frame, std::move(owner));
     } else {
+        if (hint(frame, member.object) == "Vec") return vector_method(frame, member, call, span);
         auto receiver = eval(frame, member.object);
         if (receiver.type.name == "str") return text_method(frame, receiver, member.name, call, span);
         owner = receiver.type;
         place = destination(frame, member.object, false);
         nested.locals.emplace("self", Binding{std::move(receiver)});
     }
+    for (const auto& label : call.argument_names)
+        if (!label.empty()) fail(span, "methods require positional arguments");
     const auto* record = structure(owner.name);
     const auto* fn = record ? method(*record, member.name) : nullptr;
     if (!fn) fail(span, "unknown method " + owner.name + "." + member.name);

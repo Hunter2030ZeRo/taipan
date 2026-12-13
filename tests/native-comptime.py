@@ -71,6 +71,28 @@ def advance(n: i64) -> i64:
     current.bump()
     return combine(saved, current).n
 
+enum Report[T]:
+    Row(label: str, value: T)
+    Empty
+
+def parse_report(text: str) -> Report[i64]:
+    fields: auto = text.split("::")
+    if len(fields) == 2:
+        return Report.Row(fields[0], int(fields[1]))
+    return Report.Empty
+
+def render(report: Report[i64]) -> str:
+    match report:
+        case Report.Row(label, value):
+            return label + "=" + str(value)
+        case Report.Empty:
+            return "empty"
+
+def unpack(text: str) -> str:
+    lines: auto = text.splitlines()
+    words: auto = lines[0].rsplit(maxsplit=1)
+    return "|".join(words) + ":" + lines[-1]
+
 def main() -> None:
     comptime answer: auto = mix(64)
     comptime size: auto = size_of[Record[i32, 2]]()
@@ -95,12 +117,51 @@ def main() -> None:
     print(size)
     print(alignment)
     print(text)
+    comptime report: Report[i64] = parse_report("한\0글::42")
+    comptime tokens: Vec[str] = "a::🙂::::\0".split("::")
+    comptime packed: str = unpack("  하나  둘  셋  \r\nend\0")
+    comptime caption: str = render(report)
+    assert(render(parse_report("한\0글::42")) == caption)
+    assert(unpack("  하나  둘  셋  \r\nend\0") == packed)
+    match report:
+        case Report.Row(label, value):
+            assert(label == "한\0글" and value == 42)
+        case Report.Empty:
+            assert(False)
+    print(caption)
+    print("-".join(tokens))
+    print(packed)
 """)
     run(compiler, source, "--emit-llvm", "-o", ir)
     code = ir.read_text()
-    for name in ("mix", "normalize", "narrow", "advance"):
+    for name in ("mix", "normalize", "narrow", "advance", "parse_report", "render", "unpack"):
         assert len(re.findall(rf"call .*@{name}\(", code)) == 1, name
     reference = sum((i - 11) // 3 + (i - 11) % 3 for i in range(64))
     for optimization in ("-O0", "-O3"):
         run(clang, optimization, ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
-        assert run(binary) == f"{reference}\n255\n16\n4\n가\x00essarts\n"
+        assert run(binary) == (
+            f"{reference}\n255\n16\n4\n가\x00essarts\n"
+            "한\x00글=42\na-🙂--\x00\n  하나  둘|셋:end\x00\n"
+        )
+
+    # This unit never needs to split at runtime. A Vec read creates owned
+    # storage from folded fields, including empty fields and embedded NULs.
+    source.write_text(r"""comptime Words: Vec[str] = "가::🙂::::\0".split("::")
+comptime Backwards: Slice[str] = Words[::-1]
+comptime Joined: str = "|".join(Backwards)
+comptime Empty: Vec[str] = "".splitlines()
+
+def main() -> None:
+    print(len(Empty))
+    print(len(Words))
+    print(Words[-1])
+    print(Joined)
+    print("|".join(Backwards))
+    for word in Words:
+        print(word)
+""")
+    run(compiler, source, "--emit-llvm", "-o", ir)
+    code = ir.read_text()
+    assert "__taipan_str_split" not in code and "__taipan_str_rsplit" not in code
+    run(clang, "-O3", ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
+    assert run(binary) == "0\n4\n\x00\n\x00||🙂|가\n\x00||🙂|가\n가\n🙂\n\n\x00\n"
