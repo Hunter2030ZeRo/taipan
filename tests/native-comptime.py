@@ -165,3 +165,79 @@ def main() -> None:
     assert "__taipan_str_split" not in code and "__taipan_str_rsplit" not in code
     run(clang, "-O3", ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
     assert run(binary) == "0\n4\n\x00\n\x00||🙂|가\n\x00||🙂|가\n가\n🙂\n\n\x00\n"
+
+    source.write_text(r"""struct Point:
+    x: i32
+    y: i32
+
+def table() -> Vec[Vec[i32]]:
+    row: auto = Vec[i32]()
+    row.append(3)
+    rows: auto = Vec[Vec[i32]]()
+    rows.append(row)
+    rows.append(row)
+    row[0] = 8
+    saved: auto = rows[0]
+    rows[0][-1] = 5
+    rows[0].append(7)
+    assert(saved[0] == 3 and rows[1][0] == 3)
+    rows[1] = row
+    rows.append(Vec[i32]())
+    rows[-1].append(9)
+    last: auto = rows.pop()
+    rows[1].append(last.pop())
+    rows.append(Vec[i32]())
+    return rows
+
+def points() -> Vec[Point]:
+    result: auto = Vec[Point]()
+    result.append(Point(2, 4))
+    return result
+
+def pairs() -> Vec[Array[u8, 2]]:
+    result: auto = Vec[Array[u8, 2]]()
+    result.append([1, 255])
+    return result
+
+comptime Table: Vec[Vec[i32]] = table()
+comptime Reversed: Slice[Vec[i32]] = Table[::-1]
+comptime Points: Vec[Point] = points()
+comptime Pairs: Vec[Array[u8, 2]] = pairs()
+
+def main() -> None:
+    first: auto = Table
+    second: auto = Table
+    native: auto = table()
+    first[0][0] = 99
+    assert(second[0][0] == 5 and second[0][0] == native[0][0])
+    assert(len(second[-1]) == 0 and second[1][0] == 8)
+    print(sum(second[0]))
+    print(second[1][-1])
+    print(Points[0].y)
+    print(Pairs[0][-1])
+    print(Reversed[-1][1])
+""")
+    run(compiler, source, "--emit-llvm", "-o", ir)
+    assert len(re.findall(r"call .*@table\(", ir.read_text())) == 1
+    for optimization in ("-O0", "-O3"):
+        run(clang, optimization, ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
+        assert run(binary) == "12\n9\n4\n255\n7\n"
+
+    # When only the scalar result escapes, vector storage stays in the evaluator.
+    source.write_text(r"""comptime:
+    rows: auto = Vec[Vec[i32]]()
+    rows.append(Vec[i32]())
+    rows[0].append(42)
+    assert(sum(rows[0]) == 42)
+
+comptime Answer: i32 = sum(Vec[i32](), start=42)
+comptime Empty: Vec[Vec[u8]] = Vec[Vec[u8]]()
+comptime:
+    assert(len(Empty) == 0)
+def main() -> None:
+    print(Answer)
+""")
+    run(compiler, source, "--emit-llvm", "-o", ir)
+    assert "__taipan_vec_" not in ir.read_text()
+    run(clang, "-O0", ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
+    assert run(binary) == "42\n"

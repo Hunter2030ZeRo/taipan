@@ -223,6 +223,46 @@ comptime:
     assert("|".join("x\r\n\r\ny\n".splitlines()) == "x||y")
     assert("|".join("x\r\ny\n".splitlines(keepends=True)) == "x\r\n|y\n")
 )tp");
+        (void)analyze_source(R"tp(def singleton[T](value: T) -> Vec[T]:
+    result: auto = Vec[T]()
+    result.append(value)
+    return result
+
+comptime:
+    values: Vec[i32] = singleton[i32](5)
+    values.append(-3)
+    values.append(8)
+    assert(sum(values[::-1], start=2) == 12)
+    assert(min(values) == -3 and max(values[1:]) == 8)
+    assert(1 + singleton(i32(10))[0] == 11)
+    assert(1 + sum(singleton[i32](10)) == 11)
+    assert(sum(Vec[u8]()) == 0)
+    assert(all(Vec[bool]()) and not any(Vec[bool]()))
+    flags: auto = singleton(True)
+    flags.append(False)
+    assert(any(flags) and not all(flags))
+    letters: auto = singleton('가')
+    letters.append('a')
+    assert(min(letters) == 'a' and letters.pop() == 'a')
+    grades: auto = singleton[f32](1.25)
+    grades.append(2.5)
+    assert(sum(grades) == 3.75)
+    layers: auto = Vec[Vec[Vec[i32]]]()
+    layers.append(Vec[Vec[i32]]())
+    layers[-1].append(values)
+    layers[0][0][1] = 4
+    assert(layers[-1][-1].pop() == 8)
+    total: i32 = 0
+    for row in layers[0][::-1]:
+        for n in row:
+            total = total + n
+    assert(total == 9 and values[1] == -3)
+    words: auto = Vec[Vec[str]]()
+    words.append("a:b".split(":"))
+    copy: auto = words[0]
+    words[0].append("c")
+    assert("-".join(copy) == "a-b" and "".join(words.pop()) == "abc")
+)tp");
         (void)analyze_source(R"tp(def halfway(x: f64, y: f64) -> f64:
     return (x + y) / 2.0
 
@@ -357,6 +397,32 @@ def main() -> None:
 def update() -> None:
     Parts.append("c")
 )", "cannot modify");
+        const std::string rows = R"(comptime:
+    rows: auto = Vec[Vec[i32]]()
+    rows.append(Vec[i32]())
+    rows[0].append(1)
+)";
+        reject(rows + "    rows[0].append(False)\n", "expected i32");
+        reject(rows + "    rows[-1][-2] = 5\n", "bounds");
+        reject(rows + "    rows[0].pop()\n    rows[0].pop()\n", "empty Vec");
+        reject(rows + "    view: auto = rows[0][:]\n    rows[0].append(3)\n    assert(view[0] == 1)\n", "after mutation");
+        reject(rows + "    view: auto = rows[:]\n    rows[0][0] = 3\n    assert(view[0][0] == 1)\n", "after mutation");
+        reject(rows + "    for item in rows:\n        rows[0].pop()\n", "iterated");
+        reject(rows + "    for item in rows[0]:\n        rows.pop()\n", "iterated");
+        reject(rows + "    alias: auto = rows\n    alias[0].append(3)\n", "read-only");
+        reject(rows + "    rows[:][0].append(2)\n", "read-only");
+        reject(rows + "    total: auto = sum(rows[0], rows[0].pop())\n", "mutates");
+        reject("comptime invalid: auto = min(Vec[u8]())\n", "non-empty");
+        reject(R"(def make() -> Vec[Vec[i32]]:
+    result: auto = Vec[Vec[i32]]()
+    result.append(Vec[i32]())
+    return result
+comptime Frozen: auto = make()
+def bad() -> None:
+    Frozen[0].append(1)
+)", "cannot modify");
+        reject("comptime invalid: auto = Vec[Vec[Buffer]]()\n", "Vec");
+        reject("comptime invalid: auto = \"\".join(Vec[i32]())\n", "Vec");
         reject("comptime a: auto = Buffer(2)\n", "Buffer");
         reject("comptime a: auto = \"가\"[1]\n", "bounds");
         reject("comptime a: auto = \"🙂\"[::0]\n", "zero");

@@ -47,6 +47,18 @@ struct Prepare {
         return {AstCallExpr{callee, std::move(children)}, span, type};
     }
 
+    void check_mutation(const Frame& frame, AstExprId root, Span span, bool vector_method = false) const {
+        for (;;) {
+            const auto& kind = ast.expr(root).kind;
+            if (auto* member = std::get_if<AstMemberExpr>(&kind)) root = member->object;
+            else if (auto* index = std::get_if<AstIndexExpr>(&kind)) root = index->object;
+            else break;
+        }
+        if (const auto* name = std::get_if<AstNameExpr>(&ast.expr(root).kind))
+            if (const auto* b = evaluator.lookup(frame, name->name); b && (!vector_method || b->value.type.name == "Vec"))
+                fail(span, "cannot modify a comptime binding: " + name->name);
+    }
+
     void expression(Frame& frame, AstExprId id) {
         // Materialization can grow the expression arena.
         const auto span = ast.expr(id).span;
@@ -65,11 +77,8 @@ struct Prepare {
             else if constexpr (std::is_same_v<T, AstBinaryExpr>) { child(node.lhs); child(node.rhs); }
             else if constexpr (std::is_same_v<T, AstCallExpr>) {
                 if (const auto* member = std::get_if<AstMemberExpr>(&ast.expr(node.callee).kind);
-                    member && (member->name == "append" || member->name == "pop")) {
-                    if (const auto* name = std::get_if<AstNameExpr>(&ast.expr(member->object).kind))
-                        if (const auto* b = evaluator.lookup(frame, name->name); b && b->value.type.name == "Vec")
-                            fail(span, "cannot modify a comptime binding: " + name->name);
-                }
+                    member && (member->name == "append" || member->name == "pop"))
+                    check_mutation(frame, member->object, span, true);
                 child(node.callee);
                 for (auto arg : node.arguments) child(arg);
             } else if constexpr (std::is_same_v<T, AstTypeApplyExpr>) {
@@ -124,15 +133,7 @@ struct Prepare {
                 check_name(frame, assign->name, span);
                 expr(assign->value);
             } else if (auto* field = std::get_if<AstFieldAssignStmt>(&stmt.kind)) {
-                auto root = field->target;
-                for (;;) {
-                    const auto& kind = ast.expr(root).kind;
-                    if (auto* member = std::get_if<AstMemberExpr>(&kind)) root = member->object;
-                    else if (auto* index = std::get_if<AstIndexExpr>(&kind)) root = index->object;
-                    else break;
-                }
-                if (auto* name = std::get_if<AstNameExpr>(&ast.expr(root).kind))
-                    if (evaluator.lookup(frame, name->name)) fail(span, "cannot modify a comptime binding: " + name->name);
+                check_mutation(frame, field->target, span);
                 expr(field->target); expr(field->value);
             } else if (auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
                 expr(store->pointer); expr(store->value);

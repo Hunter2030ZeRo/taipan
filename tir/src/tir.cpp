@@ -339,14 +339,15 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         kind = TirBitNot{expression(value->operand)};
       else if (const auto* array = std::get_if<AstArrayExpr>(&expr.kind)) {
         if (tir.types.is_vec(resolved.type)) {
-          // Reify folded fields with the same ownership and cleanup path as
-          // Vec[str]() followed by append. The source split never runs here.
+          // Reify folded elements through Vec[T]() and append. Nested rows
+          // follow the usual recursive copy and temporary cleanup rules.
           const auto vec = emit_value(TirBuiltinCall{BuiltinId::VecCreate, {}}, resolved.type, expr.span);
           for (auto item : array->elements) {
-            // The store copies the literal bytes into vector-owned storage.
-            // A static field needs no managed temporary or cleanup slot.
-            const auto& text = std::get<AstStringExpr>(ast.expr(item).kind);
-            const auto field = emit_value(TirStringLiteral{text.value}, tir.types.string_literal(), expr.span);
+            // The store copies static bytes, so literals need no cleanup slot.
+            const auto* text = std::get_if<AstStringExpr>(&ast.expr(item).kind);
+            const auto field = text
+                ? emit_value(TirStringLiteral{text->value}, tir.types.string_literal(), expr.span)
+                : expression(item);
             emit_value(TirBuiltinCall{BuiltinId::VecAppend, {vec, field}}, tir.types.void_type(), expr.span);
           }
           return finish(vec);

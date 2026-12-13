@@ -32,7 +32,7 @@ public:
     std::string instantiate(const AstFunction& function, const std::vector<AstNamedType>& arguments);
     [[noreturn]] void instantiate_lambda(AstExprId callee, AstFunction function, AstExprId body);
     const std::vector<GenericInstance>& instances() const { return instances_; }
-    AstNamedType substitute(AstNamedType type, const std::map<std::string, AstNamedType>& bindings) const;
+    static AstNamedType substitute(AstNamedType type, const std::map<std::string, AstNamedType>& bindings);
     static std::string spelling(const AstNamedType& type);
     const Ast& source() const { return source_; }
     void rewrite(AstExprId id, AstExprKind kind) { ast_.edit_expr(id).kind = std::move(kind); }

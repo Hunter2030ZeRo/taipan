@@ -1243,7 +1243,7 @@ SemanticModel Semantic::analyze() {
   }
   for (const auto& [name, subject] : ast_.comptime_values) {
     const auto type = resolve_type(subject);
-    if (model_.types.has_mutable_resource(type))
+    if (!model_.types.is_vec(type) && model_.types.has_mutable_resource(type))
       throw DiagnosticError(DiagnosticKind::Semantic, "comptime: cannot evaluate a managed resource: " + name, subject.span);
   }
   generic_bounds();

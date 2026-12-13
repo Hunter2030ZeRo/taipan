@@ -724,11 +724,16 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   tag and payload of a concrete enum, Optional or Result. Match evaluates its
   subject once, validates every pattern and executes one scoped arm. A failed
   `try` propagates to the enclosing evaluated Result function. String splitting
-  produces a bounded `Vec[str]`. Its fields support indexing, slices, iteration
-  and joining. Only local, unborrowed vectors permit in-place updates. A later
-  use of a stale alias or slice is diagnosed. Each runtime read of a folded
-  vector constructs owned storage from static UTF-8 fields through the ordinary
-  Vec creation, append and cleanup path. Intermediate collections used only by
+  produces a bounded `Vec[str]` suitable for slicing and joining.
+- [Typed and nested vectors](../examples/comptime-vec.tp) use the runtime
+  element rules for `Vec[T]`, including plain structs, arrays and other vectors.
+  Indexed writes update stored rows. Reading a whole row as a value, inserting
+  it or replacing a row preserves independent snapshots. Slices and nested
+  iteration borrow the outer vector. Only local, unborrowed owners permit
+  in-place updates. A later use of a stale alias or slice is diagnosed.
+  `sum`, `min`, `max`, `any` and `all` accept typed vectors and slices.
+  Each runtime read of a folded vector reconstructs its elements through
+  ordinary Vec creation, append and cleanup. Intermediate collections used only by
   the evaluator require no runtime storage. Unsafe operations, FFI, external
   effects and other managed storage such as Buffer or Box remain excluded.
   Expression depth and evaluation work are bounded. See section 9 of the

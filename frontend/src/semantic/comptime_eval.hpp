@@ -19,7 +19,13 @@ struct Value {
     std::string text{};
     Scalar scalar_value(Span span) const;
 };
-struct Binding { Value value; bool frozen{}; bool written{}; bool narrowed{}; };
+struct Binding {
+    Value value;
+    bool frozen{};
+    bool written{};
+    bool narrowed{};
+    bool vector_alias{};
+};
 // Field paths remain valid if evaluating an argument or RHS replaces a
 // parent aggregate. Never hold a reference into its fields during eval().
 struct Place {
@@ -36,12 +42,14 @@ struct Frame {
     AstNamedType result{"None", {}};
     std::vector<Place> receivers;
     std::set<std::uint64_t> borrowed_vectors;
+    bool aliases_vector(const Value& value) const;
 };
 
 // A failed try exits the current evaluated function, including nested expressions.
 struct Propagate { Value error; };
 
 enum class Exit { Next, Break, Continue, Return };
+enum class Read { Value, Projection };
 struct Flow {
     Exit exit{Exit::Next};
     Value value{AstNamedType{"", {}}};
@@ -57,7 +65,7 @@ struct Evaluator {
     const Binding* lookup(const Frame& frame, const std::string& name) const;
     AstNamedType resolve(Frame& frame, AstNamedType type);
     AstNamedType argument(Frame& frame, AstNamedType arg, const AstNamedType& expected);
-    Value eval(Frame& frame, AstExprId id, AstNamedType expected = {"auto", {}});
+    Value eval(Frame& frame, AstExprId id, AstNamedType expected = {"auto", {}}, Read read = Read::Value);
     Flow block(Frame& frame, const std::vector<AstStmtId>& body, bool scoped = true);
     void declare(Frame& frame, const AstVariableStmt& variable, Span span);
     const AstEnum* enumeration(const std::string& name) const;
@@ -85,11 +93,11 @@ private:
     // in-place mutation is a conflict, even across a slice projection.
     std::uint64_t next_vector_{1};
     std::set<std::uint64_t> invalid_vectors_;
-    void mutate_vector(Frame& frame, Value& vector, Span span);
+    void mutate_vector(const Frame& frame, Binding& owner, Span span);
     std::size_t remaining_ = 1'000'000;
     unsigned depth_{};
     const AstFunction* function(const std::string& name) const;
-    Value evaluate(Frame& frame, const AstExpr& expr, const AstNamedType& expected);
+    Value evaluate(Frame& frame, const AstExpr& expr, const AstNamedType& expected, Read read);
     Value call(Frame& frame, const AstCallExpr& call, Span span, const AstNamedType& expected);
     void infer_call(Frame& frame, const AstFunction& target, const std::vector<AstExprId>& args,
                     const AstNamedType& expected, ComptimeBindings& bindings, std::vector<std::optional<Value>>& evaluated);

@@ -52,7 +52,7 @@ std::string GenericContext::spelling(const AstNamedType& type) {
     return result;
 }
 
-AstNamedType GenericContext::substitute(AstNamedType type, const std::map<std::string, AstNamedType>& bindings) const {
+AstNamedType GenericContext::substitute(AstNamedType type, const std::map<std::string, AstNamedType>& bindings) {
     if (const auto found = bindings.find(type.name); found != bindings.end()) {
         if (!type.arguments.empty()) fail("type parameter cannot take type arguments", type.span);
         auto result = found->second;

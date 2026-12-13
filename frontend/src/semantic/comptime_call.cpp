@@ -22,9 +22,13 @@ Value Evaluator::call(Frame& frame, const AstCallExpr& call, Span span, const As
         return {type};
     }
     if (auto* s = structure(name)) return construct(frame, *s, call, span, apply, expected);
-    for (const auto& label : call.argument_names)
-        if (!label.empty()) fail(span, "named arguments require a struct constructor");
-    if (const auto* target = function(name)) {
+    const auto* target = function(name);
+    for (std::size_t i = 0; i < call.argument_names.size(); ++i) {
+        const auto& label = call.argument_names[i];
+        if (label.empty() || (!target && name == "sum" && i == 1 && label == "start")) continue;
+        fail(span, "named arguments require a struct constructor or sum start");
+    }
+    if (target) {
         if (target->parameters.size() != args.size()) fail(span, "incorrect argument count for " + name);
         Frame nested;
         if (apply && target->generics.size() != apply->arguments.size())
@@ -66,7 +70,7 @@ Value Evaluator::call(Frame& frame, const AstCallExpr& call, Span span, const As
         }
         fail(span, "call to " + name + " is not allowed during evaluation");
     }
-    if (name == "abs" || name == "min" || name == "max" || name == "sum")
+    if (name == "abs" || name == "min" || name == "max" || name == "sum" || name == "all" || name == "any")
         return numeric_builtin(frame, name, args, expected, span);
     return builtin(frame, name, args, span);
 }
@@ -102,22 +106,28 @@ Value Evaluator::invoke(Frame& frame, Frame& nested, const AstFunction& target, 
 
 Value Evaluator::numeric_builtin(Frame& frame, const std::string& name, const std::vector<AstExprId>& args,
                                  const AstNamedType& expected, Span span) {
-    if (args.empty() || (name == "abs" && args.size() != 1) || (name == "sum" && args.size() > 2))
-        fail(span, "incorrect argument count for " + name);
     const bool sum = name == "sum";
-    const bool array = sum || (name != "abs" && args.size() == 1);
+    const bool logical = name == "all" || name == "any";
+    if (args.empty() || ((name == "abs" || logical) && args.size() != 1) || (sum && args.size() > 2))
+        fail(span, "incorrect argument count for " + name);
     auto numeric = [](const auto& type) { return integer(type) || floating(type); };
     std::vector<Value> items;
     AstNamedType type{"auto", span};
-    if (array) {
-        const auto* literal = std::get_if<AstArrayExpr>(&ast.expr(args[0]).kind);
-        if (literal && literal->elements.empty() && sum) {
+    std::uint64_t revision{};
+    if (sum || (name != "abs" && args.size() == 1)) {
+        const auto& source = ast.expr(args[0]);
+        const auto* literal = std::get_if<AstArrayExpr>(&source.kind);
+        if (literal && literal->elements.empty() && !source.constant_type) {
+            if (logical) return scalar_value({"bool", name == "all"}, span);
+            if (!sum) fail(span, name + " requires a non-empty sequence");
             type.name = args.size() == 2 ? hint(frame, args[1]) : expected.name;
             if (type.name.empty() || type.name == "auto")
                 type.name = args.size() == 2 && float_literal(args[1]) ? "f64" : "i64";
         } else {
-            auto sequence = eval(frame, args[0]);
-            if (sequence.type.name != "Array") fail(span, name + " requires a fixed array");
+            auto sequence = eval(frame, args[0], {"auto", span}, Read::Projection);
+            if (sequence.type.name != "Array" && sequence.type.name != "Vec" && sequence.type.name != "Slice")
+                fail(span, name + " requires an Array, Slice or Vec");
+            if (sequence.type.name != "Array") revision = sequence.bits;
             type = sequence.type.arguments.front();
             items = std::move(sequence.fields);
         }
@@ -135,15 +145,29 @@ Value Evaluator::numeric_builtin(Frame& frame, const std::string& name, const st
             type = items.back().type;
         }
     }
+    if (logical) {
+        if (!scalar(type.name)) fail(span, "all/any require numeric, bool or char elements");
+        const bool all = name == "all";
+        for (const auto& item : items) {
+            charge(span);
+            const bool truth = convert(item.scalar_value(span), "bool", span).bits;
+            if (truth != all) return scalar_value({"bool", truth}, span);
+        }
+        return scalar_value({"bool", all}, span);
+    }
     if (!numeric(type.name) && !(type.name == "char" && (name == "min" || name == "max")))
         fail(span, "invalid numeric argument for " + name);
-    if (items.empty() && !sum) fail(span, name + " requires a non-empty array");
+    if (items.empty() && !sum) fail(span, name + " requires a non-empty sequence");
     if (name == "abs") {
         auto input = items.front().scalar_value(span);
         return scalar_value(negative(input) ? negate(input, span) : input, span);
     }
     Scalar result{type.name, 0};
-    if (sum && args.size() == 2) result = eval(frame, args[1], type).scalar_value(span);
+    if (sum && args.size() == 2) {
+        result = eval(frame, args[1], type).scalar_value(span);
+        if (revision && invalid_vectors_.contains(revision))
+            fail(span, "sum start mutates the input Vec or slice");
+    }
     if (!sum) result = items.front().scalar_value(span);
     for (std::size_t i = sum ? 0 : 1; i < items.size(); ++i) {
         charge(span);

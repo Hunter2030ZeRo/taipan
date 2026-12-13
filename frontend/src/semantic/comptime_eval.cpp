@@ -188,8 +188,7 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
     if (const auto* applied = std::get_if<AstTypeApplyExpr>(&expr.kind)) {
         auto type = type_hint(frame, applied->object);
         type.arguments = applied->arguments;
-        for (auto& arg : type.arguments)
-            if (auto it = frame.parameters.find(arg.name); it != frame.parameters.end()) arg = it->second;
+        for (auto& arg : type.arguments) arg = GenericContext::substitute(std::move(arg), frame.parameters);
         return type;
     }
     if (auto* member = std::get_if<AstMemberExpr>(&expr.kind)) {
@@ -202,7 +201,8 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
             if (name.starts_with("is") || name == "startswith" || name == "endswith") return named("bool");
             return named("str");
         }
-        if (owner.name == "Vec" && member->name == "pop") return named("str");
+        if (owner.name == "Vec" && owner.arguments.size() == 1 && member->name == "pop")
+            return owner.arguments.front();
         if (enumeration(owner.name)) return owner;
         if (const auto* s = structure(owner.name)) {
             const auto contextual = [&](auto&& self, AstNamedType type) -> AstNamedType {
@@ -224,16 +224,38 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
         if (auto* name = std::get_if<AstNameExpr>(applied ? &ast.expr(applied->object).kind : &kind)) {
             if (name->name == "core.mem::size_of" || name->name == "core.mem::align_of") return named("usize");
             if (auto* f = function(name->name)) {
-                for (std::size_t i = 0; i < f->generics.size(); ++i) {
-                    if (f->generics[i].name != f->return_type.name) continue;
-                    if (applied && i < applied->arguments.size()) return type_hint(frame, call->callee).arguments[i];
-                    for (std::size_t j = 0; j < f->parameters.size() && j < call->arguments.size(); ++j)
-                        if (f->parameters[j].type.name == f->return_type.name) return type_hint(frame, call->arguments[j]);
-                    return named("");
+                if (f->generics.empty()) return f->return_type;
+                // Substitute inside the return shape too: the peer of
+                // 1 + singleton(i32(2))[0] is i32, never the formal T.
+                ComptimeBindings known;
+                const auto infer = [&](auto&& self, const AstNamedType& formal, const AstNamedType& actual) -> void {
+                    if (actual.name.empty()) return;
+                    if (std::ranges::find(f->generics, formal.name, &AstGenericParameter::name) != f->generics.end()) {
+                        known.try_emplace(formal.name, actual);
+                    } else if (formal.name == actual.name && formal.arguments.size() == actual.arguments.size()) {
+                        for (std::size_t i = 0; i < formal.arguments.size(); ++i)
+                            self(self, formal.arguments[i], actual.arguments[i]);
+                    }
+                };
+                if (applied) {
+                    const auto args = type_hint(frame, call->callee).arguments;
+                    for (std::size_t i = 0; i < std::min(args.size(), f->generics.size()); ++i)
+                        known.emplace(f->generics[i].name, args[i]);
+                } else {
+                    for (std::size_t i = 0; i < std::min(call->arguments.size(), f->parameters.size()); ++i)
+                        infer(infer, f->parameters[i].type, type_hint(frame, call->arguments[i]));
                 }
-                return f->return_type;
+                for (const auto& p : f->generics) known.try_emplace(p.name, named(""));
+                return GenericContext::substitute(f->return_type, known);
             }
             if (structure(name->name) || name->name == "Vec") return type_hint(frame, call->callee);
+            if (name->name == "all" || name->name == "any") return named("bool");
+            if ((name->name == "sum" && !call->arguments.empty()) ||
+                ((name->name == "min" || name->name == "max") && call->arguments.size() == 1)) {
+                const auto source = type_hint(frame, call->arguments.front());
+                if ((source.name == "Array" || source.name == "Vec" || source.name == "Slice") && source.arguments.size() == 1)
+                    return source.arguments.front();
+            }
             if (scalar(name->name)) return named(name->name);
             if (name->name == "float") return named("f64");
             if (name->name == "str" || name->name == "chr") return named("str");
@@ -261,12 +283,12 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
     return named("");
 }
 
-Value Evaluator::eval(Frame& frame, AstExprId id, AstNamedType expected) {
+Value Evaluator::eval(Frame& frame, AstExprId id, AstNamedType expected, Read read) {
     const auto& expr = ast.expr(id);
     Depth depth(depth_, expr.span);
     charge(expr.span);
     const bool optional = expected.name == "Optional" && expected.arguments.size() == 1 && !expected.pointers;
-    auto value = evaluate(frame, expr, expr.constant_type.value_or(optional ? expected.arguments.front() : expected));
+    auto value = evaluate(frame, expr, expr.constant_type.value_or(optional ? expected.arguments.front() : expected), read);
     if (optional && value.type.name != "Optional") {
         validate_value_type(frame, expected);
         if (value.type.name == "None") return {expected};
@@ -283,7 +305,7 @@ Value Evaluator::eval(Frame& frame, AstExprId id, AstNamedType expected) {
     return value;
 }
 
-Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType& expected) {
+Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType& expected, Read access) {
     const auto span = expr.span;
     const auto& node = expr.kind;
     auto wrap = [&](Scalar s) { return scalar_value(std::move(s), span); };
@@ -385,14 +407,20 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
         return value;
     }
     if (const auto* read = std::get_if<AstIndexExpr>(&node)) {
-        auto value = eval(frame, read->object);
+        auto value = eval(frame, read->object, {"auto", span}, Read::Projection);
         if (value.type.name == "str") return text_index(frame, value, read->index, span);
-        return std::move(value.fields.at(index(frame, value, read->index)));
+        const auto slot = index(frame, value, read->index);
+        if (invalid_vectors_.contains(value.bits)) fail(span, "Vec modified during indexing");
+        auto item = std::move(value.fields.at(slot));
+        // A row used as a value is detached. A deeper index, view or loop
+        // borrows the same outer storage through the entire path.
+        if (item.type.name == "Vec") item.bits = access == Read::Projection ? value.bits : 0;
+        return item;
     }
     if (const auto* slice = std::get_if<AstSliceExpr>(&node)) {
-        auto value = eval(frame, slice->object);
+        auto value = eval(frame, slice->object, {"auto", span}, Read::Projection);
         if (value.type.name == "Vec" || value.type.name == "Slice") return vector_slice(frame, std::move(value), *slice, span);
-        if (value.type.name != "str") fail(span, "slicing requires str, Vec[str] or Slice[str]");
+        if (value.type.name != "str") fail(span, "slicing requires str, Vec or Slice");
         return text_slice(frame, value, *slice, span);
     }
     if (const auto* read = std::get_if<AstMemberExpr>(&node)) {
@@ -413,8 +441,13 @@ void Evaluator::validate_value_type(Frame& frame, const AstNamedType& type) {
         (void)layout(frame, type);
         return;
     }
-    if ((type.name == "Vec" || type.name == "Slice") && type.arguments.size() == 1 &&
-        GenericContext::spelling(type.arguments.front()) == "str") return;
+    if (type.name == "Vec" || type.name == "Slice") {
+        if (type.arguments.size() != 1) fail(type.span, type.name + " requires exactly one element type");
+        // Resolve the entire container in Semantic, including empty vectors
+        // used only in a comptime block. This shares the runtime element rules.
+        ast.comptime_values.try_emplace(GenericContext::spelling(type), type);
+        return;
+    }
     const auto* sum = enumeration(type.name);
     if ((sum && sum->generics.size() == type.arguments.size()) || (type.name == "Optional" && type.arguments.size() == 1)) {
         ast.comptime_values.try_emplace(GenericContext::spelling(type), type);
@@ -563,7 +596,8 @@ void Evaluator::declare(Frame& frame, const AstVariableStmt& var, Span span) {
     if (lookup(frame, var.name)) fail(span, "duplicate binding " + var.name);
     auto value = eval(frame, var.initializer, resolve(frame, var.type));
     if (value.type.name.empty()) fail(span, "a binding requires a value");
-    frame.locals.emplace(var.name, Binding{std::move(value), var.comptime});
+    const bool alias = frame.aliases_vector(value);
+    frame.locals.emplace(var.name, Binding{.value = std::move(value), .frozen = var.comptime, .vector_alias = alias});
 }
 
 Value& Place::get() const {
@@ -591,6 +625,8 @@ std::optional<Place> Evaluator::destination(Frame& frame, AstExprId id, bool all
         auto place = destination(frame, member->object, allow_index);
         if (place) place->fields.push_back(field(place->get(), member->name, expr.span));
         return place;
+    } else if (allow_index && std::holds_alternative<AstSliceExpr>(expr.kind)) {
+        fail(expr.span, "Slice is read-only");
     } else if (auto* target = std::get_if<AstIndexExpr>(&expr.kind); target && allow_index) {
         auto place = destination(frame, target->object, true);
         if (!place) return {};
@@ -610,8 +646,11 @@ void Evaluator::assign(Frame& frame, const Place& place, Value value, Span span)
     for (auto& active : frame.receivers)
         if (place.overlaps(active)) active.conflict = true;
     place.root->written = true;
-    if (place.fields.empty()) place.root->narrowed = false;
-    else if (place.root->value.type.name == "Vec") mutate_vector(frame, place.root->value, span);
+    if (place.fields.empty()) {
+        place.root->narrowed = false;
+        if (value.type.name == "Vec" && value.bits != place.root->value.bits)
+            place.root->vector_alias = frame.aliases_vector(value);
+    } else if (place.root->value.type.name == "Vec") mutate_vector(frame, *place.root, span);
     place.get() = std::move(value);
 }
 
@@ -655,11 +694,12 @@ Flow Evaluator::loop(Frame& frame, const AstForStmt& stmt, Span span) {
                 types.integer_width(id), types.integer_signed(id), &current.bits)) break;
         }
     } else {
-        auto sequence = eval(frame, stmt.iterable);
+        auto sequence = eval(frame, stmt.iterable, {"auto", span}, Read::Projection);
         if (sequence.type.name != "Array" && sequence.type.name != "Vec" && sequence.type.name != "Slice")
             fail(span, "for requires range, Array, Vec or Slice");
         const bool borrowed = sequence.type.name != "Array" && frame.borrowed_vectors.insert(sequence.bits).second;
         for (auto& item : sequence.fields) {
+            if (item.type.name == "Vec") item.bits = next_vector_++;
             flow = iteration(std::move(item));
             if (flow.exit == Exit::Break || flow.exit == Exit::Return) break;
         }
