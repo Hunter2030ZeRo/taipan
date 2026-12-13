@@ -49,7 +49,14 @@ void Semantic::buffer_access() {
             for (const auto id : statements) {
                 const auto& kind = ast_.stmt(id).kind;
                 if (const auto* region = std::get_if<AstUnsafeStmt>(&kind)) body(region->body);
-                else if (const auto* store = std::get_if<AstPointerAssignStmt>(&kind)) { expression(store->pointer); expression(store->value); }
+                else if (const auto* store = std::get_if<AstPointerAssignStmt>(&kind)) {
+                    expression(store->pointer);
+                    expression(store->value);
+                    if (model_.types.is_box(model_.expressions.at(store->pointer).type))
+                        if (const auto place = field_place(store->pointer))
+                            for (auto& parameter : function.parameters)
+                                if (parameter.symbol == place->root) parameter.access = AccessMode::InOut;
+                }
                 else if (const auto* local = std::get_if<AstVariableStmt>(&kind)) expression(local->initializer);
                 else if (const auto* assign = std::get_if<AstAssignStmt>(&kind)) expression(assign->value);
                 else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&kind)) {

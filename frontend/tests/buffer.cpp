@@ -46,9 +46,9 @@ int main() {
 def forward(b: Box[i32]) -> None:
     change(b)
 def change(b: Box[i32]) -> None:
-    b.set(7)
+    *b = 7
 def observe(b: Box[i32]) -> i32:
-    return b.get()
+    return *b
 def make() -> Box[i32]:
     return Box[i32](42)
 def main() -> None:
@@ -56,7 +56,7 @@ def main() -> None:
     before: i32 = observe(b)
     forward(b)
     print(before)
-    print(b.get())
+    print(*b)
 )");
         const auto& types = boxes.semantics.types;
         const auto box = boxes.semantics.functions[0].parameters[0].type;
@@ -71,28 +71,33 @@ def main() -> None:
 from alloc import Box as Cell
 struct Box[T]:
     value: T
+    def get(self) -> T:
+        return self.value
+    def set(self, value: T) -> None:
+        self.value = value
 struct Wrapper:
     data: heap.Box[Point]
 struct Point:
     x: i32
     y: i32
 def read[T](b: Cell[T]) -> T:
-    return b.get()
+    return *b
 def main() -> None:
     point: Cell[Point] = heap.Box[Point](Point(1, 2))
-    point.set(Point(3, 4))
+    *point = Point(3, 4)
     current: Point = read(point)
     a: auto = Cell[Array[i32, 2]]([1, 2])
-    a.set([3, 4])
+    *a = [3, 4]
     user: Box[i32] = Box[i32](current.x)
+    user.set((*point).y)
+    print(user.get())
 )");
         const std::string imported = "from alloc import Box\n";
         reject(imported + "def __taipan_alloc_x() -> None:\n    return\ndef f() -> Box[i32]:\n    return Box[i32](1)\n", "runtime symbol conflicts");
         const auto body = imported + "def f() -> None:\n    b: auto = Box[i32](42)\n    ";
-        reject(body + "b.set(True)\n", "expected i32");
-        reject(body + "b.set(value=7)\n", "positional arguments");
-        reject(body + "b.set()\n", "argument count");
-        reject(body + "b.get(1)\n", "argument count");
+        reject(body + "*b = True\n", "expected i32");
+        reject(body + "b.set(7)\n", "unknown Box method");
+        reject(body + "b.get()\n", "unknown Box method");
         reject(body + "b.read(0)\n", "unknown Box method");
         reject(body + "print(len(b))\n", "len requires");
         reject(body + "x: auto = Box(7)\n", "exactly one element type");

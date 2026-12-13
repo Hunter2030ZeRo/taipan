@@ -74,6 +74,7 @@ and byte swapping. These operations work without the hosted runtime.
 [Low-level memory](docs/specification.md#core-alloc) uses `core.mem` for target
 layout and `core.ptr` for typed pointer operations. The hosted `alloc` module
 offers an automatically released `Box[T]` and an unsafe raw allocator.
+Use `*box` to read the value and `*box = value` to update it safely.
 See [allocation.tp](examples/allocation.tp).
 The [hosted modules](docs/specification.md#hosted) cover standard streams (`std.io`),
 UTF-8 files (`std.fs`), lexical POSIX paths (`std.path`), pseudorandom numbers

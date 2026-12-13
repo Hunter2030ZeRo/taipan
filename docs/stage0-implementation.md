@@ -123,12 +123,13 @@ local-address returns and escapes through external indirect stores/calls. Borrow
 pointer returns propagate input origins. It does not prove arbitrary external raw
 addresses valid; that remains the unsafe caller's responsibility.
 
-Pointer operations and pointer-bearing calls require unsafe. Addressable storage is
+Raw pointer operations and calls exposing raw pointers require unsafe. Addressable storage is
 currently limited to concrete value types, with stable function-local storage.
 [`core.ptr`, `core.mem` and `alloc`](specification.md#core-alloc) add typed nulls,
 element offsets, pointer comparisons, target layout queries, memory moves and
 byte fills. The hosted allocator provides automatic `Box[T]` cleanup and
-unsafe manual allocation. Managed resource addresses, pointer aggregates,
+unsafe manual allocation. `*box` and `*box = value` are safe managed accesses.
+The same operators on `T*` retain raw load and store semantics. Managed resource addresses, pointer aggregates,
 integer-address conversions and function pointers remain unsupported. User FFI now
 has an initial unsafe C/C++ path described in [interop.md](interop.md). `&*p` and indirect
 field assignments remain unsupported. Formatting preserves `i32**`, `&x` and `*p`.

@@ -1,6 +1,7 @@
 #include "taipan/semantic/generic.hpp"
 #include "taipan/semantic/symbols.hpp"
 #include "taipan/support/diagnostic.hpp"
+#include "alloc.hpp"
 #include "result.hpp"
 #include <set>
 
@@ -435,6 +436,7 @@ void GenericContext::validate_contracts() const {
                 if (symbolic_types.contains(pointer)) {
                     auto type = symbolic_types.at(pointer);
                     if (type.pointers) { --type.pointers; return token(type); }
+                    if (type.name == alloc::box.symbol && type.arguments.size() == 1) return token(type.arguments.front());
                 }
             } else if (const auto* index = std::get_if<AstIndexExpr>(&value.kind)) {
                 const auto owner = expression(index->object);

@@ -123,7 +123,7 @@ native allocation or zero-copy code generation.
 
 The [allocation example](../examples/allocation.tp) uses two independent lifetimes.
 A `Box[T]` is a managed storage leaf. Its constructor creates a fresh identity,
-`get` reads the payload by value and `set` requests exclusive access. An alias
+`*box` reads the payload by value and `*box = value` requests exclusive access. An alias
 marker preserves read-only Box bindings through aggregate projections and
 borrowed returns. The existing physical release planner chooses direct, skipped
 or guarded cleanup. The Box payload is plain data and needs no recursive drop.

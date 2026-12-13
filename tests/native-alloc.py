@@ -53,16 +53,18 @@ def identity(b: Box[i32]) -> Box[i32]:
     return b
 
 def change(b: Box[i32]) -> None:
-    b.set(8)
+    *b = 8
 
 """
     for body, message in (
-        ("a.set(1)\n    print(b.get())", "live read reference"),
-        ("change(a)\n    print(b.get())", "live read reference"),
-        ("b.set(1)", "read-only"),
-        ("identity(b).set(1)", "read-only"),
-        ("c: auto = identity(b)\n    c.set(1)", "read-only"),
+        ("*a = 1\n    print(*b)", "live read reference"),
+        ("change(a)\n    print(*b)", "live read reference"),
+        ("*b = 1", "read-only"),
+        ("*identity(b) = 1", "read-only"),
+        ("c: auto = identity(b)\n    *c = 1", "read-only"),
         ("change(identity(b))", "read-only"),
+        ("a.get()", "unknown Box method"),
+        ("a.set(1)", "unknown Box method"),
         ("p: auto = allocate[i32]()", "requires unsafe"),
         ("deallocate(1)", "requires unsafe"),
         ("unsafe:\n        deallocate(a)", "pointer to plain data"),
@@ -93,7 +95,7 @@ def change(b: Box[i32]) -> None:
 def create() -> Array[Cell, 1]:
     return [Cell(Box[i32](42))]
 def main() -> None:
-    print(create()[0].value.get())
+    print(*create()[0].value)
 """, """struct Holder:
     cells: Array[Cell, 2]
 struct Cell:

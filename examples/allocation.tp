@@ -3,14 +3,14 @@ from core import mem, ptr
 
 def main() -> None:
     box: Box[i32] = Box[i32](42)
-    saved: i32 = box.get()
-    box.set(7)
+    saved: i32 = *box
+    *box = 7
     print(saved)
-    print(box.get())
+    print(*box)
 
     unsafe:
         data: i32* = allocate[i32](2)
-        *data = box.get()
+        *data = *box
         next: i32* = ptr.offset(data, 1)
         mem.copy(next, data, 1)
         print(*next)

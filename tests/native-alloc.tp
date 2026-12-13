@@ -15,17 +15,21 @@ struct Holder:
 
 struct Box[T]:
     value: T
+    def get(self) -> T:
+        return self.value
+    def set(self, value: T) -> None:
+        self.value = value
 
 def make[T](value: T) -> Cell[T]:
     return Cell[T](value)
 
 @no_alloc
 def read[T](cell: Cell[T]) -> T:
-    return cell.get()
+    return *cell
 
 @no_alloc
 def update(cell: Cell[i32], value: i32) -> None:
-    cell.set(value)
+    *cell = value
 
 def choose(cell: Cell[i32], keep: bool) -> Cell[i32]:
     if keep:
@@ -37,38 +41,41 @@ def release(p: i32*) -> None:
         heap.deallocate(p)
 
 def observe(cell: Cell[i32]) -> i32:
-    return cell.get()
+    return *cell
 
 def main() -> None:
-    local: Box[i32] = Box[i32](55)
-    cell: heap.Box[i32] = make[i32](local.value)
+    local: Box[i32] = Box[i32](54)
+    local.set(55)
+    cell: heap.Box[i32] = make[i32](local.get())
     pool: auto = Executor(mode="pool", workers=2)
     task: auto = Task(observe, cell, executor=pool)
     assert(task.join() == 55)
     saved: auto = cell
     cell = Cell[i32](1)
     update(cell, 7)
-    assert(read(saved) == 55 and cell.get() == 7)
-    assert(choose(cell, True).get() == 7)
-    assert(choose(cell, False).get() == 19)
+    assert(read(saved) == 55 and *cell == 7)
+    assert(*choose(cell, True) == 7)
+    assert(*choose(cell, False) == 19)
     holder: Holder = Holder(Cell[i32](12))
-    assert(holder.cell.get() == 12)
+    assert(*holder.cell == 12)
+    *holder.cell = *holder.cell + 1
+    assert(*holder.cell == 13)
     pair: auto = Cell[Pair](Pair(1, 2))
-    pair.set(Pair(3, 4))
-    assert(pair.get().y == 4)
+    *pair = Pair(3, 4)
+    assert((*pair).y == 4)
     nums: auto = Cell[Array[u8, 2]]([4, 5])
-    nums.set([7, 8])
-    assert(nums.get()[0] == 7)
+    *nums = [7, 8]
+    assert((*nums)[0] == 7)
     flag: auto = Cell[bool](False)
-    flag.set(True)
-    assert(flag.get())
+    *flag = True
+    assert(*flag)
     for i in range(100):
         cell = Cell[i32](i32(i))
         if i == 15:
             continue
         if i == 72:
             break
-    assert(cell.get() == 72)
+    assert(*cell == 72)
     unsafe:
         p: auto = heap.allocate[i32](usize(4))
         assert(*p == 0)
@@ -86,7 +93,7 @@ def main() -> None:
         assert(*ptr.offset(bytes, 3) == 23)
         heap.deallocate(bytes)
         dummy: auto = heap.allocate[Pair]()
-        *dummy = pair.get()
+        *dummy = *pair
         assert((*dummy).x == 3)
         heap.deallocate(dummy)
     print("ok")

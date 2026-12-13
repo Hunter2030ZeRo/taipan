@@ -1187,7 +1187,7 @@ def main() -> None:
     print(saved)  # 10
 ```
 
-주소 취득·역참조·역참조 대입은 unsafe 안에서만 허용한다. 포인터 매개변수 또는
+원시 포인터의 주소 취득·역참조·역참조 대입은 `unsafe:` 안에서만 허용한다. 포인터 매개변수 또는
 포인터 반환을 노출하는 함수 호출도 초기 구현에서는 unsafe를 요구한다. 포인터 값을
 전달·저장하는 동작 자체는 역참조와 구별한다. unsafe 블록의 지역 binding은 밖으로
 노출되지 않는다. 블록 내부 재대입은 기존 외부 binding에 적용된다.
@@ -1220,16 +1220,17 @@ from alloc import Box
 
 def main() -> None:
     box: Box[i32] = Box[i32](42)
-    previous: i32 = box.get()
-    box.set(7)
-    print(previous)   # 42
-    print(box.get())  # 7
+    previous: i32 = *box
+    *box = 7
+    print(previous)  # 42
+    print(*box)      # 7
 ```
 
-`Box[T](value)`는 힙에 값 하나를 소유한다. `.get()`은 그 시점의 T 값을 반환하고
-`.set(value)`는 같은 저장소에 쓴다. 두 메서드에는 할당이 없다.
+`Box[T](value)`는 힙에 값 하나를 소유한다. `*box`로 그 시점의 T 값을 읽고
+`*box = value`로 같은 저장소에 쓴다. 두 연산은 `unsafe:`나 추가 할당 없이 사용할 수 있다.
+구조체의 필드를 읽을 때는 `(*box).field`로 쓴다.
 `other: auto = box`는 같은 저장소에 대한 읽기 전용 바인딩이다. 이후 `other`가 읽힐 동안
-`box.set(...)`은 거부한다. `box = Box[i32](7)`처럼 새 객체를 대입하면
+`*box = ...`는 거부한다. `box = Box[i32](7)`처럼 새 객체를 대입하면
 `other`는 기존 객체를 계속 읽을 수 있다. 컴파일러가 반환·재대입·스코프 종료에 맞춰
 정리하며, 사용자가 직접 해제하거나 참조 횟수를 관리하지 않는다.
 

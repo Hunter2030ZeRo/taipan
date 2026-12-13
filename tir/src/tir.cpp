@@ -257,7 +257,11 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         const auto& target = semantics.addresses.at(id);
         kind = TirAddress{places.at(target.root), target.fields};
       } else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&expr.kind)) {
-        kind = TirLoad{expression(pointer->operand)};
+        const auto operand = expression(pointer->operand);
+        if (tir.types.is_box(function.values.at(operand.value).type))
+          kind = TirBuiltinCall{BuiltinId::BoxGet, {operand}};
+        else
+          kind = TirLoad{operand};
       } else if (const auto* propagation = std::get_if<AstPropagateExpr>(&expr.kind)) {
         const auto input = expression(propagation->operand);
         const auto tag = emit_value(TirTag{input}, tir.types.u32(), expr.span);
@@ -499,7 +503,10 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
         } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
           const auto pointer = expression(store->pointer);
           const auto value = expression(store->value);
-          function.blocks.at(current->value).instructions.push_back(TirStore{pointer, value, stmt.span});
+          if (tir.types.is_box(function.values.at(pointer.value).type))
+            emit_value(TirBuiltinCall{BuiltinId::BoxSet, {pointer, value}}, tir.types.void_type(), stmt.span);
+          else
+            function.blocks.at(current->value).instructions.push_back(TirStore{pointer, value, stmt.span});
         } else if (const auto *variable = std::get_if<AstVariableStmt>(&stmt.kind)) {
           const auto &local = semantics.variables.at(id);
           const auto value = expression(variable->initializer);

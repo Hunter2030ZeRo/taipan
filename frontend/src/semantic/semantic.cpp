@@ -256,7 +256,8 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
   }
   if (const auto* pointer = std::get_if<AstDereferenceExpr>(&expr.kind)) {
     const auto type = known_type(pointer->operand);
-    if (type && model_.types.get(*type).kind == TypeKind::Pointer) return model_.types.get(*type).parameters.front();
+    if (type && (model_.types.is_box(*type) || model_.types.get(*type).kind == TypeKind::Pointer))
+      return model_.types.get(*type).parameters.front();
   }
   if (std::holds_alternative<AstNoneExpr>(expr.kind)) return model_.types.none();
   if (std::holds_alternative<AstIsNoneExpr>(expr.kind)) return model_.types.boolean();
@@ -309,10 +310,6 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
         return model_.types.get(*owner).result;
       if (owner == model_.types.string() || owner == model_.types.string_literal()) {
         if (const auto method = string_method(member->name, model_.types)) return method->result;
-      }
-      if (owner && model_.types.is_box(*owner)) {
-        if (member->name == "get") return model_.types.get(*owner).parameters.front();
-        if (member->name == "set") return model_.types.void_type();
       }
       if (owner && model_.types.is_vec(*owner)) {
         if (member->name == "append") return model_.types.void_type();
@@ -403,9 +400,12 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     model_.addresses.emplace(id, *place);
     type = model_.types.pointer_type(target);
   } else if (const auto* pointer = std::get_if<AstDereferenceExpr>(&expr.kind)) {
-    if (!unsafe_depth_) throw DiagnosticError(DiagnosticKind::Semantic, "dereference requires unsafe", expr.span);
-    const auto source = expression(pointer->operand, known_type(pointer->operand).value_or(literal_context(pointer->operand)));
-    if (model_.types.get(source).kind != TypeKind::Pointer) throw DiagnosticError(DiagnosticKind::Semantic, "dereference requires a pointer", expr.span);
+    const auto known = known_type(pointer->operand);
+    if (!unsafe_depth_ && (!known || !model_.types.is_box(*known)))
+      throw DiagnosticError(DiagnosticKind::Semantic, "raw pointer dereference requires unsafe", expr.span);
+    const auto source = expression(pointer->operand, known.value_or(literal_context(pointer->operand)));
+    if (!model_.types.is_box(source) && model_.types.get(source).kind != TypeKind::Pointer)
+      throw DiagnosticError(DiagnosticKind::Semantic, "dereference requires a pointer or Box", expr.span);
     type = model_.types.get(source).parameters.front();
     if (model_.types.get(type).kind == TypeKind::Opaque)
       throw DiagnosticError(DiagnosticKind::Semantic, "opaque foreign type cannot be dereferenced", expr.span);
@@ -686,18 +686,10 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         BuiltinId builtin;
         std::vector<TypeId> parameters{*owner};
         const bool vec = model_.types.is_vec(*owner);
-        const bool box = model_.types.is_box(*owner);
-        if (box) {
-          const auto element = model_.types.get(*owner).parameters.front();
-          if (member->name == "get") {
-            builtin = BuiltinId::BoxGet;
-            type = element;
-          } else if (member->name == "set") {
-            builtin = BuiltinId::BoxSet;
-            parameters.push_back(element);
-            type = model_.types.void_type();
-          } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Box method: " + member->name, expr.span);
-        } else if (vec) {
+        if (model_.types.is_box(*owner))
+          throw DiagnosticError(DiagnosticKind::Semantic, "unknown Box method: " + member->name
+              + "; use *box to read or *box = value to write", expr.span);
+        if (vec) {
           const auto element = model_.types.get(*owner).parameters.front();
           if (member->name == "append") {
             builtin = BuiltinId::VecAppend;
@@ -714,7 +706,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         } else if (member->name == "length") {
           builtin = BuiltinId::BufferLength; type = model_.types.i64();
         } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Buffer method: " + member->name, expr.span);
-        const std::string storage = box ? "Box" : vec ? "Vec" : "Buffer";
+        const std::string storage = vec ? "Vec" : "Buffer";
         if (call.arguments.size() + 1 != parameters.size())
           throw DiagnosticError(DiagnosticKind::Semantic, "incorrect " + storage + " method argument count", expr.span);
         for (const auto& name : call.argument_names)
@@ -1007,13 +999,18 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
       locals_ = outer;
       narrowed_.clear();
     } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
-      if (!unsafe_depth_) throw DiagnosticError(DiagnosticKind::Semantic, "pointer store requires unsafe", stmt.span);
       const auto pointer_type = expression(store->pointer, known_type(store->pointer));
-      if (model_.types.get(pointer_type).kind != TypeKind::Pointer) throw DiagnosticError(DiagnosticKind::Semantic, "pointer store requires a pointer", stmt.span);
+      const bool raw = model_.types.get(pointer_type).kind == TypeKind::Pointer;
+      if (!raw && !model_.types.is_box(pointer_type))
+        throw DiagnosticError(DiagnosticKind::Semantic, "pointer store requires a pointer or Box", stmt.span);
+      if (raw && !unsafe_depth_)
+        throw DiagnosticError(DiagnosticKind::Semantic, "pointer store requires unsafe", stmt.span);
       expression(store->value, model_.types.get(pointer_type).parameters.front());
-      // A raw write can invalidate a previous proof about an addressed value.
-      narrowed_.clear();
-      constant_initializers_.clear();
+      if (raw) {
+        // A raw write can invalidate a previous proof about an addressed value.
+        narrowed_.clear();
+        constant_initializers_.clear();
+      }
     } else if (const auto *variable = std::get_if<AstVariableStmt>(&stmt.kind)) {
       check_import_alias(variable->name, stmt.span);
       if (locals_.contains(variable->name)) {
