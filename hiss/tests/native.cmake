@@ -231,3 +231,36 @@ execute_process(COMMAND "${HISS}" check --compiler "${COMPILER}" WORKING_DIRECTO
 if(NOT status EQUAL 1 OR NOT errors MATCHES "number.tp:2:12: error" OR NOT errors MATCHES "return missing" OR NOT errors MATCHES "help:")
     message(FATAL_ERROR "imported diagnostic: ${status}: ${errors}")
 endif()
+
+# Start from the generated project, including its actual profile and @test.
+set(starter "${WORK}/new project")
+file(REMOVE_RECURSE "${starter}")
+execute_process(COMMAND "${HISS}" new "${starter}" --name hello
+    RESULT_VARIABLE status ERROR_VARIABLE errors TIMEOUT 10)
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "hiss new: ${status}: ${errors}")
+endif()
+execute_process(COMMAND "${HISS}" run --profile release --compiler "${COMPILER}"
+    WORKING_DIRECTORY "${starter}" RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 30)
+if(NOT status EQUAL 0 OR NOT printed STREQUAL "Hello, world!\n" OR NOT EXISTS "${starter}/build/release/hello")
+    message(FATAL_ERROR "running new project: ${status}: ${printed}: ${errors}")
+endif()
+execute_process(COMMAND "${HISS}" test --compiler "${COMPILER}" --tools "${TOOLS}"
+    WORKING_DIRECTORY "${starter}" RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 30)
+if(NOT status EQUAL 0 OR NOT printed MATCHES "1 passed; 0 failed")
+    message(FATAL_ERROR "testing new project: ${status}: ${printed}: ${errors}")
+endif()
+set(existing "${WORK}/existing")
+file(REMOVE_RECURSE "${existing}")
+file(MAKE_DIRECTORY "${existing}")
+file(WRITE "${existing}/main.tp" "def main() -> None:\n    print(42)\n")
+execute_process(COMMAND "${HISS}" init WORKING_DIRECTORY "${existing}"
+    RESULT_VARIABLE status ERROR_VARIABLE errors TIMEOUT 10)
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "hiss init: ${status}: ${errors}")
+endif()
+execute_process(COMMAND "${HISS}" run --compiler "${COMPILER}" WORKING_DIRECTORY "${existing}"
+    RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 30)
+if(NOT status EQUAL 0 OR NOT printed STREQUAL "42\n")
+    message(FATAL_ERROR "running initialized project: ${status}: ${printed}: ${errors}")
+endif()

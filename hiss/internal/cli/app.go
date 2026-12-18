@@ -19,7 +19,13 @@ import (
 	"time"
 )
 
-const help = `usage: hiss <build|run|check|explain|test|fmt|lint|config> [options] [source.tp ...]
+const help = `usage: hiss new PATH [--name NAME]
+       hiss init [PATH] [--name NAME] [--entry FILE]
+       hiss <build|run|check|explain|test|fmt|lint|config> [options] [source.tp ...]
+
+  new                      create a runnable project in a new directory
+  init                     initialize an existing directory (default: current)
+
 With no sources, look for Hiss.toml here or in a parent directory.
 Directories expand to .tp files for build, check, explain, test, fmt and lint.
   config                   show resolved project settings as JSON
@@ -510,6 +516,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if len(args) == 1 && args[0] == "--version" {
 		fmt.Fprintln(stdout, "hiss 0.1.0")
 		return 0
+	}
+	if len(args) > 0 && (args[0] == "new" || args[0] == "init") {
+		return createProject(args, stdout, stderr)
 	}
 	o, err := parse(args)
 	if err != nil {

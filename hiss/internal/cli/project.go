@@ -44,7 +44,13 @@ type projectFile struct {
 	}
 }
 
+const defaultEntry = "src/main.tp"
+
 var simpleName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+
+func validProjectName(name string) bool {
+	return simpleName.MatchString(name) && !strings.HasSuffix(name, ".tp")
+}
 
 func validateRules(rules []string) error {
 	for _, code := range rules {
@@ -84,7 +90,7 @@ func findManifest() (string, error) {
 			return "", err
 		}
 		if filepath.Dir(dir) == dir {
-			return "", errors.New("no Hiss.toml found; specify a source file or --manifest-path FILE")
+			return "", errors.New("no Hiss.toml found. Run 'hiss init', specify a source file or use --manifest-path FILE")
 		}
 		dir = filepath.Dir(dir)
 	}
@@ -187,7 +193,7 @@ func (o *options) applyProject(m projectFile) error {
 
 	entry := m.Project.Entry
 	if entry == "" {
-		entry = "src/main.tp"
+		entry = defaultEntry
 	}
 	if !filepath.IsLocal(entry) || filepath.Ext(entry) != ".tp" {
 		return errors.New("project.entry must be a project-relative .tp file")
@@ -196,7 +202,7 @@ func (o *options) applyProject(m projectFile) error {
 	if name == "" {
 		name = strings.TrimSuffix(filepath.Base(entry), ".tp")
 	}
-	if !simpleName.MatchString(name) || strings.HasSuffix(name, ".tp") {
+	if !validProjectName(name) {
 		return fmt.Errorf("invalid project name %q", name)
 	}
 	roots := m.Project.Sources

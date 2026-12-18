@@ -1758,8 +1758,13 @@ freestanding 프로그램에 hosted task 실행기를 필수로 요구하지 않
 ## 19.1 Hiss와 taipanc
 
 **구현** · `taipanc`는 단일 진입 소스의 모듈을 해석하고 검사·코드 생성·링크를 수행한다.
-`hiss`는 Go로 작성한 툴체인으로 `build`, `run`, `check`, `explain`, `test`, `fmt`, `lint`, `config`를 제공한다.
-입력을 생략하면 가장 가까운 [Hiss.toml](../hiss/README.md)에서 진입점과 소스 경로를 읽는다.
+`hiss`는 Go로 작성한 툴체인이다. `hiss new 경로`로 새 프로젝트를 만들고,
+`hiss init [경로]`로 기존 디렉터리를 초기화한다. 경로를 생략한 `init`은 현재 디렉터리를 사용한다.
+생성할 때 `--name`으로 프로젝트 이름을 지정할 수 있다. `init`은 기존 `src/main.tp` 또는
+`main.tp`를 재사용하며 `--entry 파일.tp`로 다른 진입점을 지정할 수도 있다.
+새 소스가 필요한 경우에만 `src/main.tp`에 실행 예제와 테스트 하나를 생성한다.
+`build`, `run`, `check`, `explain`, `test`, `fmt`, `lint`에서 소스를 생략하면
+가장 가까운 [Hiss.toml](../hiss/README.md)에서 진입점과 소스 경로를 읽는다.
 빌드 설정은 명령행 옵션, 선택한 프로필, 프로젝트 기본값 순으로 우선한다.
 `hiss config`로 선택한 설정과 출력 경로를 확인한다.
 `hiss explain`과 `taipanc --explain-memory`로 메모리 계획과 작업 합류 지점을 확인할 수 있다.

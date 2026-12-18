@@ -4,6 +4,50 @@ Hiss는 Go로 작성한 Taipan 개발 도구다. 파일이나 디렉터리를 �
 `Hiss.toml`로 프로젝트를 정의한다. 소스 모듈은 컴파일러가 해석한다.
 패키지 설치 기능은 아직 없다.
 
+## 프로젝트 시작
+
+`hiss new`는 새 디렉터리에 실행 예제와 테스트가 포함된 프로젝트를 만든다.
+아래 예시는 Hiss가 `PATH`에 있는 환경을 기준으로 한다.
+
+```sh
+hiss new hello
+cd hello
+hiss run
+hiss test
+hiss build --profile release
+```
+
+`hiss run`은 `Hello, world!`를 출력하고 `hiss test`는 예제의 `@test` 함수 하나를 실행한다.
+
+```text
+hello/
+├── Hiss.toml
+├── .gitignore
+└── src/
+    └── main.tp
+```
+
+`Hiss.toml`에 이름과 진입점, ThinLTO를 켠 `release` 프로필을 기록한다.
+기본 `dev` 빌드는 `build/dev/hello`, `release` 빌드는 `build/release/hello`에 생긴다.
+디렉터리 이름을 프로젝트 이름으로 사용한다. 경로에 공백이 있거나 다른 이름을 원하면
+`hiss new "my app" --name demo`처럼 지정한다.
+
+### 기존 소스 가져오기
+
+`hiss init`은 현재 디렉터리, `hiss init 경로`는 지정한 기존 디렉터리에서 실행한다.
+상위 프로젝트 안에서도 선택한 디렉터리에 별도의 설정을 만든다.
+
+- `src/main.tp`와 `main.tp` 중 하나가 있으면 그 파일을 그대로 사용한다.
+- 두 파일이 모두 있으면 `hiss init --entry main.tp`처럼 선택한다.
+- 다른 파일을 사용하려면 처음부터 `hiss init my-app --entry app/start.tp`처럼
+  프로젝트 기준 상대 경로를 지정한다. 지정한 파일은 이미 존재해야 한다.
+- 기본 진입점이 없고 `--entry`도 생략하면 `src/main.tp`에 새 예제를 만든다.
+
+`new`는 이미 존재하는 디렉터리를 거부한다. `init`은 기존 `Hiss.toml`이나 소스를
+덮어쓰지 않는다. 두 명령 모두 `.gitignore`가 없을 때만 빌드·캐시·잠금 파일의 제외 규칙을 만든다.
+Git 저장소는 자동 생성하지 않는다. 생성 자체에는 컴파일러가 필요 없으며,
+기존 소스의 진입점과 타입은 `hiss check` 및 `hiss run`으로 확인할 수 있다.
+
 ## 프로젝트 설정
 
 `src/main.tp`가 있는 프로젝트는 빈 `Hiss.toml`로 시작할 수 있다.

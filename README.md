@@ -4,8 +4,9 @@ Reliable, efficient and performant softwares made easy.
 [Taipan language specification (한국어)](docs/specification.md) covers current
 syntax, safety rules, runnable examples and open design decisions.
 
-The Go toolchain provides `hiss build`, `run`, `check`, `explain`, `test`, `fmt`, `lint`
-and `config`. With a [Hiss.toml project](hiss/README.md), run `hiss config` to inspect
+Start a [Hiss project](hiss/README.md) with `hiss new hello`, or use `hiss init` in an
+existing directory. From the project directory, run `hiss run` or `hiss test`.
+The Go toolchain also provides `build`, `check`, `fmt` and `lint`. Run `hiss config` to inspect
 the selected profile or `hiss explain --summary` to inspect inferred memory decisions.
 
 Use `taipanc --list-targets` to see the targets built into this compiler.
