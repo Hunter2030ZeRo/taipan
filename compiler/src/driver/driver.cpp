@@ -237,7 +237,9 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
                                           : "heap allocations: 0\n");
     if (const auto& certificate = plan.functions[i].managed_identity) {
       for (const auto& loan : certificate->summary.lock_borrows) {
-        report << "  lock parameter " << loan.lock << " row";
+        report << "  lock parameter " << loan.lock;
+        for (auto field : loan.lock_path) report << '.' << field;
+        report << " row";
         for (auto field : loan.field) report << '.' << field;
         report << " borrows Slice from parameter " << loan.source;
         for (auto field : loan.path) report << '.' << field;

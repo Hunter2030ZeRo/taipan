@@ -40,15 +40,30 @@ struct LockBorrow {
     Path field;
     std::size_t source;
     Path path;
+    Path lock_path{};
     auto operator<=>(const LockBorrow&) const = default;
 };
+// The two parameter paths must denote distinct locks only when a
+// write can overlap the reader's unjoined task.
+struct LockConflict {
+    Location writer, reader;
+    auto operator<=>(const LockConflict&) const = default;
+};
 struct Summary {
+    std::set<LockConflict> lock_conflicts;
     std::set<LockBorrow> lock_borrows;
     std::map<Output, std::set<Dependency>> outputs;
     std::vector<Demand> accesses, writes;
     bool operator==(const Summary&) const = default;
 };
-struct State { std::vector<Data> values; std::vector<Owners> owners; bool operator==(const State&) const = default; };
+struct State {
+    std::vector<Data> values;
+    std::vector<Owners> owners;
+    // Relative row paths per lock identity, including previously evaluated
+    // operands that can be projected or returned after a call.
+    std::map<Origin, Data> lock_views;
+    bool operator==(const State&) const = default;
+};
 struct Flow { std::vector<State> incoming; std::vector<Data> values; std::vector<Owners> owners; };
 struct Live { std::vector<Demand> places, values; bool operator==(const Live&) const = default; };
 using Aliases = std::vector<std::set<std::size_t>>;

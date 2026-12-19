@@ -1,0 +1,107 @@
+from std.concurrent import Task, Executor
+from std.sync import Mutex, RwLock
+
+struct View:
+    data: Slice[i32]
+
+def save(lock: Mutex[Vec[View]], data: Slice[i32]) -> None:
+    with lock.lock() as rows:
+        rows.append(View(data[1:]))
+
+def get(lock: Mutex[Vec[View]]) -> i32:
+    with lock.lock() as rows:
+        return rows[0].data[0]
+
+struct Locks:
+    left: Mutex[Vec[View]]
+    right: Mutex[Vec[View]]
+
+struct State:
+    locks: Locks
+
+def put(obj: State, data: Slice[i32]) -> None:
+    with obj.locks.left.lock() as rows:
+        rows.append(View(data))
+
+def read(obj: State) -> i32:
+    return get(obj.locks.right)
+
+def via(obj: State, data: Slice[i32]) -> None:
+    alias: auto = obj.locks.left
+    save(alias, data)
+
+def dispatch(a: Mutex[Vec[View]], b: Mutex[Vec[View]], data: Slice[i32]) -> None:
+    e: auto = Executor(mode="thread")
+    j: auto = Task(get, b, executor=e)
+    save(a, data)
+    print(j.join())
+
+def writer(obj: State, data: Vec[View]) -> None:
+    via(obj, data[0].data)
+
+def chosen(obj: State) -> Mutex[Vec[View]]:
+    return obj.locks.left
+
+def group(a: State, b: State, data: Slice[i32]) -> None:
+    dispatch(a.locks.left, b.locks.right, data)
+
+def after_join(a: State, b: State, data: Slice[i32]) -> None:
+    e: auto = Executor(mode="thread")
+    t: auto = Task(read, b, executor=e)
+    print(t.join())
+    via(a, data)
+
+def shared(a: State, b: State, data: Slice[i32]) -> None:
+    put(a, data)
+    print(read(b))
+
+struct Shared:
+    views: RwLock[Vec[View]]
+
+def replace(obj: Shared, data: Slice[i32]) -> None:
+    alias: auto = obj.views
+    with alias.write() as rows:
+        rows = Vec[View]()
+        rows.append(View(data))
+        rows[0] = View(data[1:])
+
+def check_rw() -> None:
+    lock: auto = RwLock[Vec[View]](Vec[View]())
+    obj: auto = Shared(lock)
+    xs: Array[i32, 2] = [10, 81]
+    replace(obj, xs[:])
+    with lock.read() as views:
+        print(views[0].data[0])
+
+def main() -> None:
+    xs: auto = Vec[i32]()
+    xs.append(10)
+    xs.append(22)
+    ys: auto = Vec[i32]()
+    ys.append(9)
+    ys.append(77)
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    other: auto = Mutex[Vec[View]](Vec[View]())
+    save(other, ys[:])
+    obj: auto = State(Locks(lock, other))
+    alias: auto = obj.locks.left
+    e: auto = Executor(mode="pool", workers=2)
+    t: auto = Task(read, obj, executor=e)
+    put(obj, xs[:])
+    print(get(alias))
+    print(get(chosen(obj)))
+    print(t.join())
+    same: auto = State(Locks(other, other))
+    after_join(same, same, xs[:])
+    shared(same, same, xs[:])
+    group(obj, obj, xs[:])
+    xs.append(3)
+    new: auto = Mutex[Vec[View]](Vec[View]())
+    dst: auto = State(Locks(new, other))
+    data: auto = Vec[View]()
+    data.append(View(ys[:]))
+    j: auto = Task(writer, dst, data, executor=e)
+    j.join()
+    print(get(new))
+    ys.append(4)
+    check_rw()

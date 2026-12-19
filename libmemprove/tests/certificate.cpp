@@ -206,6 +206,12 @@ def save(lock: Mutex[Vec[View]], data: Slice[i32]) -> None:
         rows.append(View(data))
 def relay(pair: Pair, lock: Mutex[Vec[View]]) -> None:
     save(lock, pair.b)
+struct Locks:
+    left: Mutex[Vec[View]]
+    right: Mutex[Vec[View]]
+def forward(locks: Locks, data: Slice[i32]) -> None:
+    alias: auto = locks.right
+    save(alias, data)
 )");
     const auto tir = lower_tir(front.ast, front.semantics);
     const auto plan = plan_memory(tir, analyze_memory(tir));
@@ -224,6 +230,15 @@ def relay(pair: Pair, lock: Mutex[Vec[View]]) -> None:
     reject({{1, {0}, 0, {0}}});
     reject({expected, {1, {1}, 0, {1}}});
     reject({expected, {1, {0}, 2, {1}}});
+    const auto& projected = *plan.functions.at(2).managed_identity;
+    const managed::LockBorrow right{0, {0}, 1, {}, {1}};
+    require(projected.summary.lock_borrows == std::set{right}, "missing projected lock path");
+    auto broken = plan;
+    auto changed = std::make_shared<managed::Certificate>(projected);
+    changed->summary.lock_borrows = {{0, {0}, 1, {}, {0}}};
+    changed->summary.writes[0].insert({0});
+    broken.functions[2].managed_identity = changed;
+    require(!verify_managed_identities(tir, broken), "redirected lock field accepted");
 }
 
 void check_protected_replacement() {

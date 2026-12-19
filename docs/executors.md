@@ -160,6 +160,14 @@ readers. A read guard still rejects mutation. Vectors holding only ordinary
 borrowed views keep shared reads. Access to the backings remains checked
 until join, independently of the lock.
 
+A Task can add a borrowed row to a locked vector through a record field
+or alias. The compiler records the possible new backing at submission.
+Joining ends the Task's access, while a later read of the stored view
+still requires its backing. A Task reading only `state.locks.right`
+can overlap a new view stored through `state.locks.left` when the two
+handles are distinct. If the handles may alias, join that Task first.
+See the [lock alias example](../tests/native-lock-aliases.tp).
+
 A lock can own a Buffer, Vec or Box. Move the resource into the lock before
 submitting tasks and pass the same lock to each worker. See [sync.tp](../examples/sync.tp)
 and [sync-managed.tp](../examples/sync-managed.tp).

@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
         ("native-nested-loans.tp", "43\n40\n5\n42\n5\n8\n15\n47\n12\n12\n12\n4\n4\n0\n"),
         ("native-guard-loans.tp", "42\n42\n2\n7\n40\n42\n42\n42\n40\n5\n9\n8\n8\n0\n"),
         ("native-lock-borrows.tp", "42\n34\n42\n12\n2\n2\n0\n"),
+        ("native-lock-aliases.tp", "10\n10\n77\n77\n77\n77\n77\n81\n"),
     ]:
         source.write_bytes((root / "tests" / fixture).read_bytes())
         if embedded:
@@ -46,6 +47,12 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
                     assert stats["ownership_hits"] and not stats["ownership_misses"] and stats["slice_hits"], stats
                 assert run(binary).stdout == expected
         run(compiler, source, "--emit-llvm", "-o", ir)
+        if fixture == "native-lock-aliases.tp":
+            report = json.loads(run(compiler, source, "--explain-memory=json").stdout)
+            loans = {f["name"]: f["lock_borrows"] for f in report["functions"]}
+            assert loans["via"] == loans["put"] == [{
+                "lock": 0, "lock_fields": [0, 0], "fields": [0], "parameter": 1, "parameter_fields": []}]
+            assert loans["writer"][0]["parameter_fields"] == [0]
         if fixture == "native-lock-borrows.tp":
             report = json.loads(run(compiler, source, "--explain-memory=json").stdout)
             loans = {f["name"]: f["lock_borrows"] for f in report["functions"]}
@@ -174,7 +181,26 @@ def get(lock: Mutex[Vec[View]]) -> i32:
     xs: auto = Vec[i32]()
     lock: auto = Mutex[Vec[View]](Vec[View]())
 """
+    aliases = (root / "tests/native-lock-aliases.tp").read_text()
     invalid = [
+        (aliases.replace("    print(get(alias))", "    xs.append(2)\n    print(get(alias))"), "live aggregate"),
+        (aliases.replace("    print(get(new))", "    ys.append(2)\n    print(get(new))"), "live aggregate"),
+        (aliases.replace("group(obj, obj, xs[:])", "group(same, same, xs[:])"), "live Task"),
+        (aliases.replace("State(Locks(lock, other))", "State(Locks(lock, lock))"), "live Task"),
+        (aliases.replace("    j.join()", "    ys.append(5)\n    j.join()"), "live Task"),
+        (aliases.replace("xs: Array[i32, 2] = [10, 81]", "xs: auto = Vec[i32]()")
+                .replace("    with lock.read()", "    xs.append(5)\n    with lock.read()"), "live aggregate"),
+        (aliases + """
+def escape(obj: State) -> None:
+    xs: Array[i32, 2] = [1, 2]
+    via(obj, xs[:])""", "caller-owned lock"),
+        (aliases + """
+def escape() -> State:
+    xs: Array[i32, 2] = [1, 2]
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    obj: auto = State(Locks(lock, lock))
+    save(chosen(obj), xs[:])
+    return obj""", "function-local"),
         (contract + """def bad(lock: Mutex[Vec[View]]) -> None:
     xs: Array[i32, 2] = [1, 2]
     relay(Pair(xs[:], xs[:]), lock)""", "caller-owned lock"),
@@ -185,6 +211,7 @@ def get(lock: Mutex[Vec[View]]) -> i32:
     return lock""", "function-local"),
         (local_lock + """    old: auto = lock
     save(lock, xs[:])
+    xs.append(2)
     print(get(old))""", "live aggregate"),
         (local_lock + """    for i in range(3):
         a: Array[i32, 2] = [1, 2]

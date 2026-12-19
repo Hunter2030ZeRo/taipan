@@ -336,6 +336,42 @@ def main() -> None:
     ownership(guarded.replace("View(a)", "View(a[:])"), b"16\n", 2, 1)
     rejected(guarded.replace("View(a)", "View(b)"), b"mutation conflicts")
 
+    # Only the order of join and store changes. The set of parameters
+    # read or written by each function is identical in both programs.
+    conflict = """from std.concurrent import Executor, Task
+from std.sync import Mutex
+
+struct View:
+    data: Slice[i32]
+
+struct State:
+    left: Mutex[Vec[View]]
+    right: Mutex[Vec[View]]
+
+def inspect(state: State) -> i64:
+    with state.right.lock() as rows:
+        return len(rows)
+
+def apply(state: State, data: Slice[i32]) -> None:
+    e: auto = Executor(mode="thread")
+    job: auto = Task(inspect, state, executor=e)
+    print(job.join())
+    with state.left.lock() as rows:
+        rows.append(View(data))
+
+def main() -> None:
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    xs: Array[i32, 1] = [7]
+    apply(State(lock, lock), xs[:])
+    with lock.lock() as rows:
+        print(rows[0].data[0])
+"""
+    ownership(conflict, b"0\n7\n", 0, 3)
+    ownership(conflict, b"0\n7\n", 3, 0)
+    delayed = conflict.replace("    print(job.join())\n", "").replace(
+        "rows.append(View(data))", "rows.append(View(data))\n    print(job.join())")
+    rejected(delayed, b"live Task")
+
     # The recursive component and its callers must invalidate together.
     recursive = """struct Packet:
     data: Buffer

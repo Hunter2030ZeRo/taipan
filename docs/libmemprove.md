@@ -384,12 +384,14 @@ Box, Mutex and RwLock can directly own these vectors at any supported
 vector depth. The wrapper has a distinct owning handle. Nonempty view
 paths forward the original backings through creation, dereference, guard
 acquisition and replacement. Storing rows with views through a write guard
-also extends the local lock binding's backing set. Such stores require a
-direct binding without another live alias or capture. Native-only rows
-have no such write-back requirement.
+extends the backing set of the lock identity. The flow state maps each
+possible lock origin to relative row paths. Every alias, including a
+projected or returned handle, observes those additions. Rebinding a place
+changes the identities it reaches without discarding another alias's loans.
+Native-only rows have no such write-back requirement.
 
 For a lock parameter, `Summary::lock_borrows` records the destination
-parameter and row field together with the input parameter and path that
+parameter, path to the lock and row field together with the input parameter and path that
 supply the Slice. For example, `relay(pair, lock)` can add a dependency
 on `pair.second` without keeping `pair.first` live. At a call, inference
 substitutes the actual argument paths and joins their possible origins
@@ -403,9 +405,18 @@ Replay checks the path types, write permission and coverage of the
 reconstructed effects. The incremental contract digest includes the
 relation even when read and write sets are unchanged. The text memory
 report lists the edges and JSON exposes them in each function's
-`lock_borrows` array. This rule applies to synchronous calls with a direct
-lock binding. Storing through a live alias, a lock projected from a record,
-or a Task that would write back a new dependency remains unsupported.
+`lock_borrows` array. The optional `lock_fields` prefix describes the path
+from the parameter to the handle. The `fields` path starts at the row.
+
+Task submission applies possible lock updates immediately. The frame
+retains descriptors for cleanup, while the logical loan covers only the
+lock fields the child may access. An update must not overlap a pending
+Task access to that lock. If the writer and reader come from separate
+formal paths, `Summary::lock_conflicts` records their required separation.
+Each call substitutes the actual handles, including aliases within one
+record. Both explicit joins and cleanup joins remove pending tasks.
+Backing dependencies stored in the lock survive the join. Branch merges
+conservatively retain possible identities, accesses and backings.
 
 Borrowing a boxed native vector into a Task reserves the box until join.
 For a shared lock, the generated lock mode serializes native reads while
@@ -429,6 +440,10 @@ reads and absence of live protected loans on successful guard exit.
 For each destination field, the call model proves composition of path
 substitution, conservative coverage after a call, exclusion of callee-local
 backings and rejection of edits to a live overlapping backing.
+The lock model proves that alias updates cover both old and new sources,
+that unrelated fields are unchanged, and that a pending read conflicts
+with a write precisely on the same abstract handle. It separates physical
+retention from logical reads and preserves conflicts across forwarding.
 Proof-enabled builds compare the generated decisions with the
 header used by both inference and replay. These results assume sound alias,
 liveness and origin facts and faithful runtime operations. They do not prove

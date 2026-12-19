@@ -37,7 +37,7 @@ template<class T> const T& at(const std::map<Path, T>& source, const Path& path)
 template<class T> bool included(const std::set<T>& a, const std::set<T>& b) {
     return std::includes(b.begin(), b.end(), a.begin(), a.end());
 }
-template<class K, class T> bool included(const std::map<K, std::set<T>>& a, const std::map<K, std::set<T>>& b) {
+template<class K, class T> bool included(const std::map<K, T>& a, const std::map<K, T>& b) {
     for (const auto& [key, items] : a) {
         if (items.empty()) continue;
         const auto found = b.find(key);
@@ -51,13 +51,14 @@ template<class T> bool included(const std::vector<T>& a, const std::vector<T>& b
     return true;
 }
 bool included(const State& a, const State& b) {
-    return included(a.values, b.values) && included(a.owners, b.owners);
+    return included(a.values, b.values) && included(a.owners, b.owners) && included(a.lock_views, b.lock_views);
 }
 bool included(const Live& a, const Live& b) {
     return included(a.places, b.places) && included(a.values, b.values);
 }
 bool included(const Summary& a, const Summary& b) {
     return included(a.outputs, b.outputs) && included(a.lock_borrows, b.lock_borrows)
+        && included(a.lock_conflicts, b.lock_conflicts)
         && included(a.accesses, b.accesses) && included(a.writes, b.writes);
 }
 void check(bool condition) {
@@ -190,40 +191,62 @@ std::optional<ValueId> guard_owner(const TirFunction& f, const TirBuiltinCall& o
     return found->second;
 }
 
-// Normalize direct stores and callee effects to the same four operands.
-// Field paths on a stored row and the caller's source need not coincide.
+Path joined(Path prefix, const Path& suffix) {
+    prefix.insert(prefix.end(), suffix.begin(), suffix.end());
+    return prefix;
+}
+
+// A lock can occur at any record depth. Its owning handle and the
+// synthetic row paths share a prefix, but only the former is storage.
+bool lock_view(Shapes& shapes, TypeId type, const Path& path) {
+    Path prefix;
+    const auto& leaves = shapes.get(type);
+    for (auto field : path) {
+        if (auto it = leaves.find(prefix); it != leaves.end() && shapes.types.is_lock(it->second)) return true;
+        prefix.push_back(field);
+    }
+    return false;
+}
+
 template<class Record>
 void view_stores(const TirFunction& f, const TirValue& value, Shapes& shapes,
                  const std::vector<Summary>& summaries, Record record) {
-    if (const auto* call = std::get_if<TirCall>(&value.kind)) {
-        for (const auto& loan : summaries.at(call->function.value).lock_borrows)
-            record(call->arguments.at(loan.lock), loan.field, call->arguments.at(loan.source), loan.path);
-        return;
-    }
+    auto apply = [&](const auto& call) {
+        for (const auto& loan : summaries.at(call.function.value).lock_borrows)
+            record(call.arguments.at(loan.lock), loan.lock_path, loan.field,
+                   call.arguments.at(loan.source), loan.path);
+    };
+    if (const auto* call = std::get_if<TirCall>(&value.kind)) return apply(*call);
+    if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) return apply(*task);
     const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
     if (!op) return;
     auto update = [&](ValueId id) {
         const auto type = f.values[id.value].type;
         if (!shapes.types.contains_slice(type)) return;
         for (const auto& [path, kind] : shapes.get(type))
-            if (!path.empty()) record(id, path, op->arguments.back(), path);
+            if (!path.empty()) record(id, Path{}, path, op->arguments.back(), path);
     };
     if (vector_store(*op)) update(op->arguments.front());
     if (const auto lock = guard_owner(f, *op, shapes)) update(*lock);
 }
 
-// Preserve existing rows and conditional writes. A fresh binding clears
-// the accumulated backings. Live aliases are checked at the write site.
-template<class Record>
+// Ordinary Vec stores still require a local binding. A lock updates
+// the shared identity, even for a projection or a returned handle.
+template<class Local, class Shared>
 void store_views(const TirFunction& f, const TirValue& value, Shapes& shapes,
-                 const std::vector<Summary>& summaries, Record record) {
-    view_stores(f, value, shapes, summaries, [&](ValueId target, const Path& field, ValueId source, const Path& path) {
-        const auto* read = std::get_if<TirRead>(&f.values[target.value].kind);
-        if (!read)
-            throw DiagnosticError(DiagnosticKind::Semantic, "store borrowed views through a local Vec binding or lock", value.span);
-        record(read->place.value, field, source, path);
-    });
+                 const std::vector<Summary>& summaries, Local local, Shared shared) {
+    view_stores(f, value, shapes, summaries,
+        [&](ValueId target, const Path& owner, const Path& field, ValueId source, const Path& path) {
+            const auto& object = f.values[target.value];
+            if (!owner.empty() || shapes.types.is_lock(object.type))
+                return shared(target, owner, field, source, path);
+            const auto* read = std::get_if<TirRead>(&object.kind);
+            if (!read)
+                throw DiagnosticError(DiagnosticKind::Semantic, "store borrowed views through a local Vec binding", value.span);
+            local(read->place.value, field, source, path);
+        });
 }
+
 struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> after; };
 struct AliasFlow {
     bool retain_all_captures{};
@@ -287,10 +310,25 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
     const auto* id = std::get_if<ValueId>(&instruction);
     if (!id) return;
     const auto& value = function.values[id->value];
-    store_views(function, value, shapes, summaries, [&](auto place, const Path& field, ValueId source, const Path& path) {
-        const auto destination = flow.ids.at({false, place, field});
-        reference(state, destination, {destination, flow.ids.at({true, source.value, path})});
-    });
+    auto extend = [&](const Carrier& slot, ValueId src, const Path& path) {
+        const auto destination = flow.ids.at(slot);
+        reference(state, destination, {destination, flow.ids.at({true, src.value, path})});
+    };
+    store_views(function, value, shapes, summaries,
+        [&](auto place, const Path& field, ValueId src, const Path& path) {
+            extend({false, place, field}, src, path);
+        },
+        [&](ValueId target, const Path& owner, const Path& field, ValueId src, const Path& path) {
+            const auto handle = flow.ids.at({true, target.value, owner});
+            // Update each matching carrier independently. Transitive closure
+            // would incorrectly join sibling locks after conditional aliases.
+            for (const auto& [slot, index] : flow.ids) {
+                if (!state[handle].contains(index)) continue;
+                const auto type = slot.value ? function.values[slot.index].type : function.places[slot.index].type;
+                if (tir.types.is_lock(shapes.get(type).at(slot.path)))
+                    extend({slot.value, slot.index, joined(slot.path, field)}, src, path);
+            }
+        });
     if (const auto* join = std::get_if<TirTaskJoin>(&value.kind)) {
         finish_reader(flow, state, join->task);
         return;
@@ -304,9 +342,12 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
             const auto arg = task->arguments[i].value;
             for (const auto& [path, type] : shapes.get(function.values[arg].type)) {
                 const auto slot = flow.ids.at({true, arg, path});
-                if (exclusive_capture(tir.types, type)) exclusive.push_back(slot);
-                if (flow.retain_all_captures || summary.accesses.at(i).contains(path)
-                    || tir.types.restricted_vector(type) || tir.types.get(type).kind == TypeKind::Slice)
+                const bool accessed = summary.accesses.at(i).contains(path);
+                const bool view = tir.types.get(type).kind == TypeKind::Slice
+                    && !lock_view(shapes, function.values[arg].type, path);
+                if (exclusive_capture(tir.types, type) && (accessed || view || tir.types.get(type).kind != TypeKind::Slice))
+                    exclusive.push_back(slot);
+                if (container_rules::track_view[flow.retain_all_captures][accessed] || tir.types.restricted_vector(type) || view)
                     inputs.push_back(slot);
             }
         }
@@ -421,8 +462,10 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
     for (std::size_t i = 0; i < function.values.size(); ++i)
         if (const auto* task = std::get_if<TirTaskCreate>(&function.values[i].kind)) {
             const auto& summary = summaries.at(task->function.value);
-            if (std::ranges::any_of(summary.writes, [](const Demand& paths) { return !paths.empty(); }))
-                throw DiagnosticError(DiagnosticKind::Semantic, "Task target may mutate a captured resource", function.values[i].span);
+            for (std::size_t j = 0; j < task->arguments.size(); ++j)
+                for (const auto& path : summary.writes.at(j))
+                    if (!tir.types.is_lock(shapes.get(function.values[task->arguments[j].value].type).at(path)))
+                        throw DiagnosticError(DiagnosticKind::Semantic, "Task target may mutate a captured resource", function.values[i].span);
             bool managed_rows = false;
             for (auto arg : task->arguments) for (const auto& [path, kind] : shapes.get(function.values[arg.value].type)) {
                 managed_rows |= tir.types.restricted_vector(kind) || tir.types.get(kind).kind == TypeKind::Slice;
@@ -486,7 +529,7 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
 Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
              Shapes& shapes, const Flow* certificate = nullptr) {
     const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
-    const State empty{std::vector<Data>(pc), std::vector<Owners>(pc)};
+    const State empty{std::vector<Data>(pc), std::vector<Owners>(pc), {}};
     auto entry = empty;
     for (std::size_t i = 0; i < pc; ++i) if (const auto parameter = function.places[i].parameter)
         for (const auto& [path, kind] : shapes.get(function.places[i].type)) {
@@ -501,9 +544,20 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
     enum class Mode { Infer, Replay, GroundOwners };
     auto mode = certificate ? Mode::Replay : Mode::Infer;
     auto transfer = [&](BlockId block, State state) {
+            auto hydrate = [&](Data& data, TypeId type) {
+                if (state.lock_views.empty()) return;
+                for (const auto& [path, kind] : shapes.get(type)) if (tir.types.is_lock(kind))
+                    for (const auto& root : at(data, path)) {
+                        const auto found = state.lock_views.find(root);
+                        if (found == state.lock_views.end()) continue;
+                        for (const auto& [field, roots] : found->second)
+                            merge(data[joined(path, field)], roots);
+                    }
+            };
             for (const auto& instruction : function.blocks[block.value].instructions) {
                 if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
                     state.values[assign->place.value] = result.values[assign->value.value];
+                    hydrate(state.values[assign->place.value], function.places[assign->place.value].type);
                     state.owners[assign->place.value] = result.owners[assign->value.value];
                     continue;
                 }
@@ -513,6 +567,10 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                 store_views(function, value, shapes, summaries,
                     [&](auto place, const Path& field, ValueId source, const Path& path) {
                         merge(state.values[place][field], at(result.values[source.value], path));
+                    },
+                    [&](ValueId target, const Path& owner, const Path& field, ValueId source, const Path& path) {
+                        for (const auto& root : at(result.values[target.value], owner))
+                            merge(state.lock_views[root][field], at(result.values[source.value], path));
                     });
                 Data data; Owners owners;
                 if (const auto* read = std::get_if<TirRead>(&value.kind)) {
@@ -595,6 +653,7 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                         }
                     }
                 }
+                hydrate(data, value.type);
                 if (mode == Mode::Replay) {
                     check(included(data, result.values[id->value]) && included(owners, result.owners[id->value])
                         && included(result.owners[id->value], owners));
@@ -603,6 +662,7 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                     changed |= merge(result.owners[id->value], owners);
                 }
             }
+            for (std::size_t i = 0; i < pc; ++i) hydrate(state.values[i], function.places[i].type);
             return state;
     };
     auto solve = [&] {
@@ -610,11 +670,14 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
             changed = false;
             for (const auto block : control.order) {
                 auto state = block == function.entry ? entry : empty;
-                if (block != function.entry) for (const auto predecessor : control.predecessors[block.value])
+                if (block != function.entry) for (const auto predecessor : control.predecessors[block.value]) {
+                    for (const auto& [root, views] : outgoing[predecessor.value].lock_views)
+                        merge(state.lock_views[root], views);
                     for (std::size_t i = 0; i < pc; ++i) {
                         merge(state.values[i], outgoing[predecessor.value].values[i]);
                         merge(state.owners[i], outgoing[predecessor.value].owners[i]);
                     }
+                }
                 result.incoming[block.value] = state;
                 state = transfer(block, std::move(state));
                 changed |= state != outgoing[block.value];
@@ -749,7 +812,8 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
                     const auto arg = task->arguments[j].value;
                     merge(live.values[arg], summary.accesses.at(j));
                     for (const auto& [path, kind] : shapes.get(function.values[arg].type))
-                        if (tir.types.restricted_vector(kind) || tir.types.get(kind).kind == TypeKind::Slice)
+                        if (tir.types.restricted_vector(kind) || (tir.types.get(kind).kind == TypeKind::Slice
+                            && !lock_view(shapes, function.values[arg].type, path)))
                             live.values[arg].insert(path);
                 }
             } else if (const auto* load = std::get_if<TirLoad>(&value.kind)) all(load->pointer);
@@ -824,8 +888,59 @@ bool add_outputs(Summary& summary, const TirFunction& function, const Flow& flow
             : Dependency{false, 0, {}, fresh.at(root)}).second;
     return changed;
 }
+// A callee may see distinct parameters that alias at its caller. Preserve
+// only the pairs that actually overlap a Task lifetime, including early
+// exits, rather than requiring all read and written locks to be distinct.
+using Pending = std::set<ValueId>;
+std::map<ValueId, Pending> pending_tasks(const TirFunction& f) {
+    std::map<ValueId, Pending> result;
+    if (std::ranges::none_of(f.values, [](const auto& v) { return std::holds_alternative<TirTaskCreate>(v.kind); }))
+        return result;
+    const auto cfg = analyze_control_flow(f);
+    std::vector<Pending> out(f.blocks.size());
+    bool changed;
+    do {
+        changed = false;
+        for (auto b : cfg.order) {
+            const auto& block = f.blocks[b.value];
+            Pending active;
+            for (auto pred : cfg.predecessors[b.value]) merge(active, out[pred.value]);
+            std::size_t next = 0;
+            for (std::size_t i = 0; i <= block.instructions.size(); ++i) {
+                while (next < block.cleanups.size() && block.cleanups[next].before_instruction == i)
+                    for (auto task : block.cleanups[next++].tasks) active.erase(task);
+                if (i == block.instructions.size()) break;
+                const auto* site = std::get_if<ValueId>(&block.instructions[i]);
+                if (!site) continue;
+                const auto& kind = f.values[site->value].kind;
+                if (!active.empty()) result[*site] = active;
+                if (const auto* join = std::get_if<TirTaskJoin>(&kind)) active.erase(join->task);
+                if (std::holds_alternative<TirTaskCreate>(kind)) active.insert(*site);
+            }
+            changed |= merge(out[b.value], active);
+        }
+    } while (changed);
+    return result;
+}
+
+template<class Visit>
+void call_conflicts(const TirValue& value, const std::vector<Summary>& summaries, Visit visit) {
+    auto apply = [&](const auto& call) {
+        for (const auto& [w, r] : summaries.at(call.function.value).lock_conflicts)
+            visit(call.arguments.at(w.place), w.path, call.arguments.at(r.place), r.path);
+    };
+    if (const auto* call = std::get_if<TirCall>(&value.kind)) apply(*call);
+    if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) apply(*task);
+}
+
 bool add_writes(Shapes& shapes, Summary& summary, const TirFunction& function, const Flow& flow, const std::vector<Summary>& summaries) {
     bool changed = false;
+    const auto pending = pending_tasks(function);
+    auto separate = [&](ValueId target, const Path& path, ValueId reader, const Path& field) {
+        for (const auto& w : at(flow.values[target.value], path)) if (w.input)
+            for (const auto& r : at(flow.values[reader.value], field)) if (r.input)
+                changed |= summary.lock_conflicts.insert(LockConflict{{w.index, w.path}, {r.index, r.path}}).second;
+    };
     // Indexed loans have a fresh descriptor in this frame. Follow the
     // backing vector to its actual parameter so callers cannot supply the
     // same owner through a second parameter during an exclusive capture.
@@ -845,23 +960,32 @@ bool add_writes(Shapes& shapes, Summary& summary, const TirFunction& function, c
             else if (const auto* id = std::get_if<ValueId>(&instruction)) {
                 const auto& op = function.values[id->value];
                 for (const auto& [value, path] : writes(function, op, summaries)) write(write, value, path);
+                call_conflicts(op, summaries, separate);
                 // Compose effects with the reaching origins at this site, not
                 // the bindings at return (either argument can be rebound).
                 view_stores(function, op, shapes, summaries,
-                    [&](ValueId target, const Path& field, ValueId source, const Path& path) {
-                        if (!shapes.types.is_lock(function.values[target.value].type)) return;
-                        for (const auto& lock : at(flow.values[target.value], {})) {
+                    [&](ValueId target, const Path& owner, const Path& field, ValueId source, const Path& path) {
+                        if (owner.empty() && !shapes.types.is_lock(function.values[target.value].type)) return;
+                        if (const auto active = pending.find(*id); active != pending.end())
+                            for (auto site : active->second) {
+                                const auto& task = std::get<TirTaskCreate>(function.values[site.value].kind);
+                                const auto& reads = summaries[task.function.value].accesses;
+                                for (std::size_t j = 0; j < task.arguments.size(); ++j) {
+                                    const auto arg = task.arguments[j];
+                                    const auto& leaves = shapes.get(function.values[arg.value].type);
+                                    for (const auto& key : reads[j]) if (shapes.types.is_lock(leaves.at(key)))
+                                        separate(target, owner, arg, key);
+                                }
+                            }
+                        for (const auto& lock : at(flow.values[target.value], owner)) {
                             if (!lock.input) continue;
-                            if (!lock.path.empty())
-                                throw DiagnosticError(DiagnosticKind::Semantic,
-                                    "pass the lock directly to store borrowed views", op.span);
                             for (const auto& root : at(flow.values[source.value], path)) {
                                 const bool slice = shapes.types.get(root.kind).kind == TypeKind::Slice;
                                 if (!container_rules::escapes[root.input][slice])
                                     throw DiagnosticError(DiagnosticKind::Semantic,
                                         "cannot store a local view into a caller-owned lock; pass a Slice from the caller", op.span);
-                                changed |= summary.lock_borrows.insert({lock.index, field, root.index, root.path}).second;
-                                changed |= summary.writes.at(lock.index).insert(Path{}).second;
+                                changed |= summary.lock_borrows.insert({lock.index, field, root.index, root.path, lock.path}).second;
+                                changed |= summary.writes.at(lock.index).insert(lock.path).second;
                             }
                         }
                     });
@@ -915,15 +1039,24 @@ void validate_summary(const TirFunction& function, const Summary& summary, Shape
         for (const auto& path : summary.accesses[i]) check(leaves.contains(path));
         for (const auto& path : summary.writes[i]) check(leaves.contains(path));
     }
+    for (const auto& [writer, reader] : summary.lock_conflicts) {
+        for (const auto& location : {writer, reader}) {
+            check(location.place < function.parameters.size());
+            const auto& leaves = shapes.get(function.parameters[location.place]);
+            check(leaves.contains(location.path) && shapes.types.is_lock(leaves.at(location.path)));
+        }
+    }
     for (const auto& loan : summary.lock_borrows) {
         check(loan.lock < function.parameters.size() && loan.source < function.parameters.size());
-        const auto lock = function.parameters[loan.lock];
+        const auto& parameter = shapes.get(function.parameters[loan.lock]);
+        check(parameter.contains(loan.lock_path));
+        const auto lock = parameter.at(loan.lock_path);
         const auto& fields = shapes.get(lock);
         const auto& sources = shapes.get(function.parameters[loan.source]);
         check(shapes.types.is_lock(lock) && !loan.field.empty() && fields.contains(loan.field)
             && sources.contains(loan.path) && fields.at(loan.field) == sources.at(loan.path)
             && shapes.types.get(fields.at(loan.field)).kind == TypeKind::Slice
-            && summary.writes[loan.lock].contains(Path{}));
+            && summary.writes[loan.lock].contains(loan.lock_path));
     }
     auto output_valid = [&](const Output& output) {
         if (output.receiver && (!function.mutates_receiver || function.parameters.empty())) return false;
@@ -973,6 +1106,14 @@ void validate_origins(const Tir& tir, const TirFunction& function, const Flow& f
     for (const auto& state : flow.incoming) {
         check(state.values.size() == pc && state.owners.size() == pc);
         for (std::size_t i = 0; i < pc; ++i) validate(state.values[i], state.owners[i]);
+        for (const auto& [lock, views] : state.lock_views) {
+            validate(Data{{{}, {lock}}}, {});
+            check(tir.types.is_lock(lock.kind));
+            const auto& fields = shapes.get(lock.kind);
+            for (const auto& [path, roots] : views)
+                check(!path.empty() && fields.contains(path) && tir.types.get(fields.at(path)).kind == TypeKind::Slice);
+            validate(views, {});
+        }
     }
 }
 
@@ -1389,8 +1530,11 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                         if (!container_rules::access[false][captured][true])
                             throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live Task capture", span);
                     }
+                    // A synchronized field update extends all aliases. Only
+                    // an outstanding Task access above can conflict with it.
+                    if (target_id && tir.types.is_lock(shapes.get(function.values[target.value].type).at(path))) return;
                     const auto& roots = at(flow.values[target.value], path);
-                    bool relevant = tir.types.is_lock(function.values[target.value].type);
+                    bool relevant = false;
                     for (const auto& root : roots) {
                         if ((mutable_origin(tir, root) || exclusive_capture(tir.types, root.kind))
                             && tir.types.get(root.kind).releaser != function.id) relevant = true;
@@ -1495,11 +1639,22 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                         if (const auto lock = guard_owner(function, *op, shapes))
                             mutate(*lock, {}, value.span);
                     }
+                    call_conflicts(value, summaries, [&](ValueId w, const Path& wp, ValueId r, const Path& rp) {
+                        const auto writer = alias.ids.at({true, w.value, wp});
+                        const auto reader = alias.ids.at({true, r.value, rp});
+                        if (relations[writer].contains(reader))
+                            throw DiagnosticError(DiagnosticKind::Semantic,
+                                "lock update conflicts with a live Task access through another argument", value.span);
+                    });
+                    if (const auto* task = std::get_if<TirTaskCreate>(&value.kind))
+                        for (const auto& loan : summaries[task->function.value].lock_borrows)
+                            mutate(task->arguments[loan.lock], loan.lock_path, value.span);
                     for (const auto& [target, path] : writes(function, value, summaries)) {
                         mutate(target, path, value.span);
                     }
                     if (const auto* call = std::get_if<TirCall>(&value.kind); call && !tir.functions[call->function.value].foreign)
                         for (std::size_t w = 0; w < call->arguments.size(); ++w) for (const auto& path : summaries[call->function.value].writes[w]) {
+                            if (tir.types.is_lock(shapes.get(function.values[call->arguments[w].value].type).at(path))) continue;
                             bool relevant = false;
                             for (const auto& root : at(flow.values[call->arguments[w].value], path))
                                 if ((mutable_origin(tir, root) || exclusive_capture(tir.types, root.kind))

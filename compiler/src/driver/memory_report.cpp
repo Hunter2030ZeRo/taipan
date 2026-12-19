@@ -128,8 +128,14 @@ std::string memory_report_json(const FrontendResult& frontend, const Tir& tir,
             Array row, source;
             for (auto field : loan.field) row.push_back(field);
             for (auto field : loan.path) source.push_back(field);
-            lock_borrows.push_back(Object{{"lock", loan.lock}, {"fields", std::move(row)},
-                {"parameter", loan.source}, {"parameter_fields", std::move(source)}});
+            Object edge{{"lock", loan.lock}, {"fields", std::move(row)},
+                {"parameter", loan.source}, {"parameter_fields", std::move(source)}};
+            if (!loan.lock_path.empty()) {
+                Array path;
+                for (auto field : loan.lock_path) path.push_back(field);
+                edge["lock_fields"] = std::move(path);
+            }
+            lock_borrows.push_back(std::move(edge));
         }
         Array dependencies;
         for (const auto parameter : facts.slice_return_parameters)

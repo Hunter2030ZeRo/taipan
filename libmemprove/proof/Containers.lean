@@ -262,6 +262,60 @@ theorem live_call_loan_blocks_edit {next prior : Origins}
     {x : Nat} (used : next x) : edit true (overlap x) = false := by
   simp [edit, sound x (hc x used)]
 
+-- Lock fields are paths to handles. Different paths may evaluate to
+-- the same handle, so row loans belong to identities, not to bindings.
+abbrev RowPath := List Nat
+abbrev HeapViews := Nat → RowPath → Origins
+
+def extendLock (old : HeapViews) (owners : Origins) (field : RowPath)
+    (added : Origins) : HeapViews :=
+  fun h f x => old h f x ∨ (owners h ∧ f = field ∧ added x)
+
+theorem alias_update_covers {actual approx : HeapViews}
+    {handles : InputPath → Nat} {dst alias : InputPath} {owners extra added : Origins}
+    {field : RowPath}
+    (before : ∀ h f, covers (actual h f) (approx h f))
+    (same : handles alias = handles dst) (tracked : owners (handles dst))
+    (sources : covers added extra) :
+    covers (join (actual (handles alias) field) added)
+      (extendLock approx owners field extra (handles alias) field) := by
+  intro x hx
+  rcases hx with old | fresh
+  · exact Or.inl (before _ _ _ old)
+  · exact Or.inr ⟨same.symm ▸ tracked, rfl, sources x fresh⟩
+
+theorem separate_field_unchanged (old : HeapViews) (owners added : Origins)
+    (h : Nat) (field other : RowPath) (untouched : ¬owners h ∨ other ≠ field) :
+    extendLock old owners field added h other = old h other := by
+  funext x
+  apply propext
+  constructor
+  · rintro (prev | ⟨member, equal, _⟩)
+    · exact prev
+    · exact False.elim (untouched.elim (fun no => no member) (fun ne => ne equal))
+  · exact Or.inl
+
+-- Retaining a descriptor for cleanup does not imply a logical read.
+def trackView (cleanup reads : Bool) := cleanup || reads
+
+theorem logical_capture (reads : Bool) :
+    trackView false reads = reads ∧ trackView true reads = true := by
+  cases reads <;> decide
+
+-- A pending reader and a writer become a constraint on the caller's
+-- actual handles. A joined or unrelated reader imposes no restriction.
+def lockConflict (pending reads same : Bool) := pending && trackView false reads && same
+
+theorem lock_conflict_iff (pending reads same : Bool) :
+    lockConflict pending reads same = true ↔
+      pending = true ∧ reads = true ∧ same = true := by
+  simp [lockConflict, trackView, and_assoc]
+
+theorem relay_conflict {actual : InputPath → Nat} {forward : InputPath → InputPath}
+    {w r : InputPath} (same : actual (forward w) = actual (forward r)) :
+    lockConflict true true (decide ((actual ∘ forward) w = (actual ∘ forward) r)) = true := by
+  simp [Function.comp, same, lockConflict, trackView]
+
 def header : String :=
   let bits := [false, true]
   let pair (f : Bool → Bool → Bool) :=
@@ -275,9 +329,15 @@ def header : String :=
     pair (transfer true) ++ "};\n" ++
   "inline constexpr bool access[2][2][2] = {" ++ pair (access false) ++ ", " ++
     pair (access true) ++ "};\n" ++
+  table "track_view" trackView ++
   table "exclusive_lock" exclusiveLock ++ table "guard_exit" guardExit ++
   table "edit" edit ++ table "escapes" escapes ++ table "selected" selected ++ "}\n"
 
+#print axioms alias_update_covers
+#print axioms separate_field_unchanged
+#print axioms logical_capture
+#print axioms lock_conflict_iff
+#print axioms relay_conflict
 #print axioms relay_composes
 #print axioms call_update_covers
 #print axioms no_local_writeback
