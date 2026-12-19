@@ -58,9 +58,9 @@ void report(const CompileStats& stats, const CompileOptions& options) {
 }
 
 
-static ModuleOptions module_options(const CompileOptions& options) {
+static ModuleOptions module_options(const CompileOptions& options, std::vector<ModuleLookup>* trace = nullptr) {
   const auto path = options.source_path.empty() ? std::string{} : std::filesystem::weakly_canonical(options.source_path).string();
-  return {path, file_module_resolver(path, options.module_paths)};
+  return {path, file_module_resolver(path, options.module_paths, trace)};
 }
 
 namespace {
@@ -406,12 +406,13 @@ std::string native_build_inputs(std::string_view source, const CompileOptions& o
   llvm::json::Array files;
   ImportSession imports(options);
   llvm::json::Array modules;
+  std::vector<ModuleLookup> lookups;
   bool entrypoint = false;
   bool cacheable = options.libraries.empty() && options.library_paths.empty();
   if (!source.empty()) {
     SourceMap sources;
     Ast ast;
-    try { ast = resolve_modules(source, target_resolver(imports, target), module_options(options), sources); }
+    try { ast = resolve_modules(source, target_resolver(imports, target), module_options(options, &lookups), sources); }
     catch (DiagnosticError& error) { sources.annotate(error); throw; }
     for (const auto& file : sources.files) if (file.path != "<memory>") { files.push_back(file.path); modules.push_back(file.path); }
     for (const auto& function : ast.functions()) if (!function.owner && function.name == "main" && sources.primary(function.span)) entrypoint = true;
@@ -463,10 +464,20 @@ std::string native_build_inputs(std::string_view source, const CompileOptions& o
     return 0;
   }, &files);
 #endif
-  return llvm::formatv("{0}\n", llvm::json::Value(llvm::json::Object{
+  // Header search and explicit link objects need fresh discovery. Omit
+  // the graph unless all module lookups (including misses) are replayable.
+  llvm::json::Object result{
       {"version", 1}, {"cacheable", cacheable}, {"target", std::string(target.name)},
       {"entrypoint", entrypoint}, {"modules", std::move(modules)},
-      {"files", std::move(files)}})).str();
+      {"files", std::move(files)}};
+  if (cacheable && !source.empty() && imports.inputs().empty() && options.objects.empty()) {
+    llvm::json::Array probes;
+    for (const auto& lookup : lookups)
+      probes.push_back(llvm::json::Object{{"importer", lookup.importer}, {"candidate", lookup.candidate},
+                                          {"resolved", lookup.resolved}});
+    result["module_graph"] = llvm::json::Object{{"version", 1}, {"lookups", std::move(probes)}};
+  }
+  return llvm::formatv("{0}\n", llvm::json::Value(std::move(result))).str();
 }
 
 LinkResult build_executable(std::string_view source,

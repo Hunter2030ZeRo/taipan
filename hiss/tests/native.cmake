@@ -1,4 +1,5 @@
 file(MAKE_DIRECTORY "${WORK}/with spaces")
+set(ENV{XDG_CACHE_HOME} "${WORK}/user-cache")
 set(source "${WORK}/with spaces/source ; special.tp")
 set(output "${WORK}/with spaces/program ; special")
 file(WRITE "${source}" [=[@test
@@ -160,6 +161,31 @@ execute_process(COMMAND "${HISS}" run --compiler "${COMPILER}" "${run_failure}"
 if(NOT status EQUAL 1 OR NOT errors MATCHES "assertion failed")
     message(FATAL_ERROR "run lost program failure status: ${status}: ${errors}")
 endif()
+
+# The input set stays the same when the two module aliases swap targets.
+set(graph "${WORK}/module-graph")
+file(REMOVE_RECURSE "${graph}")
+file(MAKE_DIRECTORY "${graph}/lib")
+file(WRITE "${graph}/main.tp" "import left\nimport right\ndef main() -> None:\n    print(left.value() - right.value())\n")
+file(WRITE "${graph}/one.tp" "def value() -> i32:\n    return 1\n")
+file(WRITE "${graph}/two.tp" "def value() -> i32:\n    return 2\n")
+function(check_graph left right expected)
+    file(REMOVE "${graph}/lib/left.tp" "${graph}/lib/right.tp")
+    file(CREATE_LINK "${graph}/${left}.tp" "${graph}/lib/left.tp" SYMBOLIC)
+    file(CREATE_LINK "${graph}/${right}.tp" "${graph}/lib/right.tp" SYMBOLIC)
+    execute_process(COMMAND "${HISS}" run --compiler "${COMPILER}" --module-path "${graph}/lib"
+        "${graph}/main.tp" --explain-cache
+        RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 20)
+    if(NOT status EQUAL 0 OR NOT printed STREQUAL "${expected}\n")
+        message(FATAL_ERROR "module graph: ${status}: ${printed}: ${errors}")
+    endif()
+endfunction()
+check_graph(one two -1)
+check_graph(one two -1)
+check_graph(two one 1)
+# A new candidate in the source directory takes priority over --module-path.
+file(WRITE "${graph}/left.tp" "def value() -> i32:\n    return 10\n")
+check_graph(two one 9)
 
 # Exercise discovery from a subdirectory using the real compiler and tools.
 set(project "${WORK}/project dir")

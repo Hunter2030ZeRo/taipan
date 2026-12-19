@@ -20,7 +20,11 @@ struct SourceMap {
     bool primary(Span span) const;
 };
 // Optional standard-library host. Editors can supply unsaved buffers instead.
-ModuleResolver file_module_resolver(std::string source_path, std::vector<std::string> search_paths = {});
+// An empty resolution records a candidate skipped before the selected module.
+// If supplied, the trace must outlive the resolver.
+struct ModuleLookup { std::string importer, candidate, resolved; };
+ModuleResolver file_module_resolver(std::string source_path, std::vector<std::string> search_paths = {},
+                                    std::vector<ModuleLookup>* trace = nullptr);
 Ast resolve_modules(std::string_view source, const ForeignResolver& foreign,
                     const ModuleOptions& options, SourceMap& sources);
 }

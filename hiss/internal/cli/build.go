@@ -25,10 +25,11 @@ type buildTarget struct {
 }
 
 type buildInputs struct {
-	Version    int      `json:"version"`
-	Files      []string `json:"files"`
-	Cacheable  *bool    `json:"cacheable,omitempty"`
-	Entrypoint *bool    `json:"entrypoint,omitempty"`
+	Version    int          `json:"version"`
+	Files      []string     `json:"files"`
+	Cacheable  *bool        `json:"cacheable,omitempty"`
+	Graph      *moduleGraph `json:"module_graph,omitempty"`
+	Entrypoint *bool        `json:"entrypoint,omitempty"`
 }
 
 const cacheVersion = 2
@@ -43,6 +44,7 @@ type buildRecord struct {
 	Environment    string            `json:"environment"`
 	Dependencies   map[string]string `json:"dependencies"`
 	LibraryDigests map[string]string `json:"library_digests,omitempty"`
+	Graph          string            `json:"graph,omitempty"`
 	Binary         string            `json:"binary"`
 }
 
@@ -139,21 +141,21 @@ func targetsIn(files []string, output, directory string) ([]buildTarget, error) 
 	return targets, nil
 }
 
-func compilerInputs(ctx context.Context, compiler, source string, arguments []string) ([]string, error) {
+func compilerInputs(ctx context.Context, compiler, source string, arguments []string) (buildInputs, error) {
 	r := capture(ctx, compiler, append([]string{"--build-inputs", source}, arguments...)...)
 	if r.code != 0 {
-		return nil, errors.New("compiler cannot report build inputs; building without cache")
+		return buildInputs{}, errors.New("compiler cannot report build inputs; building without cache")
 	}
 	var inputs buildInputs
 	if err := json.Unmarshal([]byte(r.out), &inputs); err != nil || inputs.Version != 1 || len(inputs.Files) == 0 {
-		return nil, errors.New("invalid compiler build inputs; building without cache")
+		return buildInputs{}, errors.New("invalid compiler build inputs; building without cache")
 	}
 	inputs.Files = append(inputs.Files, compiler)
 	seen := make(map[string]bool)
 	var paths []string
 	for _, path := range inputs.Files {
 		if !filepath.IsAbs(path) {
-			return nil, errors.New("compiler reported a relative build input; building without cache")
+			return buildInputs{}, errors.New("compiler reported a relative build input; building without cache")
 		}
 		if !seen[path] {
 			paths = append(paths, path)
@@ -161,18 +163,39 @@ func compilerInputs(ctx context.Context, compiler, source string, arguments []st
 		}
 	}
 	sort.Strings(paths)
+	inputs.Files = paths
 	if inputs.Cacheable != nil && !*inputs.Cacheable {
-		return paths, errors.New("native library/script inputs are not fully tracked; building without cache")
+		return inputs, errors.New("native library/script inputs are not fully tracked; building without cache")
 	}
-	return paths, nil
+	return inputs, nil
 }
 
 func entrySources(ctx context.Context, o options, files []string, compiler string) ([]string, error) {
 	o = o.budget(len(files))
+	absolute, err := filepath.Abs(compiler)
+	if err != nil {
+		return nil, err
+	}
+	var digests buildDigests
+	host := buildEnvironment()
 	var tasks []func(context.Context) result
-	for _, file := range files {
+	entry := make([]bool, len(files))
+	for i, file := range files {
 		tasks = append(tasks, func(ctx context.Context) result {
-			return capture(ctx, compiler, append([]string{"--build-inputs", file}, o.compilerArgs()...)...)
+			if !o.rebuild && digests.knownEntry(o, file, absolute, host) {
+				entry[i] = true
+				return result{}
+			}
+			r := capture(ctx, compiler, append([]string{"--build-inputs", file}, o.compilerArgs()...)...)
+			if r.code != 0 {
+				return r
+			}
+			var info buildInputs
+			if err := json.Unmarshal([]byte(r.out), &info); err != nil || info.Version != 1 {
+				return result{code: 1, err: "invalid module metadata"}
+			}
+			entry[i] = info.Entrypoint == nil || *info.Entrypoint
+			return result{}
 		})
 	}
 	results := parallel(ctx, o.jobs, tasks)
@@ -181,11 +204,7 @@ func entrySources(ctx context.Context, o options, files []string, compiler strin
 		if r.code != 0 {
 			return nil, fmt.Errorf("%s: %s", files[i], r.err)
 		}
-		var info buildInputs
-		if err := json.Unmarshal([]byte(r.out), &info); err != nil || info.Version != 1 {
-			return nil, fmt.Errorf("invalid module metadata for %s", files[i])
-		}
-		if info.Entrypoint == nil || *info.Entrypoint {
+		if entry[i] {
 			entries = append(entries, files[i])
 		}
 	}
@@ -362,6 +381,10 @@ func writeRecord(path string, record buildRecord) error {
 	if err != nil {
 		return err
 	}
+	return writeCacheFile(path, data)
+}
+
+func writeCacheFile(path string, data []byte) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".record-*")
 	if err != nil {
 		return err
@@ -382,10 +405,8 @@ func (d *buildDigests) buildOne(ctx context.Context, o options, target buildTarg
 	fail := func(err error) result {
 		return result{code: 1, err: report + fmt.Sprintf("%s: %v\n", target.source, err)}
 	}
-	cacheDir := o.cacheDir
-	if cacheDir == "" {
-		cacheDir = filepath.Join(filepath.Dir(target.output), ".hiss", "cache")
-	}
+	recordPath := target.recordPath(o)
+	cacheDir := filepath.Dir(recordPath)
 	if err := os.MkdirAll(cacheDir, 0755); err != nil {
 		return fail(err)
 	}
@@ -397,33 +418,56 @@ func (d *buildDigests) buildOne(ctx context.Context, o options, target buildTarg
 	if ctx.Err() != nil {
 		return fail(ctx.Err())
 	}
-	// Discover inputs after waiting for the lock. No pre-lock dependency
-	// list can go stale while waiting.
+	// Read and validate the graph only after taking the output lock.
 	args := o.compilerArgs()
-	paths, inputErr := compilerInputs(ctx, compiler, target.source, args)
-	if inputErr != nil {
-		report = fmt.Sprintf("hiss: %v\n", inputErr)
+	graphPathname := graphPath(recordPath, target.source, compiler)
+	var old buildRecord
+	var reason string
+	if o.rebuild {
+		reason = "forced by --rebuild"
+	} else {
+		old, reason = readRecord(recordPath)
 	}
+	inputs, reused := loadGraph(graphPathname, old.Graph, target.source, compiler)
+	var record buildRecord
+	if reused {
+		record, err = d.fingerprint(old, target, compiler, inputs.Files, args, environment)
+		// A changed input can add or remove imports. Never compile from
+		// a cached graph, even when the only miss is the final executable.
+		reused = err == nil && record.cacheMiss(old, target.output, inputs.Files) == ""
+	}
+	var inputErr error
+	if reused {
+		record.Graph = old.Graph
+	} else {
+		inputs, inputErr = compilerInputs(ctx, compiler, target.source, args)
+		if inputErr != nil {
+			report = fmt.Sprintf("hiss: %v\n", inputErr)
+			reason = "incomplete build inputs"
+		}
+		record, err = d.fingerprint(old, target, compiler, inputs.Files, args, environment)
+		if err != nil {
+			return fail(err)
+		}
+		if reason == "" {
+			reason = record.cacheMiss(old, target.output, inputs.Files)
+		}
+		if reason == "" {
+			record.Graph = inputs.graphID()
+			if old.Graph != "" && record.Graph != old.Graph {
+				reason = "module resolution changed"
+			}
+		}
+	}
+	paths := inputs.Files
 	if err := protectBuildInputs(target.output, paths); err != nil {
 		return fail(err)
 	}
-	recordPath := filepath.Join(cacheDir, digestValues(target.output)+".json")
-	var old buildRecord
-	var reason string
-	switch {
-	case inputErr != nil:
-		reason = "incomplete build inputs"
-	case o.rebuild:
-		reason = "forced by --rebuild"
-	default:
-		old, reason = readRecord(recordPath)
+	if ctx.Err() != nil {
+		return fail(ctx.Err())
 	}
-	record, err := d.fingerprint(old, target, compiler, paths, args, environment)
-	if err != nil {
-		return fail(err)
-	}
-	if reason == "" {
-		reason = record.cacheMiss(old, target.output, paths)
+	if o.explainCache && reused {
+		report += fmt.Sprintf("GRAPH %s: hit\n", target.source)
 	}
 	if o.explainCache {
 		if reason == "" {
@@ -433,8 +477,11 @@ func (d *buildDigests) buildOne(ctx context.Context, o options, target buildTarg
 		}
 	}
 	if reason == "" {
+		if !reused {
+			saveGraph(graphPathname, inputs)
+		}
 		// Upgrade older records and remember metadata-only changes once.
-		if !maps.Equal(record.LibraryDigests, old.LibraryDigests) {
+		if record.Graph != old.Graph || !maps.Equal(record.LibraryDigests, old.LibraryDigests) {
 			record.Binary = old.Binary
 			if err := writeRecord(recordPath, record); err != nil {
 				report += fmt.Sprintf("cache not saved: %v\n", err)
@@ -461,8 +508,8 @@ func (d *buildDigests) buildOne(ctx context.Context, o options, target buildTarg
 		return fail(ctx.Err())
 	}
 	if len(paths) != 0 {
-		nextPaths, err := compilerInputs(ctx, compiler, target.source, args)
-		if (err != nil) != (inputErr != nil) || !slices.Equal(nextPaths, paths) {
+		fresh, err := compilerInputs(ctx, compiler, target.source, args)
+		if (err != nil) != (inputErr != nil) || !slices.Equal(fresh.Files, paths) || fresh.graphID() != inputs.graphID() {
 			return fail(errors.New("build dependencies changed during build; retry"))
 		}
 	}
@@ -495,11 +542,27 @@ func (d *buildDigests) buildOne(ctx context.Context, o options, target buildTarg
 	}
 	if inputErr == nil {
 		next.Binary = binary
+		next.Graph = inputs.graphID()
+		saveGraph(graphPathname, inputs)
 		if err := writeRecord(recordPath, next); err != nil {
 			r.err += fmt.Sprintf("cache not saved: %v\n", err)
 		}
 	}
 	return r
+}
+
+func buildEnvironment() string {
+	environment := os.Environ()
+	sort.Strings(environment)
+	return digestValues(append([]string{runtime.GOOS, runtime.GOARCH}, environment...)...)
+}
+
+func (target buildTarget) recordPath(o options) string {
+	dir := o.cacheDir
+	if dir == "" {
+		dir = filepath.Join(filepath.Dir(target.output), ".hiss", "cache")
+	}
+	return filepath.Join(dir, digestValues(target.output)+".json")
 }
 
 func runBuild(ctx context.Context, o options, files []string, compiler string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -528,9 +591,7 @@ func runBuild(ctx context.Context, o options, files []string, compiler string, s
 			}
 		}
 	}
-	environment := os.Environ()
-	sort.Strings(environment)
-	host := digestValues(append([]string{runtime.GOOS, runtime.GOARCH}, environment...)...)
+	host := buildEnvironment()
 	var digests buildDigests
 	var tasks []func(context.Context) result
 	for _, target := range targets {

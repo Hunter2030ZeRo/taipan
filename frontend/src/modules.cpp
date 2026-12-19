@@ -35,20 +35,25 @@ void SourceMap::annotate(DiagnosticError& error) const {
 }
 bool SourceMap::primary(Span span) const { return !files.empty() && span.start <= files.front().text.size(); }
 
-ModuleResolver file_module_resolver(std::string source_path, std::vector<std::string> search_paths) {
+ModuleResolver file_module_resolver(std::string source_path, std::vector<std::string> search_paths,
+                                    std::vector<ModuleLookup>* trace) {
     namespace fs = std::filesystem;
     std::vector<fs::path> roots{source_path.empty() ? fs::current_path() : fs::absolute(source_path).parent_path()};
     for (const auto& path : search_paths) roots.push_back(fs::absolute(path));
-    return [roots = std::move(roots)](const ModuleRequest& request) -> ModuleSource {
+    return [roots = std::move(roots), trace](const ModuleRequest& request) -> ModuleSource {
         auto relative = request.module;
         std::replace(relative.begin(), relative.end(), '.', fs::path::preferred_separator);
         for (const auto& root : roots) {
             const auto path = root / (relative + ".tp");
             std::error_code error;
-            if (!fs::is_regular_file(path, error)) continue;
+            if (!fs::is_regular_file(path, error)) {
+                if (trace) trace->push_back({request.importer, path.string(), {}});
+                continue;
+            }
             const auto resolved = fs::canonical(path, error);
             if (error) throw DiagnosticError(DiagnosticKind::Semantic, "cannot resolve module '" + request.module + "': " + error.message(), request.span);
             const auto identity = resolved.string();
+            if (trace) trace->push_back({request.importer, path.string(), identity});
             std::ifstream input(identity, std::ios::binary);
             if (!input) throw DiagnosticError(DiagnosticKind::Semantic, "cannot read module: " + identity, request.span);
             return {identity, std::string(std::istreambuf_iterator<char>(input), {})};
