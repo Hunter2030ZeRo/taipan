@@ -25,11 +25,12 @@ type buildTarget struct {
 }
 
 type buildInputs struct {
-	Version    int          `json:"version"`
-	Files      []string     `json:"files"`
-	Cacheable  *bool        `json:"cacheable,omitempty"`
-	Graph      *moduleGraph `json:"module_graph,omitempty"`
-	Entrypoint *bool        `json:"entrypoint,omitempty"`
+	Version     int          `json:"version"`
+	Files       []string     `json:"files"`
+	Cacheable   *bool        `json:"cacheable,omitempty"`
+	Incremental bool         `json:"incremental,omitempty"`
+	Graph       *moduleGraph `json:"module_graph,omitempty"`
+	Entrypoint  *bool        `json:"entrypoint,omitempty"`
 }
 
 const cacheVersion = 2
@@ -499,7 +500,11 @@ func (d *buildDigests) buildOne(ctx context.Context, o options, target buildTarg
 		return fail(err)
 	}
 	defer os.Remove(temporary)
-	r := capture(ctx, compiler, append([]string{target.source, "-o", temporary}, args...)...)
+	compileArgs := append([]string{target.source, "-o", temporary}, args...)
+	if o.rebuild && inputs.Incremental {
+		compileArgs = append(compileArgs, "--no-incremental")
+	}
+	r := capture(ctx, compiler, compileArgs...)
 	r.err = report + "BUILD " + target.source + "\n" + r.err
 	if r.code != 0 {
 		return r

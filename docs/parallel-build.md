@@ -39,6 +39,53 @@ passes compiler-only options to `taipanc`, not the LLVM-free frontend tool.
 Thread limits bound controlled analysis and linker workers; they do not account
 for unrelated application processes or every helper thread in system libraries.
 
+## Incremental executable builds
+
+Run `taipanc app.tp --time-report -o app` twice, then change a function body
+and build again. Linux executable builds with more than one TIR function
+automatically use the native object cache. Use `--incremental` to include
+single-function programs or `--no-incremental` for a baseline that neither
+reads nor populates the object cache. Hiss still checks its executable and
+dependency graph first. When the compiler advertises incremental support,
+`hiss build --rebuild` also bypasses the compiler's object cache.
+
+Every compiler invocation repeats parsing, type checking, comptime, TIR
+construction, whole-program memory analysis, certificate checking and LLVM
+lowering. Only the native object emission step is incremental. After verifying
+the LLVM module, the backend groups definitions by source module. Each module
+key covers serialized LLVM bitcode, including target layout, used declarations,
+private data, task callbacks and the selected entry wrapper. A matching module
+manifest supplies its ordered function object keys. A module miss triggers
+a second lookup for each function. A changed callee body can leave the caller
+unchanged. A new ABI, different constant, checked-operation source offset or
+different memory plan that changes the emitted IR invalidates affected units.
+LLD always links the current set of objects when the compiler runs.
+
+The `--time-report` JSON includes `incremental`, `module_hits`, `module_misses`,
+`function_hits`, `function_misses` and `cache_write_errors`. Function hits include
+all functions served by module hits. For example, four functions in two modules
+can produce one module hit, one module miss, three function hits and one
+function miss after an edit. First builds may cost more due to partitioning
+and cache writes. ThinLTO, foreign bitcode bridges and unsupported shared
+private definitions retain their original code generation paths. Standalone
+`--emit-object` writes one object as before.
+
+The private cache lives in `$XDG_CACHE_HOME/taipanc/objects-v1` or
+`~/.cache/taipanc/objects-v1` by default. Use a trusted user cache directory
+because the files contain executable code. Entries are separated by compiler
+file identity, LLVM version and runtime mode. The backend checks each payload
+against a checksum bound to its key and replaces files atomically. Missing or
+damaged entries trigger regeneration. If a private cache directory cannot
+be created, the compiler uses the regular backend. Removing this directory
+discards cached code. There is currently no automatic size limit.
+
+To compare full builds with one-function edits across five synthetic modules,
+run `python3 tests/benchmark-incremental.py build/compiler/taipanc`. It measures
+one cold build and averages five edits, full builds and unchanged builds for
+each size. The timer includes process startup and linking. The benchmark
+checks the reuse counts and compares program output outside the timed section.
+The separate parallelism benchmark disables object reuse for every sample.
+
 ## ThinLTO
 
 `--lto thin` / `--lto=thin` enables LLVM ThinLTO. The default `off` retains native
@@ -71,7 +118,7 @@ bitcode must be compatible with the LLVM version used by the compiler.
 
 This adds no persistent ThinLTO backend cache. Hiss still caches final executable
 results; LTO selection and resolved compiler thread limits are included in its
-build key. Function/module/object-level incremental compilation is not added.
+build key.
 Parallel LLVM lowering into a shared context is not attempted: LLD owns the
 independent backend contexts for the emitted partitions.
 

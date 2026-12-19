@@ -34,6 +34,7 @@ namespace taipan {
 namespace {
 using Clock = std::chrono::steady_clock;
 struct CompileStats {
+  IncrementalCodegen incremental;
   double frontend{}, tir{}, analysis{}, plan{}, backend{}, link{};
   unsigned limit{1}, analysis_threads{1}, codegen_units{1}, link_threads{1};
 };
@@ -50,6 +51,10 @@ double elapsed(Clock::time_point& start) {
 void report(const CompileStats& stats, const CompileOptions& options) {
   if (!options.time_report) return;
   std::cerr << "taipanc timings: " << llvm::formatv("{0}", llvm::json::Value(llvm::json::Object{
+      {"incremental", stats.incremental.status},
+      {"module_hits", stats.incremental.module_hits}, {"module_misses", stats.incremental.module_misses},
+      {"function_hits", stats.incremental.function_hits}, {"function_misses", stats.incremental.function_misses},
+      {"cache_write_errors", stats.incremental.write_errors},
       {"frontend_ms", stats.frontend}, {"tir_ms", stats.tir}, {"analysis_ms", stats.analysis},
       {"memory_plan_ms", stats.plan}, {"backend_ms", stats.backend}, {"link_ms", stats.link},
       {"thread_limit", stats.limit}, {"analysis_threads", stats.analysis_threads},
@@ -160,8 +165,24 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
                  "Call .join() on the task handle to choose when to wait.\n";
   }
   const auto bridges = output == OutputKind::Object || output == OutputKind::Llvm ? imports.compile_bridges() : std::vector<std::string>{};
+  // Keep the full semantic, TIR and memory proofs on every build. Attribute
+  // each lowered function to its source file, including specializations.
+  IncrementalCodegen* incremental = nullptr;
+  if (partitions && options.incremental.value_or(tir.functions.size() > 1)) {
+    if (options.thin_lto) stats.incremental.status = "thin-lto";
+    else if (!bridges.empty()) stats.incremental.status = "foreign-bridge";
+    else {
+      incremental = &stats.incremental;
+      const auto& files = frontend.sources.files;
+      for (const auto& function : tir.functions) {
+        const auto start = frontend.ast.function(function.id).span.start;
+        const auto end = std::ranges::upper_bound(files, start, {}, &SourceFile::base);
+        incremental->source_modules.push_back(end - files.begin());
+      }
+    }
+  }
   const auto llvm = emit_llvm(tir, plan, output == OutputKind::Object, test.empty() ? "main" : test, bridges,
-      {options.thin_lto, stats.limit, &stats.codegen_units, target.triple}, partitions);
+      {options.thin_lto, stats.limit, &stats.codegen_units, target.triple, incremental}, partitions);
   stats.backend = elapsed(clock);
   if (!statistics) report(stats, options);
   if (output == OutputKind::Check)
@@ -467,7 +488,7 @@ std::string native_build_inputs(std::string_view source, const CompileOptions& o
   // Header search and explicit link objects need fresh discovery. Omit
   // the graph unless all module lookups (including misses) are replayable.
   llvm::json::Object result{
-      {"version", 1}, {"cacheable", cacheable}, {"target", std::string(target.name)},
+      {"version", 1}, {"incremental", true}, {"cacheable", cacheable}, {"target", std::string(target.name)},
       {"entrypoint", entrypoint}, {"modules", std::move(modules)},
       {"files", std::move(files)}};
   if (cacheable && !source.empty() && imports.inputs().empty() && options.objects.empty()) {

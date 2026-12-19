@@ -96,6 +96,9 @@ if(BUILD_TESTING AND TAIPAN_BUILD_COMPILER)
             $<TARGET_FILE:taipanc> $<TARGET_FILE:taipan-tools> ${CMAKE_CURRENT_BINARY_DIR}/hiss/hiss
             ${TAIPAN_INTEROP_CLANG} $<TARGET_FILE:taipan_runtime>
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+        add_test(NAME native_incremental_pipeline COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-incremental.py
+            $<TARGET_FILE:taipanc> ${CMAKE_CURRENT_BINARY_DIR}/hiss/hiss ${CMAKE_CURRENT_BINARY_DIR})
         add_test(NAME native_parallel_pipeline COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-parallel.py
             $<TARGET_FILE:taipanc> ${CMAKE_CURRENT_BINARY_DIR}/hiss/hiss

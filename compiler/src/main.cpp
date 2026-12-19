@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
             std::cout << "--list-targets: show available targets in this build\n";
             std::cout << "--threads N|auto: maximum compiler/linker threads; small inputs stay serial\n";
             std::cout << "--lto thin|off: ThinLTO bitcode object and executable linking (default: off)\n";
+            std::cout << "--incremental | --no-incremental: enable or bypass executable object caching (default: auto)\n";
             std::cout << "--time-report: print stage times and selected parallelism as JSON on stderr\n";
             return 0;
         }
@@ -58,6 +59,8 @@ int main(int argc, char** argv) {
             if (value != "thin" && value != "off") { std::cerr << "--lto requires thin or off\n"; return 2; }
             options.thin_lto = value == "thin";
         }
+        else if (argument == "--incremental" || argument == "--no-incremental")
+            options.incremental = argument == "--incremental";
         else if (argument == "--time-report") options.time_report = true;
         else if (argument == "--check") output = taipan::OutputKind::Check;
         else if (argument == "--build-inputs") { build_inputs = true; output = taipan::OutputKind::Check; }

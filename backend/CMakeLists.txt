@@ -1,6 +1,6 @@
 find_package(LLVM REQUIRED CONFIG)
 find_package(Threads REQUIRED)
-add_library(taipan_backend STATIC src/backend/llvm/llvm.cpp)
+add_library(taipan_backend STATIC src/backend/llvm/llvm.cpp src/backend/llvm/incremental.cpp)
 add_library(taipan::backend ALIAS taipan_backend)
 target_compile_features(taipan_backend PUBLIC cxx_std_23)
 set_target_properties(taipan_backend PROPERTIES CXX_EXTENSIONS OFF)

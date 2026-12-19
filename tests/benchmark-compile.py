@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='taipan compile benchmark ') as temporar
                 for repeat in range(args.repeats):
                     binary = directory / 'program'
                     start = time.perf_counter()
-                    result = subprocess.run([str(compiler), str(source), '--threads', str(threads), '--lto', lto,
+                    result = subprocess.run([str(compiler), str(source), '--no-incremental', '--threads', str(threads), '--lto', lto,
                         '--time-report', '-o', str(binary)], capture_output=True, timeout=120)
                     assert result.returncode == 0, result.stderr.decode()
                     wall = (time.perf_counter() - start) * 1000

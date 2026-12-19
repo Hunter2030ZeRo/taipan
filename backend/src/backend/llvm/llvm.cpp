@@ -4,6 +4,7 @@
 #include <llvm/Support/MD5.h>
 #include <llvm/Transforms/Utils/SplitModule.h>
 #include "backend/llvm/llvm.hpp"
+#include "backend/llvm/incremental.hpp"
 #include "backend/llvm/builtins.hpp"
 #include "analysis/release.hpp"
 
@@ -1537,12 +1538,14 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             original->setLinkage(llvm::Function::InternalLinkage);
         }
     }
+    llvm::Function* wrapped_entry = nullptr;
     if (auto* source_main = module.getFunction(llvm::StringRef(entrypoint.data(), entrypoint.size()));
             source_main && source_main->getReturnType()->isVoidTy()) {
         if (!source_main->arg_empty()) {
             throw DiagnosticError(DiagnosticKind::Internal,
                 "None main with parameters reached LLVM backend", {});
         }
+        wrapped_entry = source_main;
         source_main->setName(".taipan.main");
         source_main->setLinkage(llvm::Function::InternalLinkage);
         auto* entry = llvm::Function::Create(
@@ -1652,14 +1655,12 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         return {};
     }
     if (object) {
-        llvm::SmallVector<char, 0> bytes;
-        llvm::raw_svector_ostream stream(bytes);
-        llvm::legacy::PassManager passes;
-        if (machine->addPassesToEmitFile(passes, stream, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-            throw DiagnosticError(DiagnosticKind::Internal, "target cannot emit object files", {});
+        if (partitions && options.incremental && bridges.empty()
+                && emit_incremental(module, *machine, functions, wrapped_entry, *options.incremental, *partitions)) {
+            if (options.used_units) *options.used_units = partitions->size();
+            return {};
         }
-        passes.run(module);
-        return std::string(bytes.begin(), bytes.end());
+        return emit_native_object(module, *machine);
     }
     std::string output;
     llvm::raw_string_ostream stream(output);
