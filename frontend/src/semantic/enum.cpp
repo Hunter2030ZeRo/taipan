@@ -13,13 +13,14 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
                            const std::function<void(AstStructId)>& layout_struct, Span span) {
     const auto kind = model_.types.get(type).kind;
     if (kind == TypeKind::Struct) { layout_struct(struct_types_.at(type)); return; }
-    if (kind == TypeKind::Box || model_.types.is_lock(type)) {
+    // Layout does not descend through an owning indirection. Validate
+    // forward-declared payloads after all nominal fields have been filled.
+    if (kind == TypeKind::Box) return;
+    if (model_.types.is_lock(type)) {
         // The payload may be a forward-declared struct at resolve_type().
         const auto element = model_.types.get(type).parameters.front();
         enum_layout(element, state, layout_struct, span);
-        if (kind == TypeKind::Box && !model_.types.is_plain_data(element))
-            throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element type", span);
-        if (model_.types.is_lock(type) && !model_.types.is_lock_payload(element))
+        if (!model_.types.is_lock_payload(element))
             throw DiagnosticError(DiagnosticKind::Semantic, "lock requires plain data, Buffer, Vec or Box", span);
         return;
     }
@@ -34,8 +35,6 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
         const auto element = model_.types.get(type).parameters.front();
         enum_layout(element, state, layout_struct, span);
         if (kind == TypeKind::Array) array_element_type(element, span);
-        if (kind == TypeKind::Optional && model_.types.has_mutable_resource(element))
-            throw DiagnosticError(DiagnosticKind::Semantic, "resource in Optional awaits aggregate ownership contracts", span);
         return;
     }
     if (kind != TypeKind::Enum || state[type] == 2) return;
@@ -64,15 +63,11 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
             // Result[None, E] carries the None value, not a void expression.
             const auto field_type = standard_result && field.type.name == "None"
                 && field.type.arguments.empty() && !field.type.pointers ? model_.types.none() : resolve_type(field.type);
-            if (model_.types.get(field_type).resource)
-                throw DiagnosticError(DiagnosticKind::Semantic, "resource enum payload awaits aggregate ownership contracts", field.span);
             enum_layout(field_type, state, layout_struct, field.type.span);
-            if (model_.types.get(field_type).kind == TypeKind::Struct && model_.types.has_mutable_resource(field_type))
-                throw DiagnosticError(DiagnosticKind::Semantic, "resource enum payload awaits aggregate ownership contracts", field.span);
             if (model_.types.get(field_type).kind == TypeKind::Slice)
                 throw DiagnosticError(DiagnosticKind::Semantic, "Slice enum payload awaits aggregate lifetime contracts", field.span);
-            if (model_.types.is_storage(field_type) || field_type == model_.types.void_type() || model_.types.get(field_type).kind == TypeKind::Pointer)
-                throw DiagnosticError(DiagnosticKind::Semantic, "enum payload requires a value type or immutable str; Buffer aggregates await memory contracts", field.span);
+            if (model_.types.is_lock(field_type) || field_type == model_.types.void_type() || model_.types.get(field_type).kind == TypeKind::Pointer)
+                throw DiagnosticError(DiagnosticKind::Semantic, "enum payload requires a value or managed resource", field.span);
             fields.push_back(field_type);
             info.fields.push_back({field.name, field_type, field.span});
         }

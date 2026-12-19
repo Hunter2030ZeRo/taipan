@@ -323,6 +323,65 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         }
         if (function.inline_hint) functions.back()->addFnAttr(llvm::Attribute::InlineHint);
     }
+    // One drop function per concrete owning Box. Publish the declaration
+    // before descending into its payload so mutually recursive types terminate.
+    std::map<TypeId, llvm::Function*> box_drops;
+    std::function<llvm::Function*(TypeId)> box_drop = [&](TypeId box) {
+        if (auto it = box_drops.find(box); it != box_drops.end()) return it->second;
+        llvm::IRBuilderBase::InsertPointGuard restore(builder);
+        auto* signature = llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false);
+        auto* drop = llvm::Function::Create(signature, llvm::Function::InternalLinkage, "taipan.box.drop", module);
+        box_drops.emplace(box, drop);
+        auto* start = llvm::BasicBlock::Create(context, "entry", drop);
+        auto* next = llvm::BasicBlock::Create(context, "next", drop);
+        auto* body = llvm::BasicBlock::Create(context, "payload", drop);
+        auto* done = llvm::BasicBlock::Create(context, "done", drop);
+        builder.SetInsertPoint(start);
+        builder.CreateBr(next);
+        builder.SetInsertPoint(next);
+        auto* current = builder.CreatePHI(builder.getPtrTy(), 2);
+        current->addIncoming(drop->getArg(0), start);
+        builder.CreateCondBr(builder.CreateIsNull(current), done, body);
+        builder.SetInsertPoint(body);
+        const auto payload = tir.types.get(box).parameters.front();
+        auto* contents = builder.CreateLoad(type(payload), current);
+        auto free = module.getOrInsertFunction("__taipan_alloc_free", signature);
+        builder.CreateCall(free, {current});
+        llvm::Value* tail = nullptr;
+        // The inactive payloads of tagged values are zero-initialized.
+        // Loop over one self edge to drop long linked lists in constant stack.
+        auto destroy = [&](auto&& self, TypeId id, llvm::Value* value) -> void {
+            if (!tir.types.is_resource(id)) return;
+            if (id == box && !tail) { tail = value; return; }
+            if (tir.types.owns_children(id)) {
+                builder.CreateCall(box_drop(id), {value});
+            } else if (tir.types.is_owned_storage(id)) {
+                auto* data = id == tir.types.buffer() ? builder.CreateExtractValue(value, {0}) : value;
+                auto* release = llvm::BasicBlock::Create(context, "release", drop);
+                auto* resume = llvm::BasicBlock::Create(context, "resume", drop);
+                builder.CreateCondBr(builder.CreateIsNotNull(data), release, resume);
+                builder.SetInsertPoint(release);
+                auto name = tir.types.is_vec(id) ? "__taipan_vec_free" :
+                    tir.types.is_box(id) ? "__taipan_alloc_free" : "__taipan_buffer_free";
+                builder.CreateCall(module.getOrInsertFunction(name, signature), {data});
+                builder.CreateBr(resume);
+                builder.SetInsertPoint(resume);
+            } else {
+                const auto& fields = tir.types.get(id).parameters;
+                for (unsigned i = 0; i < fields.size(); ++i) if (tir.types.is_resource(fields[i]))
+                    self(self, fields[i], builder.CreateExtractValue(value, {i + unsigned(tir.types.is_sum(id))}));
+            }
+        };
+        destroy(destroy, payload, contents);
+        if (tail) {
+            current->addIncoming(tail, builder.GetInsertBlock());
+            builder.CreateBr(next);
+        } else builder.CreateBr(done);
+        builder.SetInsertPoint(done);
+        builder.CreateRetVoid();
+        return drop;
+    };
+
     incremental::Cache ir_cache;
     if (options.incremental && !options.incremental->ir_keys.empty())
         ir_cache.dir = incremental::cache_directory(options.incremental->freestanding);
@@ -343,6 +402,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 }
             }
         }
+        // Each incremental unit owns its local helper definitions.
+        if (options.incremental) box_drops.clear();
         const auto& memory = plan.functions[i];
         const auto& flow = flows[i];
         auto* target = functions.at(function.id.value);
@@ -423,13 +484,13 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             TypeId source_type;
             std::size_t leaf_count;
         };
-        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; bool box{}; std::optional<TypeId> lock{}; };
+        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; std::optional<TypeId> box{}; std::optional<TypeId> lock{}; };
         // Guards describe the active variant; inactive fields are initialized to zero.
         std::function<void(TypeId, llvm::Value*, llvm::Value*, std::vector<ResourceLeaf>&)> leaves;
         leaves = [&](TypeId id, llvm::Value* value, llvm::Value* active, std::vector<ResourceLeaf>& output) {
             if (!tir.types.is_resource(id)) return;
             if (tir.types.is_vec(id) || tir.types.is_box(id) || tir.types.is_lock(id)) {
-                output.push_back({value, active, builder.getTrue(), false, {}, tir.types.is_vec(id), tir.types.is_box(id), tir.types.is_lock(id) ? std::optional{id} : std::nullopt});
+                output.push_back({value, active, builder.getTrue(), false, {}, tir.types.is_vec(id), tir.types.is_box(id) ? std::optional{id} : std::nullopt, tir.types.is_lock(id) ? std::optional{id} : std::nullopt});
                 return;
             }
             if (id == tir.types.string() || id == tir.types.buffer()) {
@@ -522,7 +583,9 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         if (memory.buffer_lifetime && memory.buffer_lifetime->slots != buffer_slots.size())
             throw DiagnosticError(DiagnosticKind::Internal, "physical resource carrier count changed in LLVM lowering", {});
         const auto release_leaf = [&](const ResourceLeaf& leaf) {
-            if (leaf.native) {
+            if (leaf.box && tir.types.owns_children(*leaf.box)) {
+                builder.CreateCall(box_drop(*leaf.box), {leaf.data});
+            } else if (leaf.native) {
                 builder.CreateCall(functions.at(tir.types.get(*leaf.native).releaser->value), {leaf.data});
             } else {
                 if (leaf.lock) {
@@ -549,6 +612,36 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 builder.CreateCall(runtime, {leaf.data});
             }
         };
+        const managed::BoxPlan empty_boxes;
+        const auto& boxes = memory.managed_identity ? memory.managed_identity->boxes : empty_boxes;
+        // Logical paths omit the tag. Convert each component separately,
+        // including projections through nested Optional and Result values.
+        auto field_path = [&](TypeId id, const managed::Path& path) {
+            std::vector<unsigned> indices;
+            for (auto field : path) {
+                indices.push_back(field + unsigned(tir.types.is_sum(id)));
+                id = tir.types.get(id).parameters.at(field);
+            }
+            return indices;
+        };
+        std::map<std::size_t, std::vector<managed::Path>> loans;
+        for (const auto& ref : boxes.borrowed) {
+            const auto slot = (ref.value ? value_slots : place_slots).at(ref.index);
+            if (slot) loans[*slot].push_back(ref.path);
+        }
+        // Borrowed leaves never participate in release or retention. Erase
+        // them only from the cleanup projection, never the program value.
+        auto cleanup_value = [&](std::size_t index) {
+            const auto& slot = buffer_slots[index];
+            llvm::Value* projected = builder.CreateLoad(slot.type, slot.value);
+            if (auto it = loans.find(index); it != loans.end()) for (const auto& path : it->second) {
+                if (path.empty()) return static_cast<llvm::Value*>(llvm::Constant::getNullValue(slot.type));
+                const auto indices = field_path(slot.source_type, path);
+                auto* field = llvm::ExtractValueInst::getIndexedType(slot.type, indices);
+                projected = builder.CreateInsertValue(projected, llvm::Constant::getNullValue(field), indices);
+            }
+            return projected;
+        };
         using Releases = std::span<const BufferDrop>;
         auto discard_slot = [&](std::size_t index, const std::vector<ResourceLeaf>& retained, Releases actions,
                                 llvm::Value* replacement = nullptr) {
@@ -562,7 +655,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 [](const auto& drop) { return drop.action == BufferRelease::Guarded; });
             const auto conjunction = [&](llvm::Value* a, llvm::Value* b) { return builder.CreateAnd(a, b); };
             const auto negation = [&](llvm::Value* a) { return builder.CreateNot(a); };
-            auto* old = builder.CreateLoad(slot.type, slot.value);
+            auto* old = cleanup_value(index);
             std::vector<ResourceLeaf> owned;
             llvm::Value* active = builder.getTrue();
             if (guarded) active = builder.CreateLoad(builder.getInt1Ty(), slot.active);
@@ -578,7 +671,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 for (std::size_t j = 0; j < buffer_slots.size(); ++j) {
                     if (j == index) continue;
                     const auto& other = buffer_slots[j];
-                    leaves(other.source_type, builder.CreateLoad(other.type, other.value),
+                    leaves(other.source_type, cleanup_value(j),
                         builder.CreateLoad(builder.getInt1Ty(), other.active), others);
                 }
             }
@@ -595,7 +688,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 llvm::Value* release = taipan::release::candidate(leaf.active, leaf.heap, conjunction);
                 // A transferred field can leave its siblings active. Null is
                 // never a valid Buffer, Box or Vec allocation, even at size 0.
-                if (memory.managed_identity && !memory.managed_identity->lock_transfers.empty()
+                if (memory.managed_identity && (!memory.managed_identity->lock_transfers.empty() || !boxes.moves.empty() || !loans.empty())
                         && !leaf.string && !leaf.lock && !leaf.native)
                     release = conjunction(release, builder.CreateIsNotNull(leaf.data));
                 auto retain = [&](const ResourceLeaf& other) {
@@ -632,32 +725,40 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             builder.CreateStore(value, buffer_slots[index].value);
             builder.CreateStore(builder.getTrue(), buffer_slots[index].active);
         };
-        // Invalidate only aliases certified by libmemprove. At a CFG merge
-        // a slot may still contain an unrelated allocation on another path.
-        const auto transfer_to_lock = [&](ValueId site, ValueId arg, llvm::Value* payload) {
-            const auto& candidates = memory.managed_identity->lock_transfers.at(site.value);
-            const auto identity = [&](llvm::Value* value) {
-                return function.values[arg.value].type == tir.types.buffer() ? builder.CreateExtractValue(value, {0}) : value;
+        // Only the carriers named in the certificate relinquish storage.
+        // Branches may leave a different allocation in the same slot.
+        auto relinquish = [&](TypeId kind, llvm::Value* payload, const std::vector<managed::Carrier>& candidates) {
+            auto identity = [&](llvm::Value* v) {
+                return kind == tir.types.buffer() ? builder.CreateExtractValue(v, {0}) : v;
             };
             auto* moved = identity(payload);
             for (const auto& ref : candidates) {
                 const auto index = (ref.value ? value_slots : place_slots).at(ref.index).value();
                 const auto& slot = buffer_slots.at(index);
-                if (ref.value && ref.index == arg.value) {
-                    builder.CreateStore(builder.getFalse(), slot.active);
-                    continue;
-                }
+                const auto path = field_path(slot.source_type, ref.path);
                 auto* current = builder.CreateLoad(slot.type, slot.value);
-                llvm::Value* field = ref.path.empty() ? current : builder.CreateExtractValue(current, ref.path);
+                llvm::Value* field = path.empty() ? current : builder.CreateExtractValue(current, path);
                 auto* same = builder.CreateICmpEQ(identity(field), moved);
-                if (ref.path.empty()) {
+                if (path.empty()) {
                     auto* active = builder.CreateLoad(builder.getInt1Ty(), slot.active);
                     builder.CreateStore(builder.CreateAnd(active, builder.CreateNot(same)), slot.active);
                 } else {
                     auto* empty = llvm::Constant::getNullValue(field->getType());
                     auto* replacement = builder.CreateSelect(same, empty, field);
-                    builder.CreateStore(builder.CreateInsertValue(current, replacement, ref.path), slot.value);
+                    builder.CreateStore(builder.CreateInsertValue(current, replacement, path), slot.value);
                 }
+            }
+        };
+        auto transfer_to_lock = [&](ValueId site, ValueId arg, llvm::Value* payload) {
+            relinquish(function.values[arg.value].type, payload, memory.managed_identity->lock_transfers.at(site.value));
+        };
+        auto transfer_to_box = [&](ValueId site, ValueId arg, llvm::Value* payload) {
+            const auto type = function.values[arg.value].type;
+            for (const auto& [path, candidates] : boxes.moves.at(site.value)) {
+                auto kind = type;
+                for (auto field : path) kind = tir.types.get(kind).parameters.at(field);
+                auto* child = path.empty() ? payload : builder.CreateExtractValue(payload, field_path(type, path));
+                relinquish(kind, child, candidates);
             }
         };
         auto definition = [&](ValueId id, Span span) {
@@ -769,6 +870,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                             discard_slot(slot, retained, release_actions(slot));
                     }
                     for (const auto id : cleanup.values) {
+                        if (boxes.pins.contains(id.value)) continue; // Retain owner until frame cleanup.
                         const auto slot = *value_slots.at(id.value);
                         discard_slot(slot, retained, release_actions(slot));
                     }
@@ -1156,9 +1258,22 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         const auto allocate = module.getOrInsertFunction("__taipan_alloc_zeroed",
                             llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt64Ty()}, false));
                         emitted = builder.CreateCall(allocate, {count, builder.getInt64(stride), builder.getInt64(value.span.start)});
-                        if (box) builder.CreateStore(definition(builtin->arguments.at(0), value.span), emitted);
+                        if (box) {
+                            const auto arg = builtin->arguments.at(0);
+                            auto* payload = definition(arg, value.span);
+                            if (tir.types.is_resource(element)) transfer_to_box(id, arg, payload);
+                            builder.CreateStore(payload, emitted);
+                        }
                     } else if (builtin->builtin == BuiltinId::BoxGet) {
-                        emitted = builder.CreateLoad(type(value.type), definition(builtin->arguments.at(0), value.span));
+                        const auto arg = builtin->arguments.at(0);
+                        auto* owner = definition(arg, value.span);
+                        emitted = builder.CreateLoad(type(value.type), owner);
+                        if (boxes.moves.contains(id.value)) {
+                            transfer_to_box(id, arg, owner);
+                            auto free = module.getOrInsertFunction("__taipan_alloc_free",
+                                llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
+                            builder.CreateCall(free, {owner});
+                        }
                     } else if (builtin->builtin == BuiltinId::BoxSet) {
                         emitted = builder.CreateStore(definition(builtin->arguments.at(1), value.span),
                             definition(builtin->arguments.at(0), value.span));

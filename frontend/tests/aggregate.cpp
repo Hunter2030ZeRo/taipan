@@ -48,8 +48,8 @@ def use() -> None:
         require(format_source(format_source(source)) == format_source(source), "managed struct formatting not stable");
         (void)lint_source(source);
         const std::string record = "struct Record:\n    data: Buffer\n";
-        reject(record + "def f(value: Optional[Record]) -> None:\n    return\n", "aggregate ownership");
-        reject(record + "enum Bad:\n    Value(record: Record)\n", "aggregate ownership");
+        (void)taipan::analyze_source(record + "def f(value: Optional[Record]) -> None:\n    return\n");
+        (void)taipan::analyze_source(record + "enum Entry:\n    Value(record: Record)\n");
         reject("struct Bad:\n    pointer: i32*\n", "scalar-only value struct");
         reject("struct Bad:\n    view: Slice[i32]\n", "aggregate lifetime");
         reject("struct A:\n    b: B\nstruct B:\n    a: A\n    name: str\n", "recursive value struct");

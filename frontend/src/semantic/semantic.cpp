@@ -70,8 +70,8 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
     if (type.arguments.size() != 1)
       throw DiagnosticError(DiagnosticKind::Semantic, "Box requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
-    if (!model_.types.is_plain_data(element))
-      throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element type", type.span);
+    if (!model_.types.is_box_payload(element))
+      throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element or supported owned storage", type.span);
     return model_.types.box_type(element);
   }
   if (type.name == "Vec") {
@@ -86,6 +86,8 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
       if (!model_.types.is_copy_value(element))
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", type.span);
     }
+    if (model_.types.owns_children(element))
+      throw DiagnosticError(DiagnosticKind::Semantic, "Vec cannot copy a Box with managed children", type.span);
     return model_.types.vec_type(element);
   }
   if (type.name == "Array") {
@@ -105,12 +107,12 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
     if (type.arguments.size() != 1) throw DiagnosticError(DiagnosticKind::Semantic, "Optional requires exactly one type argument", type.span);
     const auto& argument = type.arguments.front();
     const auto element = argument.name == "None" && argument.arguments.empty() ? model_.types.none() : resolve_type(argument);
-    if (model_.types.has_mutable_resource(element) && element != model_.types.buffer())
-      throw DiagnosticError(DiagnosticKind::Semantic, "resource in Optional awaits aggregate ownership contracts", type.span);
+    if (model_.types.is_lock(element))
+      throw DiagnosticError(DiagnosticKind::Semantic, "Optional lock handles are not supported", type.span);
     if (model_.types.get(element).kind == TypeKind::Slice)
       throw DiagnosticError(DiagnosticKind::Semantic, "Slice in Optional awaits aggregate lifetime contracts", type.span);
-    if (element == model_.types.void_type() || element == model_.types.buffer() || model_.types.get(element).kind == TypeKind::Pointer)
-      throw DiagnosticError(DiagnosticKind::Semantic, "Optional currently requires a value type or immutable str; Buffer aggregates await memory contracts", type.span);
+    if (element == model_.types.void_type() || model_.types.get(element).kind == TypeKind::Pointer)
+      throw DiagnosticError(DiagnosticKind::Semantic, "Optional requires a value or managed resource", type.span);
     return model_.types.optional_type(element);
   }
   if (!type.arguments.empty()) throw DiagnosticError(DiagnosticKind::Semantic, "type arguments require a generic type", type.span);

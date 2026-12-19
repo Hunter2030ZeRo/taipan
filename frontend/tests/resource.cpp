@@ -85,7 +85,7 @@ int main() {
         reject(binding + "def bad(value: NativeBuffer) -> i32*:\n    return value.handle\n", "fields require unsafe");
         reject(binding + "def bad(value: NativeBuffer, p: i32*) -> None:\n    unsafe:\n        value.handle = p\n", "fixed after adoption");
         reject(binding + "def bad(value: NativeBuffer) -> i32**:\n    unsafe:\n        return &value.handle\n", "addresses are not exposed");
-        reject(binding + "def bad(value: Optional[NativeBuffer]) -> None:\n    return\n", "aggregate ownership");
+        (void)taipan::analyze_source(binding + "def observe(value: Optional[NativeBuffer]) -> None:\n    return\n");
         reject(binding + "def bad() -> None:\n    unsafe:\n        native_read(native_create(1))\n    native_read(native_create(1))\n", "FFI call requires unsafe");
         std::cout << "LLVM-free resource contract checks passed\n";
         return 0;

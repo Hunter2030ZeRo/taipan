@@ -59,9 +59,9 @@ int main() {
         reject("enum E:\n    A(x: E)\n", "recursive value enum");
         reject("enum E:\n    A(x: Optional[E])\n", "recursive value enum");
         reject("struct S:\n    x: E\nenum E:\n    A(x: S)\n", "recursive value struct");
-        reject("enum E:\n    A(x: Buffer)\n", "Buffer aggregates");
+        (void)taipan::analyze_source("enum E:\n    A(x: Buffer)\n");
         reject("struct S:\n    x: E\nenum E:\n    A(x: Self)\n", "unknown type: Self");
-        reject("def f(x: Optional[Buffer]) -> None:\n    return\n", "Buffer aggregates");
+        (void)taipan::analyze_source("def f(x: Optional[Buffer]) -> None:\n    return\n");
         reject("def f(x: Optional[i64, str]) -> None:\n    return\n", "exactly one type");
         reject("def f(x: Optional[i64]) -> i64:\n    return x\n", "expected i64");
         reject("def f(x: Optional[i64]) -> None:\n    if x is not None:\n        x = None\n        print(x + 1)\n", "print requires");

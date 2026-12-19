@@ -1,0 +1,47 @@
+from alloc import Box
+
+struct Node:
+    value: i32
+    next: Optional[Box[Node]]
+
+def sum_nodes(head: Box[Node]) -> i32:
+    item: auto = *head
+    tail: auto = item.next
+    if tail is not None:
+        return item.value + sum_nodes(tail)
+    return item.value
+
+enum Tree:
+    Leaf(value: i32)
+    Pair(left: Box[Tree], right: Box[Tree])
+
+def total(node: Box[Tree]) -> i32:
+    match *node:
+        case Tree.Leaf(value):
+            return value
+        case Tree.Pair(l, r):
+            return total(l) + total(r)
+
+def extract() -> Buffer:
+    # The local owner is consumed because its payload escapes by return.
+    owner: auto = Box[Buffer](Buffer(3))
+    return *owner
+
+def main() -> None:
+    one: auto = Box[Node](Node(1, None))
+    two: auto = Box[Node](Node(2, one))
+    head: auto = Box[Node](Node(3, two))
+    # Traversal borrows nodes. The same list can be read again.
+    print(sum_nodes(head))
+    print(sum_nodes(head))
+
+    tree: auto = Box[Tree](Tree.Pair(Box[Tree](Tree.Leaf(2)), Box[Tree](Tree.Leaf(40))))
+    print(total(tree))
+
+    saved: auto = extract()
+    saved.write(0, 42)
+    owner: auto = Box[Buffer](saved)
+    view: auto = *owner
+    owner = Box[Buffer](Buffer(5))
+    print(view.read(0))
+    print((*owner).length())

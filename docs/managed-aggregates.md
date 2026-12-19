@@ -113,8 +113,11 @@ aliases. String fields retain the existing runtime guard.
 
 ## Initial boundaries and verification
 
-Mutable managed resources inside enum/Optional/Array/Slice containers remain
-unsupported. Immutable-string-only structs can use the existing sum-type path.
+Enums, Optional and Result track managed fields by variant and field path.
+The [ownership example](../examples/ownership.tp) also shows recursive Box
+edges, repeated reads, and a return that consumes a local Box. Raw arrays
+and slices of owning aggregates remain unsupported. A Box whose payload
+owns resources cannot be copied into a vector or placed under a lock.
 Borrowed Slice fields, managed aggregate addresses, raw pointer returns into
 managed resources, long-lived native capture, parent/context destruction-order
 dependencies and concurrent/asynchronous access remain separate work. The
@@ -125,7 +128,7 @@ general user destructor facility.
 `frontend_aggregate_pipeline` verifies LLVM-free typing/formatting/generic shapes.
 `aggregate_pipeline` verifies field-sensitive conflicts and return dependencies.
 `native_aggregate_pipeline` exercises nested receivers, shared result/receiver
-resources, recursive getters, loops, string-only Optional values, C native handle
+resources, recursive getters, loops, managed sums, recursive trees, read and transfer conflicts, C native handle
 release counts, ELF/LLVM/object O0/O3, complete runtime ASan/UBSan, and Hiss
 check/test/build/cache behavior. An independent frontend consumer also accepts
 managed fields with LLVM discovery disabled.

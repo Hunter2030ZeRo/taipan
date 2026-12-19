@@ -123,10 +123,28 @@ native allocation or zero-copy code generation.
 
 The [allocation example](../examples/allocation.tp) uses two independent lifetimes.
 A `Box[T]` is a managed storage leaf. Its constructor creates a fresh identity,
-`*box` reads the payload by value and `*box = value` requests exclusive access. An alias
-marker preserves read-only Box bindings through aggregate projections and
-borrowed returns. The existing physical release planner chooses direct, skipped
-or guarded cleanup. The Box payload is plain data and needs no recursive drop.
+and plain payloads support value reads and exclusive writes. With managed
+payloads the identity analysis follows variant and struct projections, calls,
+receiver outputs and control-flow joins. Each dereference normally borrows.
+The certificate identifies non-owning slots and retains the corresponding
+owner operands until frame cleanup. An iteration cannot replace an operand
+while a dependent loan survives, including a loan through another Box.
+
+Returning a payload or moving it into another Box propagates a demand for
+ownership back through nested dereferences. Each move requires a local owner,
+disjoint payload fields and no conflicting live reference or Task reader.
+The verifier grounds the origin facts used for Box cleanup and checks the
+move, loan and retention sets. LLVM invalidates matching aliases, frees only
+the shell on extraction and recursively drops children on ordinary release.
+One self-edge uses a loop for linked lists. Branching and mutually recursive
+drops can still use stack proportional to depth. The guarded cleanup path
+handles managed boxes. These checks are C++ implementation rules. The Lean
+theorems do not establish correctness of recursive drop generation.
+
+Run `taipanc examples/ownership.tp --explain-memory` to inspect owner
+retention and transfers. The JSON report records `box_borrow`, `box_adopt`
+and `box_extract` at their source locations. Each entry denotes a static
+operation, including sites that execute repeatedly inside loops.
 
 A manual allocation produces a raw pointer outside that release plan.
 Pointer origin summaries propagate offsets, writes by `copy` and `fill`,

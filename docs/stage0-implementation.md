@@ -74,9 +74,9 @@ pointers held by other carriers, borrowed inputs or the return value. Aliased
 payload fields are freed once. This adds no GC or RC, and retains the existing
 carrier replacement/function-exit release timing and quadratic carrier scans.
 
-Supported payloads are concrete value types, scalar-only structs, nested enums,
-Optional and immutable str. Buffer aggregates and recursive by-value layouts are
-diagnosed. Guards, nested/literal integer/string/OR patterns, match expressions,
+Supported payloads include nested structs, enums, Optional, immutable str,
+Buffer, Vec, Box and external resources. Recursive layouts require indirection
+through [Box](../examples/ownership.tp). Guards, nested/literal integer/string/OR patterns, match expressions,
 enum methods/attributes/named constructor arguments
 remain unimplemented. Field-path refinement is not implemented.
 
@@ -129,7 +129,9 @@ currently limited to concrete value types, with stable function-local storage.
 [`core.ptr`, `core.mem` and `alloc`](specification.md#core-alloc) add typed nulls,
 element offsets, pointer comparisons, target layout queries, memory moves and
 byte fills. The hosted allocator provides automatic `Box[T]` cleanup and
-unsafe manual allocation. `*box` and `*box = value` are safe managed accesses.
+unsafe manual allocation. Plain payloads support safe reads and writes.
+Managed payloads are borrowed on read unless a transfer is proved. Replace
+the Box to change a managed payload.
 The same operators on `T*` retain raw load and store semantics. Managed resource addresses, pointer aggregates,
 integer-address conversions and function pointers remain unsupported. User FFI now
 has an initial unsafe C/C++ path described in [interop.md](interop.md). `&*p` and indirect
@@ -737,8 +739,8 @@ runtime/src/integer.c against Python, including exact binary64 division bits.
   ordinary Vec creation, append and cleanup.
 - [Buffer and Box evaluation](../examples/comptime-storage.tp) uses byte strings
   and typed payloads with compiler-local identities. Folded Buffer reads initialize
-  independent storage from length-checked raw bytes. Box retains its plain-data
-  restriction. Vectors copy either payload on insertion, replacement and indexed
+  independent storage from length-checked raw bytes. Only boxes without managed children
+  can be vector elements. Vectors copy either payload on insertion, replacement and indexed
   reads, including slice reads. Pop transfers ownership. Indexed writes update
   the element by copying, modifying and storing it back. Storage used only by
   the evaluator needs no runtime allocation. Unsafe operations, FFI, external

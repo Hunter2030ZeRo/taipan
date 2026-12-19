@@ -473,7 +473,7 @@ comptime:
         reject("comptime:\n    a: auto = Buffer(1)\n    a.write(0, 256)\n", "255");
         reject("comptime A: auto = Buffer(1)\ndef f() -> None:\n    A.write(0, 42)\n", "cannot modify");
         reject("from alloc import Box\ncomptime B: auto = Box[u8](1)\ndef f() -> None:\n    *B = 2\n", "cannot modify");
-        reject("from alloc import Box\ncomptime bad: auto = Box[Buffer](Buffer(1))\n", "plain data");
+        (void)taipan::analyze_source("from alloc import Box\ncomptime B: auto = Box[Buffer](Buffer(1))\n");
         reject("from alloc import Box\ncomptime:\n    a: auto = Box[i32](1)\n    b: auto = a\n    *b = 2\n", "read-only");
         reject(R"(comptime:
     data: auto = Vec[Buffer]()

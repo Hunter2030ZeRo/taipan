@@ -140,7 +140,7 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     borrowed = state.readonly.at(read->place.value);
                 } else if (acquires_vector_result(tir.types, value)) origin.insert(id.value);
                 else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call
-                    && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate
+                    && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate || call->builtin == BuiltinId::BoxGet
                         || call->builtin == BuiltinId::SyncCreate || call->builtin == BuiltinId::SyncReplace
                         || call->builtin == BuiltinId::SyncWrite
                         || call->builtin == BuiltinId::SyncRead)) {
@@ -148,7 +148,7 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     borrowed = call->builtin == BuiltinId::SyncRead;
                 }
                 else if (std::holds_alternative<TirCall>(value.kind)) origin.insert(id.value);
-                else if (std::holds_alternative<TirField>(value.kind)) origin.insert(id.value);
+                else if (std::holds_alternative<TirField>(value.kind) || std::holds_alternative<TirEnumField>(value.kind)) origin.insert(id.value);
                 else throw DiagnosticError(DiagnosticKind::Internal, "invalid Buffer value producer", value.span);
                 changed |= values[id.value] != origin || readonly[id.value] != borrowed;
                 values[id.value] = std::move(origin);
@@ -278,7 +278,9 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     if (arguments.size() != (write ? 2u : 1u) || !tir.types.is_box(create ? value.type : arg(0)))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box operation", value.span);
                     const auto element = tir.types.get(create ? value.type : arg(0)).parameters.front();
-                    if (!tir.types.is_plain_data(element) || (create ? arg(0) != element :
+                    if (write && tir.types.is_resource(element))
+                        throw DiagnosticError(DiagnosticKind::Semantic, "replace the owning Box instead of writing through a managed borrow", value.span);
+                    if (!tir.types.is_box_payload(element) || (create ? arg(0) != element :
                         write ? (arg(1) != element || value.type != tir.types.void_type()) : value.type != element))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box element", value.span);
                     writes[0] = write;

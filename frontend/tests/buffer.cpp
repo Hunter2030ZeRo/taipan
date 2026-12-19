@@ -105,10 +105,10 @@ def main() -> None:
         reject(body + "x: auto = Box[i32](value=1)\n", "one positional argument");
         reject(body + "x: auto = Box[i32](False)\n", "expected i32");
         reject(body + "x: auto = Box[i32, bool](7)\n", "exactly one element type");
-        for (const std::string element : {"str", "Buffer", "Box[i32]", "Vec[u8]", "i32*", "Slice[u8]", "Optional[i32]", "None"})
+        for (const std::string element : {"str", "i32*", "Slice[u8]", "None"})
             reject(imported + "def f(b: Box[" + element + "]) -> None:\n    return\n", "plain data element");
         reject(imported + "struct Holder:\n    b: Box[Data]\nstruct Data:\n    name: str\n", "plain data element");
-        reject(imported + "struct Node:\n    next: Box[Node]\n", "recursive value struct");
+        (void)taipan::analyze_source(imported + "struct Node:\n    next: Optional[Box[Node]]\n");
         std::cout << "Buffer and Box types, builtin signatures and inferred frontend access passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

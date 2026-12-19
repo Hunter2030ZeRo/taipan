@@ -243,7 +243,17 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
       report << "  managed summary: return dependencies=" << outputs << "; accessed parameter leaves=" << reads
              << "; written parameter leaves=" << writes << '\n';
     }
+    const auto& identity = plan.functions[i].managed_identity;
     for (std::size_t site = 0; site < function.values.size(); ++site) {
+      if (const auto* op = std::get_if<TirBuiltinCall>(&function.values[site].kind); identity && op) {
+        const auto& boxes = identity->boxes;
+        if (boxes.moves.contains(site))
+          report << "  Box value " << site << (op->builtin == BuiltinId::BoxCreate
+              ? " takes ownership of payload\n" : " transfers payload from local owner\n");
+        else if (op->builtin == BuiltinId::BoxGet && boxes.pins.contains(op->arguments.front().value))
+          report << "  Box value " << site << " borrows payload; retaining owner value "
+                 << op->arguments.front().value << " until frame cleanup\n";
+      }
       if (const auto* op = std::get_if<TirBuiltinCall>(&function.values[site].kind);
           op && (op->builtin == BuiltinId::SyncRead || op->builtin == BuiltinId::SyncWrite)) {
         const auto owner = function.values.at(op->arguments.front().value).type;
@@ -338,7 +348,8 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
     for (std::size_t block = 0; block < plan.functions[i].cleanups.size(); ++block)
       for (const auto& cleanup : plan.functions[i].cleanups[block]) {
         report << "  RAII cleanup: block " << block << " before instruction " << cleanup.before_instruction << "; values:";
-        for (const auto id : cleanup.values) report << ' ' << id.value;
+        for (const auto id : cleanup.values)
+          if (!identity || !identity->boxes.pins.contains(id.value)) report << ' ' << id.value;
         report << "; bindings:";
         for (const auto id : cleanup.places) report << ' ' << id.value;
         if (!cleanup.tasks.empty()) {

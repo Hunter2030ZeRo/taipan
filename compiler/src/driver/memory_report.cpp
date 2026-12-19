@@ -62,6 +62,15 @@ Array decisions(const SourceMap& sources, const TirFunction& function,
                     {"location", location(sources, value.span)},
                     {"bounds", memory.buffer_bounds && memory.buffer_bounds->direct.contains(id) ? "proven" : "runtime"}});
                 break;
+            case BuiltinId::BoxCreate:
+            case BuiltinId::BoxGet:
+                if (const auto& cert = memory.managed_identity) {
+                    if (cert->boxes.moves.contains(id))
+                        event(call->builtin == BuiltinId::BoxCreate ? "box_adopt" : "box_extract");
+                    else if (call->builtin == BuiltinId::BoxGet && cert->boxes.pins.contains(call->arguments.front().value))
+                        event("box_borrow");
+                }
+                break;
             case BuiltinId::SyncRead: event("shared_lock"); break;
             case BuiltinId::SyncWrite: event("exclusive_lock"); break;
             default: break;

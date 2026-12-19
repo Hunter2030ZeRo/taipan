@@ -125,6 +125,28 @@ void Semantic::declarations() {
     };
     for (const auto& structure : model_.structures) layout(structure.id);
     for (const auto& enumeration : model_.enums) enum_layout(enumeration.type, enum_layout_state, layout);
+    // Forward references below Box now have complete layouts. Check the
+    // enclosing containers too, since Vec cannot byte-copy an owning tree.
+    std::set<TypeId> validated;
+    const auto validate = [&](auto&& self, TypeId id, Span span) -> void {
+        const auto& types = model_.types;
+        const auto& type = types.get(id);
+        if (type.kind == TypeKind::Struct || type.kind == TypeKind::Enum || !validated.insert(id).second) return;
+        if (types.is_box(id) && !types.is_box_payload(type.parameters.front()))
+            throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element or supported owned storage", span);
+        if (types.is_vec(id)) {
+            const auto element = type.parameters.front();
+            if (types.owns_children(element) || (element != types.string() && !types.is_owned_storage(element) && !types.is_copy_value(element)))
+                throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", span);
+        }
+        if (type.kind == TypeKind::Array) array_element_type(type.parameters.front(), span);
+        for (auto child : type.parameters) self(self, child, span);
+    };
+    for (const auto& structure : model_.structures)
+        for (const auto& field : structure.fields) validate(validate, field.type, field.span);
+    for (const auto& enumeration : model_.enums)
+        for (const auto& variant : enumeration.variants)
+            for (const auto& field : variant.fields) validate(validate, field.type, field.span);
     for (std::size_t index = 0; index < ast_.functions().size(); ++index) {
         const auto& source = ast_.functions()[index];
         self_type_ = source.owner ? std::optional{model_.structures[source.owner->value].type} : std::nullopt;

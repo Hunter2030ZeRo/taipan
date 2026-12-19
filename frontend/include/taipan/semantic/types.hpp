@@ -194,8 +194,26 @@ public:
   bool is_lock(TypeId id) const { return get(id).kind == TypeKind::Mutex || get(id).kind == TypeKind::RwLock; }
   bool is_owned_storage(TypeId id) const { return id == buffer_ || is_vec(id) || is_box(id); }
   bool is_storage(TypeId id) const { return is_owned_storage(id) || is_lock(id); }
+  bool owns_children(TypeId id) const {
+    return is_box(id) && is_resource(get(id).parameters.front());
+  }
+  // A Box is a layout boundary. The payload can contain independently
+  // movable storage, but never a raw borrow or an opaque external owner.
+  bool is_box_payload(TypeId id) const {
+    std::vector<bool> visited(size());
+    std::function<bool(TypeId)> visit = [&](TypeId current) {
+      if (visited[current.value]) return true;
+      visited[current.value] = true;
+      const auto& t = get(current);
+      if (is_numeric(current) || current == bool_ || current == char_ || current == buffer_ || is_vec(current)) return true;
+      if (t.resource || (!is_box(current) && !is_sum(current) && t.kind != TypeKind::Struct && t.kind != TypeKind::Array)) return false;
+      for (auto child : t.parameters) if (!visit(child)) return false;
+      return true;
+    };
+    return visit(id);
+  }
   bool is_lock_payload(TypeId id) const {
-    return is_owned_storage(id) || is_plain_data(id);
+    return (is_owned_storage(id) && !owns_children(id)) || is_plain_data(id);
   }
   TypeId lock_type(TypeId element, bool readers) {
     const Type value{readers ? TypeKind::RwLock : TypeKind::Mutex, {element}, {},

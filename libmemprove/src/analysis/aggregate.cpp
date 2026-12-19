@@ -70,7 +70,7 @@ struct Shapes {
         auto& result = cache[id];
         const auto& type = types.get(id);
         if (types.is_storage(id) || type.resource || type.kind == TypeKind::Pointer || type.kind == TypeKind::Slice) result.emplace(Path{}, id);
-        else if (type.kind == TypeKind::Struct)
+        else if (type.kind == TypeKind::Struct || types.is_sum(id))
             for (std::uint32_t i = 0; i < type.parameters.size(); ++i)
                 for (const auto& [path, kind] : get(type.parameters[i])) result.emplace(prepend(i, path), kind);
         return result;
@@ -79,6 +79,8 @@ struct Shapes {
 struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> after; };
 struct AliasFlow {
     bool retain_all_captures{};
+    // These operand slots outlive lexical cleanup, matching LLVM retention.
+    std::set<std::size_t> pins;
     std::map<Carrier, std::size_t> ids;
     // One synthetic reader per Task site, after all ordinary carriers.
     // It can overlap several leaves without making them aliases of each other.
@@ -190,7 +192,13 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
             roots = source(slice->object, {});
         else if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && op->builtin == BuiltinId::PtrOffset)
             roots = source(op->arguments.front(), {});
-        else if (const auto* projection = std::get_if<TirField>(&value.kind))
+        else if (const auto* projection = std::get_if<TirEnumField>(&value.kind))
+            roots = source(projection->object, prepend(projection->index, path));
+        else if (const auto* variant = std::get_if<TirEnumConstruct>(&value.kind)) {
+            const auto offset = tir.types.variant_offset(value.type, variant->variant);
+            for (std::size_t i = 0; i < variant->arguments.size(); ++i)
+                if (prefix(path, offset + i)) roots = source(variant->arguments[i], Path(path.begin() + 1, path.end()));
+        } else if (const auto* projection = std::get_if<TirField>(&value.kind))
             roots = source(projection->object, tir.types.get(function.values[projection->object.value].type).resource ? Path{} : prepend(projection->index, path));
         else if (const auto* update = std::get_if<TirUpdateField>(&value.kind))
             roots = prefix(path, update->index) ? source(update->value, Path(path.begin() + 1, path.end())) : source(update->object, path);
@@ -223,14 +231,16 @@ void finish_readers(const TirBlock& block, std::size_t position, std::size_t& ne
             while (it != flow.ids.end() && it->first.value == value && it->first.index == index)
                 fresh(state, (it++)->second);
         };
-        for (const auto id : cleanup.values) forget(true, id.value);
+        for (const auto id : cleanup.values) if (!flow.pins.contains(id.value)) forget(true, id.value);
         for (const auto id : cleanup.places) forget(false, id.value);
     }
 }
 AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector<Summary>& summaries,
-                  Shapes& shapes, const std::vector<Aliases>* certificate = nullptr, bool retain_all = false) {
+                  Shapes& shapes, const std::vector<Aliases>* certificate = nullptr, bool retain_all = false,
+                  const std::set<std::size_t>& pins = {}) {
     AliasFlow result;
     result.retain_all_captures = retain_all;
+    result.pins = pins;
     for (std::size_t i = 0; i < function.places.size(); ++i)
         for (const auto& [path, kind] : shapes.get(function.places[i].type)) { (void)kind; result.ids.emplace(Carrier{false, i, path}, result.ids.size()); }
     for (std::size_t i = 0; i < function.values.size(); ++i)
@@ -331,6 +341,15 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                 } else if (const auto* view = std::get_if<TirSlice>(&value.kind)) {
                     data = result.values[view->object.value];
                     owners = result.owners[view->object.value];
+                } else if (const auto* projection = std::get_if<TirEnumField>(&value.kind)) {
+                    data = field(result.values[projection->object.value], projection->index);
+                    owners = field(result.owners[projection->object.value], projection->index);
+                } else if (const auto* variant = std::get_if<TirEnumConstruct>(&value.kind)) {
+                    const auto offset = tir.types.variant_offset(value.type, variant->variant);
+                    for (std::size_t i = 0; i < variant->arguments.size(); ++i) {
+                        insert_field(data, result.values[variant->arguments[i].value], offset + i);
+                        insert_field(owners, result.owners[variant->arguments[i].value], offset + i);
+                    }
                 } else if (const auto* projection = std::get_if<TirField>(&value.kind)) {
                     if (tir.types.get(function.values[projection->object.value].type).resource) {
                         if (tir.types.get(value.type).kind == TypeKind::Pointer) { data = result.values[projection->object.value]; owners = result.owners[projection->object.value]; }
@@ -483,7 +502,14 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
             if (const auto* read = std::get_if<TirRead>(&value.kind)) merge(live.places[read->place.value], needed);
             else if (const auto* view = std::get_if<TirSlice>(&value.kind)) all(view->object);
             else if (const auto* index = std::get_if<TirSliceIndex>(&value.kind)) all(index->object);
-            else if (const auto* projection = std::get_if<TirField>(&value.kind)) {
+            else if (const auto* projection = std::get_if<TirEnumField>(&value.kind)) {
+                for (const auto& path : needed) live.values[projection->object.value].insert(prepend(projection->index, path));
+            } else if (const auto* variant = std::get_if<TirEnumConstruct>(&value.kind)) {
+                const auto offset = tir.types.variant_offset(value.type, variant->variant);
+                for (std::size_t j = 0; j < variant->arguments.size(); ++j)
+                    for (const auto& path : needed) if (prefix(path, offset + j))
+                        live.values[variant->arguments[j].value].insert(Path(path.begin() + 1, path.end()));
+            } else if (const auto* projection = std::get_if<TirField>(&value.kind)) {
                 if (tir.types.get(function.values[projection->object.value].type).resource) live.values[projection->object.value].insert(Path{});
                 else for (const auto& path : needed) live.values[projection->object.value].insert(prepend(projection->index, path));
             } else if (const auto* update = std::get_if<TirUpdateField>(&value.kind)) {
@@ -748,6 +774,168 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
     return transfers;
 }
 
+// A Box owns a disjoint tree. Loading the payload borrows its leaves unless
+// the result escapes through a return. Such a load must consume a local owner.
+// The same transfer check admits creation from a last-use payload.
+BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
+                 const std::vector<Summary>& summaries, Shapes& shapes) {
+    const auto& types = tir.types;
+    const auto& values = f.values;
+    BoxPlan plan;
+    auto operation = [&](std::size_t i, BuiltinId op) {
+        const auto* call = std::get_if<TirBuiltinCall>(&values[i].kind);
+        return call && call->builtin == op && types.is_resource(values[call->arguments.at(0).value].type)
+            && (op == BuiltinId::BoxCreate || types.is_resource(values[i].type));
+    };
+    std::set<std::size_t> loads, takes;
+    bool creates = false;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (operation(i, BuiltinId::BoxGet)) loads.insert(i);
+        creates |= operation(i, BuiltinId::BoxCreate);
+    }
+    if (!creates && loads.empty()) return plan;
+    auto argument = [&](std::size_t i) { return std::get<TirBuiltinCall>(values[i].kind).arguments.front(); };
+    auto reject = [&](std::size_t i, const char* message) {
+        throw DiagnosticError(DiagnosticKind::Semantic, message, values[i].span);
+    };
+    // Propagate escape requirements back through nested dereferences. Each
+    // intermediate owner must independently pass the last-use check below.
+    std::vector<std::size_t> work;
+    auto require_owner = [&](const Origins& roots) {
+        for (const auto& root : roots)
+            if (!root.input && loads.contains(root.index) && takes.insert(root.index).second)
+                work.push_back(root.index);
+    };
+    for (const auto& [output, roots] : returned(f, flow)) require_owner(roots);
+    for (std::size_t i = 0; i < values.size(); ++i) if (operation(i, BuiltinId::BoxCreate))
+        for (const auto& [path, roots] : flow.values[argument(i).value]) require_owner(roots);
+    while (!work.empty()) {
+        const auto site = work.back();
+        work.pop_back();
+        require_owner(at(flow.values[argument(site).value], {}));
+    }
+    // A nested borrow depends on every outer owner, even when only the
+    // innermost leaf remains live at a loop backedge.
+    using Pins = std::set<std::size_t>;
+    std::map<std::size_t, Pins> dependencies;
+    for (auto i : loads) if (!takes.contains(i)) {
+        const auto owner = argument(i).value;
+        plan.pins.insert(owner);
+        dependencies[i].insert(owner);
+    }
+    bool changed;
+    do {
+        changed = false;
+        for (auto& [site, pins] : dependencies) {
+            const auto before = pins.size();
+            for (const auto& root : at(flow.values[argument(site).value], {}))
+                if (!root.input && dependencies.contains(root.index))
+                    merge(pins, dependencies.at(root.index));
+            changed |= pins.size() != before;
+        }
+    } while (changed);
+    std::map<Carrier, Pins> loans;
+    // Mark each non-owning carrier, including projections, forwarded calls
+    // and bindings. An ambiguous join cannot choose a static drop policy.
+    std::set<Carrier> owned;
+    auto classify = [&](bool value, std::size_t index, ValueId source) {
+        for (const auto& [path, roots] : flow.values[source.value]) {
+            const Carrier slot{value, index, path};
+            for (const auto& root : roots) {
+                if (!root.input && dependencies.contains(root.index)) {
+                    plan.borrowed.insert(slot);
+                    merge(loans[slot], dependencies.at(root.index));
+                } else owned.insert(slot);
+            }
+            if (plan.borrowed.contains(slot) && owned.contains(slot))
+                reject(source.value, "cannot mix an owned value and a borrowed Box field in one binding");
+        }
+    };
+    for (std::size_t i = 0; i < f.places.size(); ++i) if (f.places[i].parameter)
+        for (const auto& [path, kind] : shapes.get(f.places[i].type)) owned.insert({false, i, path});
+    for (std::uint32_t i = 0; i < values.size(); ++i) classify(true, i, ValueId{i});
+    for (const auto& block : f.blocks) for (const auto& instr : block.instructions)
+        if (const auto* assign = std::get_if<TirAssign>(&instr))
+            classify(false, assign->place.value, assign->value);
+
+    const auto alias = aliases(tir, f, summaries, shapes, nullptr, true, plan.pins);
+    const auto live = liveness(tir, f, summaries, shapes, nullptr, true);
+    for (auto block : analyze_control_flow(f).order) {
+        const auto& source = f.blocks[block.value];
+        auto relations = alias.incoming[block.value];
+        std::size_t next = 0;
+        for (std::size_t j = 0; j < source.instructions.size(); ++j) {
+            finish_readers(source, j, next, alias, relations);
+            const auto& instr = source.instructions[j];
+            if (const auto* site = std::get_if<ValueId>(&instr)) {
+                const auto i = site->value;
+                const auto& value = values[i];
+                const auto& after = live.after[block.value][j];
+                for (const auto& [target, path] : writes(f, value, summaries))
+                    if (plan.borrowed.contains({true, target.value, path}))
+                        reject(i, "cannot mutate a borrowed Box field");
+                auto forbid_escape = [&](ValueId arg) {
+                    for (const auto& [path, kind] : shapes.get(values[arg.value].type))
+                        if (plan.borrowed.contains({true, arg.value, path}))
+                            reject(i, "borrowed Box field cannot escape into a Task or lock");
+                };
+                if (const auto* task = std::get_if<TirTaskCreate>(&value.kind))
+                    for (auto arg : task->arguments) forbid_escape(arg);
+                if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op &&
+                    (op->builtin == BuiltinId::SyncCreate || op->builtin == BuiltinId::SyncReplace))
+                    forbid_escape(op->arguments.back());
+
+                // On a loop backedge an owner operand may be replaced before
+                // its previous loan dies. Do not overwrite such a pin.
+                if (plan.pins.contains(i)) {
+                    for (const auto& [slot, pins] : loans)
+                        if (pins.contains(i) && (slot.value ? after.values : after.places)[slot.index].contains(slot.path))
+                            reject(i, "a borrowed Box field is still live across a loop iteration");
+                }
+                if (takes.contains(i) || operation(i, BuiltinId::BoxCreate)) {
+                    const auto arg = argument(i).value;
+                    auto& move = plan.moves[i];
+                    for (const auto& [path, kind] : shapes.get(values[arg].type)) {
+                        const auto& roots = at(flow.values[arg], path);
+                        if (roots.empty()) continue; // Inactive variant.
+                        if (plan.borrowed.contains({true, arg, path}))
+                            reject(i, "cannot transfer a borrowed Box field");
+                        for (const auto& root : roots) {
+                            if (root.input) reject(i, "cannot transfer a borrowed parameter through Box");
+                            const auto* op = std::get_if<TirBuiltinCall>(&values[root.index].kind);
+                            if (op && (op->builtin == BuiltinId::SyncRead || op->builtin == BuiltinId::SyncWrite
+                                       || op->builtin == BuiltinId::SyncReplace))
+                                reject(i, "cannot transfer a protected value through Box");
+                        }
+                        const auto& links = relations.at(alias.ids.at({true, arg, path}));
+                        for (const auto& [slot, pins] : loans) {
+                            if (!(slot.value ? after.values : after.places)[slot.index].contains(slot.path)) continue;
+                            for (auto pin : pins)
+                                if (links.contains(alias.ids.at({true, pin, {}})))
+                                    reject(i, "cannot transfer a Box while its payload is borrowed");
+                        }
+                        const auto reader = links.lower_bound(alias.ids.size());
+                        if (reader != links.end() && *reader < alias.ids.size() + alias.readers.size())
+                            reject(i, "Box transfer conflicts with a live Task capture");
+                        for (const auto& [slot, index] : alias.ids) {
+                            if (!links.contains(index)) continue;
+                            if ((slot.value ? after.values : after.places)[slot.index].contains(slot.path))
+                                reject(i, "Box transfer conflicts with a live reference");
+                            if (slot.value && slot.index == arg && slot.path != path)
+                                reject(i, "a Box payload cannot own the same resource twice");
+                            const auto type = slot.value ? values[slot.index].type : f.places[slot.index].type;
+                            if (shapes.get(type).at(slot.path) == kind) move[path].push_back(slot);
+                        }
+                        check(!move[path].empty());
+                    }
+                }
+            }
+            transition(tir, f, instr, summaries, shapes, alias, relations);
+        }
+    }
+    return plan;
+}
+
 // Both modes share only the local transition/projection rules. The verifier
 // checks the supplied may facts with one replay of each block and grounds
 // owner candidates separately, without recomputing full inference.
@@ -778,7 +966,7 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
             if (function.foreign) {
                 check(claimed->summary == summary && claimed->flow.incoming.empty() && claimed->flow.values.empty()
                     && claimed->flow.owners.empty() && claimed->alias_in.empty() && claimed->live_in.empty()
-                    && claimed->lock_transfers.empty());
+                    && claimed->lock_transfers.empty() && claimed->boxes == BoxPlan{});
             } else if (active[id]) {
                 validate_summary(function, claimed->summary, shapes);
                 validate_origins(tir, function, claimed->flow, shapes);
@@ -934,9 +1122,19 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                 }
         }
         auto transfers = lock_transfers(tir, function, flow, summaries, shapes);
-        if (claimed) check(claimed->lock_transfers == transfers);
+        // Borrowed slots suppress drops. A may-origin overapproximation
+        // alone cannot justify this decision, so ground the plan on replay.
+        const bool check_boxes = claimed && std::ranges::any_of(function.values, [&](const auto& value) {
+            const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+            return op && (op->builtin == BuiltinId::BoxCreate || op->builtin == BuiltinId::BoxGet)
+                && tir.types.is_resource(value.type);
+        });
+        auto boxes = check_boxes ? box_plan(tir, function, origins(tir, function, summaries, shapes), summaries, shapes)
+                                 : box_plan(tir, function, flow, summaries, shapes);
+        if (claimed) check(claimed->lock_transfers == transfers && claimed->boxes == boxes);
         else {
             auto proved = std::make_shared<Certificate>();
+            proved->boxes = std::move(boxes);
             proved->lock_transfers = std::move(transfers);
             proved->summary = summary;
             proved->flow = std::move(flow);

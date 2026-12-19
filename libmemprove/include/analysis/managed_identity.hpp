@@ -43,7 +43,15 @@ struct Carrier { bool value{}; std::size_t index{}; Path path; auto operator<=>(
 // contain the transferred handle. A branch can leave an unrelated value
 // in the same slot, so only matching identities lose cleanup responsibility.
 using LockTransfers = std::map<std::size_t, std::vector<Carrier>>;
+struct BoxPlan {
+    // For each transfer site, group the proven aliases by payload path.
+    std::map<std::size_t, std::map<Path, std::vector<Carrier>>> moves;
+    std::set<Carrier> borrowed;
+    std::set<std::size_t> pins;
+    bool operator==(const BoxPlan&) const = default;
+};
 struct Certificate {
+    BoxPlan boxes;
     LockTransfers lock_transfers;
     Summary summary;
     Flow flow;
