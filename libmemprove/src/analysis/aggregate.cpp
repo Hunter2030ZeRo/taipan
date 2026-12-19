@@ -2,6 +2,7 @@
 #include "taipan/support/diagnostic.hpp"
 #include "taipan/support/array.h"
 #include "permission_rules.hpp"
+#include "container_rules.hpp"
 #include "operands.hpp"
 #include <algorithm>
 #include <map>
@@ -70,6 +71,11 @@ struct Shapes {
         if (const auto found = cache.find(id); found != cache.end()) return found->second;
         auto& result = cache[id];
         const auto& type = types.get(id);
+        // Keep the owning handle at {}. Nonempty paths summarize the
+        // possible backings of each borrowed field across all live rows.
+        if (types.is_vec(id) && types.contains_slice(id))
+            for (const auto& [path, kind] : get(type.parameters.front()))
+                if (types.get(kind).kind == TypeKind::Slice) result.emplace(path, kind);
         if (types.is_storage(id) || type.resource || type.kind == TypeKind::Pointer || type.kind == TypeKind::Slice) result.emplace(Path{}, id);
         else if (types.is_buffer_array(id)) {
             // Paths and LLVM extractvalue both use 32-bit field indices.
@@ -107,14 +113,35 @@ Sources array_sources(const TypeStore& types, const TirFunction& f, const TirVal
             sources.emplace_back(read->object, Path{i});
     } else if (const auto* update = std::get_if<TirArrayUpdate>(&value.kind)) {
         const auto i = position(update->object, update->index);
-        if (!i || *i != path.front()) sources.emplace_back(update->object, path);
-        if (!i || *i == path.front()) sources.emplace_back(update->value, Path{});
+        if (container_rules::selected[i.has_value()][i != path.front()]) sources.emplace_back(update->object, path);
+        if (container_rules::selected[i.has_value()][i == path.front()]) sources.emplace_back(update->value, Path{});
     }
     return sources;
 }
 bool array_operation(const TirValue& v) {
     return std::holds_alternative<TirArray>(v.kind) || std::holds_alternative<TirArrayIndex>(v.kind)
         || std::holds_alternative<TirArrayUpdate>(v.kind);
+}
+bool vector_store(const TirBuiltinCall& op) {
+    return op.builtin == BuiltinId::VecAppend || op.builtin == BuiltinId::VecWrite;
+}
+bool vector_load(const TirBuiltinCall& op) {
+    return op.builtin == BuiltinId::VecRead || op.builtin == BuiltinId::VecPop;
+}
+// A weak update keeps earlier rows, even on replacement or pop. A fresh
+// binding clears the summary. Mutating a caller's vector would require a
+// write-back lifetime contract, so only update a tracked local place.
+template<class Record>
+void store_views(const TirFunction& f, const TirValue& value, Shapes& shapes, Record record) {
+    const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+    if (!op || !vector_store(*op)) return;
+    const auto& target = f.values[op->arguments.front().value];
+    if (!shapes.types.contains_slice(target.type)) return;
+    const auto* read = std::get_if<TirRead>(&target.kind);
+    if (!read)
+        throw DiagnosticError(DiagnosticKind::Semantic, "store borrowed views through a local Vec binding", value.span);
+    for (const auto& [path, kind] : shapes.get(target.type))
+        if (!path.empty()) record(read->place.value, path, op->arguments.back());
 }
 struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> after; };
 struct AliasFlow {
@@ -174,6 +201,10 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
     const auto* id = std::get_if<ValueId>(&instruction);
     if (!id) return;
     const auto& value = function.values[id->value];
+    store_views(function, value, shapes, [&](auto place, const Path& path, ValueId row) {
+        const auto destination = flow.ids.at({false, place, path});
+        reference(state, destination, {destination, flow.ids.at({true, row.value, path})});
+    });
     if (const auto* join = std::get_if<TirTaskJoin>(&value.kind)) {
         finish_reader(flow, state, join->task);
         return;
@@ -235,6 +266,9 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
             for (const auto& [key, type] : shapes.get(function.values[slice->object.value].type))
                 roots.push_back(flow.ids.at({true, slice->object.value, key}));
         }
+        else if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && vector_load(*op)
+                 && tir.types.get(kind).kind == TypeKind::Slice)
+            roots = source(op->arguments.front(), path);
         else if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && op->builtin == BuiltinId::PtrOffset)
             roots = source(op->arguments.front(), {});
         else if (const auto* projection = std::get_if<TirEnumField>(&value.kind))
@@ -374,6 +408,9 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                 const auto* id = std::get_if<ValueId>(&instruction);
                 if (!id) continue;
                 const auto& value = function.values[id->value];
+                store_views(function, value, shapes, [&](auto place, const Path& path, ValueId row) {
+                    merge(state.values[place][path], at(result.values[row.value], path));
+                });
                 Data data; Owners owners;
                 if (const auto* read = std::get_if<TirRead>(&value.kind)) {
                     data = state.values[read->place.value];
@@ -439,7 +476,19 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                                 }
                     } else if (const auto* load = std::get_if<TirLoad>(&value.kind); load && tir.types.get(value.type).kind == TypeKind::Pointer) {
                         data = result.values[load->pointer.value]; owners = result.owners[load->pointer.value];
-                    } else for (const auto& [path, kind] : shapes.get(value.type)) data[path].insert({false, id->value, {}, {false, path}, kind});
+                    } else {
+                        const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+                        for (const auto& [path, kind] : shapes.get(value.type)) {
+                            if (op && tir.types.get(kind).kind == TypeKind::Slice) {
+                                if (op->builtin == BuiltinId::VecCreate) continue;
+                                if (vector_load(*op)) {
+                                    data[path] = at(result.values[op->arguments.front().value], path);
+                                    continue;
+                                }
+                            }
+                            data[path].insert({false, id->value, {}, {false, path}, kind});
+                        }
+                    }
                 }
                 if (mode == Mode::Replay) {
                     check(included(data, result.values[id->value]) && included(owners, result.owners[id->value])
@@ -543,9 +592,14 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
                 // slot would reintroduce cleanup responsibility after a move.
                 // A field projection only needs that subtree. Other fields
                 // can still be used after moving one of their siblings.
-                if (const auto* read = std::get_if<TirRead>(&value.kind))
+                if (const auto* read = std::get_if<TirRead>(&value.kind)) {
+                    // A later whole-record load would also recreate native
+                    // drop obligations, even for a scalar projection.
+                    if (tir.types.has_native(value.type))
+                        for (const auto& [path, kind] : shapes.get(value.type))
+                            if (tir.types.get(kind).resource) needed.insert(path);
                     merge(live.places[read->place.value], needed);
-                else if (const auto* field = std::get_if<TirField>(&value.kind)) {
+                } else if (const auto* field = std::get_if<TirField>(&value.kind)) {
                     for (const auto& [path, type] : shapes.get(value.type)) {
                         (void)type;
                         live.values[field->object.value].insert(prepend(field->index, path));
@@ -833,6 +887,7 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
     return transfers;
 }
 
+// The same certificate describes disjoint Box and native row transfers.
 // A Box owns a disjoint tree. Loading the payload borrows its leaves unless
 // the result escapes through a return. Such a load must consume a local owner.
 // The same transfer check admits creation from a last-use payload.
@@ -846,13 +901,23 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
         return call && call->builtin == op && types.is_resource(values[call->arguments.at(0).value].type)
             && (op == BuiltinId::BoxCreate || types.is_resource(values[i].type));
     };
-    std::set<std::size_t> loads, takes;
+    // An external handle has no clone operation. Its vector slot owns it
+    // until pop, replacement or drop. Only an indexed read creates a loan.
+    std::set<std::size_t> loads, takes, row_reads, row_stores;
     bool creates = false;
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (operation(i, BuiltinId::BoxGet)) loads.insert(i);
         creates |= operation(i, BuiltinId::BoxCreate);
+        if (const auto* op = std::get_if<TirBuiltinCall>(&values[i].kind)) {
+            if (op->builtin == BuiltinId::VecRead && types.has_native(values[i].type)) {
+                loads.insert(i);
+                row_reads.insert(i);
+            }
+            if (vector_store(*op) && types.has_native(values[op->arguments.back().value].type))
+                row_stores.insert(i);
+        }
     }
-    if (!creates && loads.empty()) return plan;
+    if (!creates && loads.empty() && row_stores.empty()) return plan;
     auto argument = [&](std::size_t i) { return std::get<TirBuiltinCall>(values[i].kind).arguments.front(); };
     auto reject = [&](std::size_t i, const char* message) {
         throw DiagnosticError(DiagnosticKind::Semantic, message, values[i].span);
@@ -862,8 +927,12 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
     std::vector<std::size_t> work;
     auto require_owner = [&](const Origins& roots) {
         for (const auto& root : roots)
-            if (!root.input && loads.contains(root.index) && takes.insert(root.index).second)
-                work.push_back(root.index);
+            if (!root.input && loads.contains(root.index)) {
+                if (row_reads.contains(root.index)) {
+                    if (types.get(root.kind).resource)
+                        reject(root.index, "cannot return a borrowed Vec resource; use pop() to take ownership");
+                } else if (takes.insert(root.index).second) work.push_back(root.index);
+            }
     };
     for (const auto& [output, roots] : returned(f, flow)) require_owner(roots);
     for (std::size_t i = 0; i < values.size(); ++i) if (operation(i, BuiltinId::BoxCreate))
@@ -902,13 +971,18 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
             const Carrier slot{value, index, path};
             for (const auto& root : roots) {
                 if (types.get(root.kind).kind == TypeKind::Slice) continue;
-                if (!root.input && dependencies.contains(root.index)) {
-                    plan.borrowed.insert(slot);
+                if (!root.input && dependencies.contains(root.index)
+                    && (!row_reads.contains(root.index) || types.get(root.kind).resource)) {
+                    // Slice paths (including the synthetic row summary)
+                    // pin the backing but never correspond to a drop slot.
+                    const auto& layout = shapes.get(values[source.value].type);
+                    if (types.get(layout.at(path)).kind != TypeKind::Slice)
+                        plan.borrowed.insert(slot);
                     merge(loans[slot], dependencies.at(root.index));
                 } else owned.insert(slot);
             }
             if (plan.borrowed.contains(slot) && owned.contains(slot))
-                reject(source.value, "cannot mix an owned value and a borrowed Box field in one binding");
+                reject(source.value, "cannot mix an owned value and a borrowed Box field or Vec resource in one binding");
         }
     };
     for (std::size_t i = 0; i < f.places.size(); ++i) if (f.places[i].parameter)
@@ -931,9 +1005,20 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
                 const auto i = site->value;
                 const auto& value = values[i];
                 const auto& after = live.after[block.value][j];
-                for (const auto& [target, path] : writes(f, value, summaries))
+                for (const auto& [target, path] : writes(f, value, summaries)) {
                     if (plan.borrowed.contains({true, target.value, path}))
-                        reject(i, "cannot mutate a borrowed Box field");
+                        reject(i, "cannot mutate a borrowed Box field or Vec resource");
+                    if (!types.restricted_vector(shapes.get(values[target.value].type).at(path))) continue;
+                    const auto& links = relations.at(alias.ids.at({true, target.value, path}));
+                    for (const auto& [slot, pins] : loans) {
+                        bool used = (slot.value ? after.values : after.places)[slot.index].contains(slot.path);
+                        if (const auto* call = std::get_if<TirCall>(&value.kind); slot.value && call)
+                            for (auto arg : call->arguments) used |= arg.value == slot.index;
+                        for (auto pin : pins)
+                            if (!container_rules::edit[used][links.contains(alias.ids.at({true, pin, {}}))])
+                                reject(i, "cannot change a Vec while a borrowed resource is still live");
+                    }
+                }
                 auto forbid_escape = [&](ValueId arg) {
                     for (const auto& [path, kind] : shapes.get(values[arg.value].type))
                         if (plan.borrowed.contains({true, arg.value, path}))
@@ -950,18 +1035,25 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
                 if (plan.pins.contains(i)) {
                     for (const auto& [slot, pins] : loans)
                         if (pins.contains(i) && (slot.value ? after.values : after.places)[slot.index].contains(slot.path))
-                            reject(i, "a borrowed Box field is still live across a loop iteration");
+                            reject(i, "a borrowed Box field or Vec resource is still live across a loop iteration");
                 }
-                if (takes.contains(i) || operation(i, BuiltinId::BoxCreate)) {
-                    const auto arg = argument(i).value;
+                const bool row = row_stores.contains(i);
+                if (row || takes.contains(i) || operation(i, BuiltinId::BoxCreate)) {
+                    const auto arg = row ? std::get<TirBuiltinCall>(value.kind).arguments.back().value : argument(i).value;
                     auto& move = plan.moves[i];
                     for (const auto& [path, kind] : shapes.get(values[arg].type)) {
+                        if (row && !types.get(kind).resource) continue;
                         const auto& roots = at(flow.values[arg], path);
                         if (roots.empty()) continue; // Inactive variant.
-                        if (plan.borrowed.contains({true, arg, path}))
-                            reject(i, "cannot transfer a borrowed Box field");
+                        const bool borrowed = plan.borrowed.contains({true, arg, path});
+                        if (!row && borrowed) reject(i, "cannot transfer a borrowed Box field");
+                        bool parameter = false;
                         for (const auto& root : roots) {
-                            if (root.input) reject(i, "cannot transfer a borrowed parameter through Box");
+                            if (root.input) {
+                                if (!row) reject(i, "cannot transfer a borrowed parameter through Box");
+                                parameter = true;
+                                continue;
+                            }
                             const auto* op = std::get_if<TirBuiltinCall>(&values[root.index].kind);
                             if (op && (op->builtin == BuiltinId::SyncRead || op->builtin == BuiltinId::SyncWrite
                                        || op->builtin == BuiltinId::SyncReplace))
@@ -979,10 +1071,19 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
                             reject(i, "Box transfer conflicts with a live Task capture");
                         for (const auto& [slot, index] : alias.ids) {
                             if (!links.contains(index)) continue;
-                            if ((slot.value ? after.values : after.places)[slot.index].contains(slot.path))
-                                reject(i, "Box transfer conflicts with a live reference");
-                            if (slot.value && slot.index == arg && slot.path != path)
-                                reject(i, "a Box payload cannot own the same resource twice");
+                            const auto& demand = (slot.value ? after.values : after.places)[slot.index];
+                            const bool duplicate = slot.value && slot.index == arg && slot.path != path;
+                            if (row) {
+                                if (!container_rules::transfer[borrowed || parameter][!demand.empty()][duplicate]) {
+                                    if (borrowed) reject(i, "cannot transfer a borrowed Vec resource");
+                                    if (parameter) reject(i, "cannot transfer a borrowed parameter into a Vec");
+                                    if (duplicate) reject(i, "a Vec row cannot own the same resource twice");
+                                    reject(i, "Vec transfer conflicts with a live reference");
+                                }
+                            } else {
+                                if (demand.contains(slot.path)) reject(i, "Box transfer conflicts with a live reference");
+                                if (duplicate) reject(i, "a Box payload cannot own the same resource twice");
+                            }
                             const auto type = slot.value ? values[slot.index].type : f.places[slot.index].type;
                             if (shapes.get(type).at(slot.path) == kind) move[path].push_back(slot);
                         }
@@ -1174,6 +1275,13 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                 } else {
                     const auto id = std::get<ValueId>(instruction);
                     const auto& value = function.values[id.value];
+                    if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && vector_store(*op)) {
+                        const auto target = op->arguments.front().value;
+                        if (tir.types.contains_slice(function.values[target].type))
+                            for (const auto& root : at(flow.values[target], {}))
+                                if (root.input) throw DiagnosticError(DiagnosticKind::Semantic,
+                                    "cannot store a borrowed view into a caller-owned Vec", value.span);
+                    }
                     for (const auto& [target, path] : writes(function, value, summaries)) {
                         mutate(target, path, value.span);
                     }
@@ -1208,6 +1316,8 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
         // alone cannot justify this decision, so ground the plan on replay.
         const bool check_boxes = claimed && std::ranges::any_of(function.values, [&](const auto& value) {
             const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+            if (op && (vector_store(*op) || op->builtin == BuiltinId::VecRead)
+                && tir.types.restricted_vector(function.values[op->arguments.front().value].type)) return true;
             return op && (op->builtin == BuiltinId::BoxCreate || op->builtin == BuiltinId::BoxGet)
                 && tir.types.is_resource(value.type);
         });

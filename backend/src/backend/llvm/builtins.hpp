@@ -79,7 +79,13 @@ inline llvm::Type* vector_storage_type(llvm::IRBuilder<>& builder, const TypeSto
 // only. The same walk emits the inverse operation for replacement and drop.
 template<class Type>
 llvm::Value* record_payload(llvm::IRBuilder<>& builder, llvm::Module& module, const TypeStore& types,
-                            TypeId id, Type& type, llvm::Value* value, bool drop) {
+                            TypeId id, Type& type, llvm::Value* value, bool drop,
+                            std::span<llvm::Function* const> functions = {}) {
+    if (types.get(id).resource) {
+        // The verified store moves this handle. A read only borrows it.
+        if (drop) builder.CreateCall(functions[types.get(id).releaser->value], {value});
+        return value;
+    }
     if (!types.is_resource(id)) return value;
     auto* ptr = builder.getPtrTy();
     auto* size = builder.getInt64Ty();
@@ -113,7 +119,7 @@ llvm::Value* record_payload(llvm::IRBuilder<>& builder, llvm::Module& module, co
     for (unsigned i = 0; i < count; ++i) {
         const auto child = shape.parameters.at(shape.kind == TypeKind::Array ? 0 : i);
         if (!types.is_resource(child)) continue;
-        auto* field = record_payload(builder, module, types, child, type, builder.CreateExtractValue(value, i), drop);
+        auto* field = record_payload(builder, module, types, child, type, builder.CreateExtractValue(value, i), drop, functions);
         if (!drop) value = builder.CreateInsertValue(value, field, i);
     }
     return value;
@@ -121,7 +127,8 @@ llvm::Value* record_payload(llvm::IRBuilder<>& builder, llvm::Module& module, co
 
 template<class Type>
 llvm::Value* create_record_vector(llvm::IRBuilder<>& builder, llvm::Module& module,
-                                  const TypeStore& types, TypeId element, Type& type, uint64_t stride) {
+                                  const TypeStore& types, TypeId element, Type& type, uint64_t stride,
+                                  std::span<llvm::Function* const> functions) {
     auto* ptr = builder.getPtrTy();
     auto emit = [&](bool drop) {
         llvm::IRBuilderBase::InsertPointGuard restore(builder);
@@ -131,18 +138,20 @@ llvm::Value* create_record_vector(llvm::IRBuilder<>& builder, llvm::Module& modu
             drop ? "taipan.record.drop" : "taipan.record.clone", module);
         builder.SetInsertPoint(llvm::BasicBlock::Create(module.getContext(), "entry", fn));
         auto* record = builder.CreateLoad(type(element), fn->getArg(drop ? 0 : 1));
-        auto* result = record_payload(builder, module, types, element, type, record, drop);
+        auto* result = record_payload(builder, module, types, element, type, record, drop, functions);
         if (!drop) builder.CreateStore(result, fn->getArg(0));
         builder.CreateRetVoid();
         return fn;
     };
     const auto create = module.getOrInsertFunction("__taipan_vec_create_record",
         llvm::FunctionType::get(ptr, {builder.getInt64Ty(), ptr, ptr}, false));
-    return builder.CreateCall(create, {builder.getInt64(stride), emit(false), emit(true)});
+    llvm::Value* clone = llvm::ConstantPointerNull::get(ptr);
+    if (!types.has_native(element)) clone = emit(false);
+    return builder.CreateCall(create, {builder.getInt64(stride), clone, emit(true)});
 }
 
 // Managed elements own their storage. Pop detaches the stored
-// value; a read through either a Vec or a Slice yields an independent value.
+// value. Reads clone ordinary managed fields and borrow foreign handles.
 template<class Type>
 llvm::Value* load_vector_element(llvm::IRBuilder<>& builder, llvm::Module& module,
         const TypeStore& types, TypeId element, Type& type, llvm::Value* slot, bool take) {
@@ -184,7 +193,8 @@ template<class Type, class Definition, class ArrayStorage, class CheckedInteger>
 llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module,
         const TypeStore& types, const TirFunction& function, const TirBuiltinCall& call,
         const TirValue& value, Type&& type, Definition&& definition,
-        ArrayStorage&& array_storage, CheckedInteger&& checked_integer) {
+        ArrayStorage&& array_storage, CheckedInteger&& checked_integer,
+        std::span<llvm::Function* const> functions) {
     auto builtin = call.builtin;
     auto argument_type = [&](std::size_t index) { return function.values.at(call.arguments.at(index).value).type; };
     auto argument = [&](std::size_t index) { return definition(call.arguments.at(index), value.span); };
@@ -244,7 +254,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         const auto element = types.get(value.type).parameters.front();
         const auto stride = module.getDataLayout().getTypeAllocSize(vector_storage_type(builder, types, element, type(element))).getFixedValue();
         if (types.get(element).kind == TypeKind::Struct && types.is_resource(element))
-            return create_record_vector(builder, module, types, element, type, stride);
+            return create_record_vector(builder, module, types, element, type, stride, functions);
         const auto kind = types.is_vec(element) ? TAIPAN_VEC_NESTED : element == types.string() ? TAIPAN_VEC_TEXT
             : element == types.buffer() || types.is_box(element) ? TAIPAN_VEC_BYTES : TAIPAN_VEC_PLAIN;
         const auto create = module.getOrInsertFunction("__taipan_vec_create",
@@ -296,7 +306,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
             }
             if (types.get(element).kind == TypeKind::Struct && types.is_resource(element)) {
                 auto* copy = record_payload(builder, module, types, element, type, item, false);
-                if (indexed) record_payload(builder, module, types, element, type, builder.CreateLoad(type(element), slot), true);
+                if (indexed) record_payload(builder, module, types, element, type, builder.CreateLoad(type(element), slot), true, functions);
                 return builder.CreateStore(copy, slot);
             }
             if (element != types.string()) return builder.CreateStore(item, slot);

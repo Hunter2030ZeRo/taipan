@@ -1,0 +1,169 @@
+"""Own fixed Buffer arrays and record vectors. Check field-view lifetimes."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+compiler, clang, runtime, root, work = [Path(p).resolve() for p in sys.argv[1:6]]
+embedded = sys.argv[6].upper() in ("ON", "TRUE", "1")
+
+
+def run(*args, error=None):
+    result = subprocess.run(list(map(str, args)), capture_output=True, text=True, timeout=120)
+    if error is None:
+        assert result.returncode == 0, (args, result.stderr)
+    else:
+        assert result.returncode > 0 and error in result.stderr, (args, error, result.stderr)
+        assert "internal compiler error" not in result.stderr
+    return result
+
+
+with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
+    base = Path(directory)
+    os.environ.update(XDG_CACHE_HOME=str(base / "cache"), ASAN_OPTIONS="detect_leaks=1", UBSAN_OPTIONS="halt_on_error=1")
+    binary, ir, bad = base / "run", base / "test.ll", base / "invalid.tp"
+    source = base / "main.tp"
+    source.write_bytes((root / "tests/native-loans.tp").read_bytes())
+    for name in ["native.h", "native.c", "binding.tp"]:
+        (base / name).write_bytes((root / "examples/resources" / name).read_bytes())
+    native = base / "native.o"
+    run(clang, "-c", base / "native.c", "-o", native)
+    expected = "11\n42\n11\n2\n24\n60\n42\n11\n11\n0\n"
+    if embedded:
+        for attempt in range(2):
+            report = run(compiler, source, "--incremental", "--time-report", "--link-object", native, "-o", binary)
+            stats = json.loads(report.stderr.split("taipanc timings: ")[1])
+            if attempt:
+                assert stats["ownership_hits"] and not stats["ownership_misses"] and stats["slice_hits"], stats
+            assert run(binary).stdout == expected
+    run(compiler, source, "--emit-llvm", "-o", ir)
+    libs = ["-pthread", "-licuuc", "-licudata", "-lm", "-o", binary]
+    run(clang, "-O3", ir, native, runtime, *libs)
+    assert run(binary).stdout == expected
+    ir.write_text(re.sub(r"(?m)^(define .*) \{$", r"\1 sanitize_address {", ir.read_text()))
+    run(clang, "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", ir,
+        base / "native.c", *sorted((root / "runtime/src").glob("*.c")), "-I" + str(root / "frontend/include"),
+        "-I" + str(root / "runtime/include"), *libs)
+    assert run(binary).stdout == expected
+
+    # Zero is a valid native representation, including in a mixed set of
+    # drop flags. Rebinding the vector must keep the prior read alive.
+    handles = base / "handles.tp"
+    handles.write_text("""@resource(release)
+struct Handle:
+    code: i32
+    def get(self) -> i32:
+        unsafe:
+            return self.code
+
+def release(h: Handle) -> None:
+    print(h.get())
+
+struct Pair:
+    first: Handle
+    second: Handle
+
+@no_alloc
+def peek(xs: Vec[Pair]) -> i32:
+    return xs[0].first.get()
+
+def main() -> None:
+    xs: auto = Vec[Pair]()
+    unsafe:
+        xs.append(Pair(Handle(0), Handle(1)))
+    assert(peek(xs) == 0)
+    unsafe:
+        xs[0] = Pair(Handle(2), Handle(3))
+    p: auto = xs.pop()
+    xs.append(p)
+    a: auto = xs[0]
+    xs = Vec[Pair]()
+    assert(a.first.get() == 2)
+""")
+    run(compiler, handles, "--emit-llvm", "-o", ir)
+    run(clang, "-O3", ir, runtime, *libs)
+    assert sorted(run(binary).stdout.splitlines()) == ["0", "1", "2", "3"]
+
+    row = """from binding import NativeBuffer, create
+struct Row:
+    item: NativeBuffer
+"""
+    stored = row + """def bad() -> None:
+    rows: auto = Vec[Row]()
+    h: auto = create(42)
+    old: auto = h
+    rows.append(Row(h))
+"""
+    view = """struct View:
+    data: Slice[i32]
+"""
+    invalid = [
+        ("""from std.sync import Mutex
+struct View:
+    data: Slice[i32]
+def bad() -> None:
+    xs: auto = Vec[View]()
+    guard: auto = Mutex[Vec[i32]](Vec[i32]())
+    with guard.lock() as vec:
+        xs.append(View(vec[:]))
+    print(xs[0].data[0])""", "protected Vec"),
+        (stored + "    print(old.read())", "transfer conflicts"),
+        (stored + "    rows.append(rows[0])", "transfer a borrowed"),
+        (stored + "    r: auto = rows[0]\n    r.item.add(1)", "borrowed"),
+        (stored + """    r: auto = rows[0]
+    rows[0] = Row(create(7))
+    print(r.item.read())""", "still live"),
+        (stored + """    other: auto = rows
+    r: auto = other[0]
+    rows.pop()
+    print(r.item.read())""", "still live"),
+        (row + """def bad(rows: Vec[Row]) -> NativeBuffer:
+    return rows[0].item""", "use pop()"),
+        (row + """def bad(h: NativeBuffer) -> None:
+    rows: auto = Vec[Row]()
+    rows.append(Row(h))""", "borrowed parameter"),
+        (row + """struct Pair:
+    a: NativeBuffer
+    b: NativeBuffer
+def bad() -> None:
+    rows: auto = Vec[Pair]()
+    h: auto = create(7)
+    rows.append(Pair(h, h))""", "same resource twice"),
+        (row + """def bad() -> None:
+    rows: auto = Vec[Vec[Row]]()""", "cannot clone"),
+        (view + """def bad() -> Vec[View]:
+    a: Array[i32, 1] = [1]
+    xs: auto = Vec[View]()
+    xs.append(View(a[:]))
+    return xs""", "function-local"),
+        (view + """def bad(xs: Vec[View]) -> None:
+    a: Array[i32, 1] = [1]
+    xs.append(View(a[:]))""", "caller-owned"),
+        (view + """def bad(flag: bool, s: Slice[i32]) -> View:
+    xs: auto = Vec[View]()
+    xs.append(View(s))
+    if flag:
+        a: Array[i32, 1] = [1]
+        xs[0] = View(a[:])
+    return xs.pop()""", "function-local"),
+        (view + """def bad() -> None:
+    a: auto = Vec[i32]()
+    a.append(1)
+    xs: auto = Vec[View]()
+    xs.append(View(a[:]))
+    v: auto = xs.pop()
+    a.append(2)
+    print(v.data[0])""", "live aggregate"),
+        (view + """def bad() -> None:
+    xs: auto = Vec[View]()
+    for i in range(3):
+        a: Array[i32, 1] = [1]
+        xs.append(View(a[:]))
+    print(xs[0].data[0])""", "loop iteration"),
+    ]
+    for program, diagnostic in invalid:
+        bad.write_text(program + "\n")
+        run(compiler, bad, "--check", error=diagnostic)

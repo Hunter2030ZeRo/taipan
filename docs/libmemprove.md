@@ -350,19 +350,39 @@ can select any element. An update conservatively joins the old and new origins
 at every possible destination. The guarded RAII path retains aliases through
 element replacement, slice backing storage and return.
 
-A vector owns independent snapshots of its records. LLVM emits typed clone
-and drop callbacks only for records with managed fields. A nested vector clone
-uses the same callbacks. Indexed reads clone, replacement clones before dropping
-the old contents, and pop detaches the stored record. Borrowed fields, foreign
-handles without a clone contract, locks and boxes with owned children cannot
-enter this representation.
+A record vector applies a policy to each field. Ordinary managed fields use
+typed snapshots. Native `@resource` leaves move at the final use of a local
+owner. The checker rejects live aliases, duplicate paths, borrowed inputs
+and attempts to adopt an indexed loan. An indexed read or iteration pins the
+vector and borrows only the native leaves. Pop detaches the record and
+transfers those leaves. The move certificate lists the possible carriers.
+The backend checks their identities on the executed path and tracks native
+drop permission separately, since even zero can be a valid handle. Replacement
+and vector destruction invoke the declared releaser. No clone callback is
+available for native records.
 
 A Slice field carries its input field path or a local construction site in the
 managed identity analysis. The slice pass checks ordinary and receiver returns
 against these origins. Backwards field demand prevents reuse of a local backing
 slot across an outstanding loan. The same alias edges constrain mutation and
-unlock. The new checks and generated clone/drop code are C++ implementation
-rules outside the scope of the existing Lean proofs.
+unlock. For Vec, the empty path denotes the owner. Nonempty paths summarize
+the possible backings of each Slice field across rows. A store joins origins
+and alias edges into a local binding. Read and pop preserve those origins.
+Replacement and pop do not subtract origins, which can conservatively prolong
+a loan. A store through a borrowed parameter needs a write-back contract and
+is rejected. Vectors carrying either policy cannot themselves be sliced,
+cloned as nested elements, captured by tasks or put into a Box or lock.
+
+[Containers.lean](../libmemprove/proof/Containers.lean) proves that valid
+traces of one native identity preserve the owner while readers are active
+and count exactly one release if the trace ends released. It also proves
+the last-use predicate, coverage under weak updates, the caller-origin
+condition for escaping views and conservative selection for fixed array
+updates. Proof-enabled builds compare the generated decisions with the
+header used by both inference and replay. These results assume sound alias,
+liveness and origin facts and faithful runtime operations. They do not prove
+that every execution terminates or releases its resources, or verify the
+C++ analysis, LLVM lowering or external release functions end to end.
 
 ## Array logical value identity and shared backing
 
@@ -555,6 +575,7 @@ committed header with:
 ```sh
 cd libmemprove
 lean -DwarningAsError=true --run proof/Initialization.lean src/analysis/initialization_rules.hpp
+lean -DwarningAsError=true --run proof/Containers.lean src/analysis/container_rules.hpp
 lean -DwarningAsError=true --run proof/Permissions.lean src/analysis/permission_rules.hpp
 lean -DwarningAsError=true --run proof/Execution.lean src/analysis/execution_rules.hpp
 lean -DwarningAsError=true --run proof/Release.lean include/analysis/release_rules.hpp

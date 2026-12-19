@@ -86,6 +86,8 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
       if (!model_.types.is_vector_element(element))
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", type.span);
     }
+    if (model_.types.restricted_vector(element))
+      throw DiagnosticError(DiagnosticKind::Semantic, "nested Vec cannot clone native resources or borrowed views", type.span);
     if (model_.types.owns_children(element))
       throw DiagnosticError(DiagnosticKind::Semantic, "Vec cannot copy a Box with managed children", type.span);
     return model_.types.vec_type(element);
@@ -100,7 +102,7 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
   if (type.name == "Slice") {
     if (type.arguments.size() != 1) throw DiagnosticError(DiagnosticKind::Semantic, "Slice requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
-    if (!model_.types.is_vector_element(element))
+    if (!model_.types.is_vector_element(element) || model_.types.has_native(element) || model_.types.contains_slice(element))
       throw DiagnosticError(DiagnosticKind::Semantic, "Slice elements require supported Array or Vec elements", type.span);
     return model_.types.slice_type(element);
   }
@@ -506,6 +508,8 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     if (slice) {
       const auto owner = known_type(slice->object);
       if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice || model_.types.is_vec(*owner))) {
+        if (model_.types.restricted_vector(*owner))
+          throw DiagnosticError(DiagnosticKind::Semantic, "cannot slice a Vec with native resources or borrowed views", expr.span);
         expression(slice->object, owner);
         for (const auto item : {slice->start, slice->stop, slice->step}) if (item) expression(*item, model_.types.i64());
         if (slice->step) if (const auto constant = constant_integer(*slice->step); constant && constant->bits == 0)

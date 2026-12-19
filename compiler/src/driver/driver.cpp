@@ -247,7 +247,11 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
     for (std::size_t site = 0; site < function.values.size(); ++site) {
       if (const auto* op = std::get_if<TirBuiltinCall>(&function.values[site].kind); identity && op) {
         const auto& boxes = identity->boxes;
-        if (boxes.moves.contains(site))
+        if (op->builtin == BuiltinId::VecRead && boxes.pins.contains(op->arguments.front().value))
+          report << "  Vec value " << site << " borrows native resources from value " << op->arguments.front().value << '\n';
+        else if ((op->builtin == BuiltinId::VecAppend || op->builtin == BuiltinId::VecWrite) && boxes.moves.contains(site))
+          report << "  Vec store " << site << " takes ownership of native resources\n";
+        else if (boxes.moves.contains(site))
           report << "  Box value " << site << (op->builtin == BuiltinId::BoxCreate
               ? " takes ownership of payload\n" : " transfers payload from local owner\n");
         else if (op->builtin == BuiltinId::BoxGet && boxes.pins.contains(op->arguments.front().value))

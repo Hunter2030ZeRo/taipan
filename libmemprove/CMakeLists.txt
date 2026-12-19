@@ -59,6 +59,8 @@ if(memprove_lean_available)
     set(proof_dir ${CMAKE_CURRENT_SOURCE_DIR}/proof)
     set(native_rules ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/initialization_rules.hpp)
     set(generated_rules ${CMAKE_CURRENT_BINARY_DIR}/initialization_rules.hpp)
+    set(native_containers ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/container_rules.hpp)
+    set(generated_containers ${CMAKE_CURRENT_BINARY_DIR}/container_rules.hpp)
     set(native_permissions ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/permission_rules.hpp)
     set(generated_permissions ${CMAKE_CURRENT_BINARY_DIR}/permission_rules.hpp)
     set(native_execution ${CMAKE_CURRENT_SOURCE_DIR}/src/analysis/execution_rules.hpp)
@@ -71,9 +73,11 @@ if(memprove_lean_available)
     set(generated_buffer_bounds ${CMAKE_CURRENT_BINARY_DIR}/buffer_bounds_rules.hpp)
     set(verified_stamp ${CMAKE_CURRENT_BINARY_DIR}/initialization_rules.verified)
     add_custom_command(OUTPUT ${verified_stamp}
-        BYPRODUCTS ${generated_rules} ${generated_permissions} ${generated_execution} ${generated_release}
+        BYPRODUCTS ${generated_rules} ${generated_containers} ${generated_permissions} ${generated_execution} ${generated_release}
             ${generated_buffer_lifetime} ${generated_buffer_bounds}
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Initialization.lean ${generated_rules}
+        COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Containers.lean ${generated_containers}
+        COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_containers} ${native_containers}
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Permissions.lean ${generated_permissions}
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Execution.lean ${generated_execution}
         COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true --run Release.lean ${generated_release}
@@ -89,6 +93,7 @@ if(memprove_lean_available)
         COMMAND ${CMAKE_COMMAND} -E compare_files ${generated_buffer_bounds} ${native_buffer_bounds}
         COMMAND ${CMAKE_COMMAND} -E touch ${verified_stamp}
         DEPENDS ${proof_dir}/Initialization.lean ${proof_dir}/Permissions.lean ${proof_dir}/Execution.lean
+            ${proof_dir}/Containers.lean ${native_containers}
             ${proof_dir}/Release.lean ${proof_dir}/Identity.lean ${proof_dir}/ManagedIdentity.lean
             ${native_rules} ${native_permissions} ${native_execution} ${native_release}
             ${proof_dir}/BufferLifetime.lean ${native_buffer_lifetime}
@@ -122,6 +127,8 @@ if(BUILD_TESTING)
     if(memprove_lean_available)
         add_test(NAME memprove_initialization_theorem
             COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Initialization.lean)
+        add_test(NAME memprove_container_theorem
+            COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Containers.lean)
         add_test(NAME memprove_permission_theorem
             COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true Permissions.lean)
         add_test(NAME memprove_execution_theorem
@@ -136,7 +143,7 @@ if(BUILD_TESTING)
             COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true BufferLifetime.lean)
         add_test(NAME memprove_buffer_bounds_theorem
             COMMAND ${TAIPAN_LEAN_EXECUTABLE} -DwarningAsError=true BufferBounds.lean)
-        set_tests_properties(memprove_initialization_theorem memprove_permission_theorem memprove_execution_theorem memprove_release_theorem memprove_identity_theorem memprove_managed_identity_theorem
+        set_tests_properties(memprove_container_theorem memprove_initialization_theorem memprove_permission_theorem memprove_execution_theorem memprove_release_theorem memprove_identity_theorem memprove_managed_identity_theorem
             memprove_buffer_lifetime_theorem memprove_buffer_bounds_theorem
             PROPERTIES WORKING_DIRECTORY ${proof_dir})
     endif()

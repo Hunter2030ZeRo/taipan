@@ -117,6 +117,10 @@ Enums, Optional and Result track managed fields by variant and field path.
 The [ownership example](../examples/ownership.tp) also shows recursive Box
 edges, repeated reads, and a return that consumes a local Box. [Managed containers](../examples/managed-containers.tp) include fixed arrays
 of Buffer, vectors of records with clonable fields, and borrowed Slice fields.
+The [mixed record test](../tests/native-loans.tp) combines a native handle,
+a nested borrowed Slice and a Buffer. Inserting a row moves the handle at its
+last use, propagates the view dependency and clones the Buffer. Indexing
+borrows the handle. Pop transfers it while preserving the view dependency.
 A Box whose payload owns resources cannot be copied into a vector or placed
 under a lock. Managed aggregate addresses, raw pointer returns into
 managed resources, long-lived native capture, parent/context destruction-order

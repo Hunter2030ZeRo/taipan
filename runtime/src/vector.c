@@ -118,6 +118,8 @@ static char *copy_text(const char *data, int64_t size) {
 void *__taipan_vec_clone(const void *handle) {
     const Vec *v = handle;
     const RecordVec *records = handle;
+    if (v->kind == TAIPAN_VEC_RECORD && !records->clone)
+        vec_error("Taipan runtime error: cannot clone an owning native record\n");
     Vec *copy = v->kind == TAIPAN_VEC_RECORD
         ? __taipan_vec_create_record(v->stride, records->clone, records->drop)
         : __taipan_vec_create(v->stride, v->kind);

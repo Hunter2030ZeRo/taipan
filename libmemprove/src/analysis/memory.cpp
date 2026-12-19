@@ -35,7 +35,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         if (type.kind == TypeKind::Array && !tir.types.is_buffer_array(id) && !tir.types.is_copy_value(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Internal, "managed array element in TIR", {});
         if ((type.kind == TypeKind::Vec || type.kind == TypeKind::Slice) &&
-            (type.parameters.size() != 1 || !tir.types.is_vector_element(type.parameters.front())))
+            (type.parameters.size() != 1 || !tir.types.is_vector_element(type.parameters.front()) ||
+             (type.kind == TypeKind::Slice && (tir.types.has_native(type.parameters.front()) ||
+                                              tir.types.contains_slice(type.parameters.front())))))
             throw DiagnosticError(DiagnosticKind::Internal, "unsupported TIR sequence element", {});
         if (tir.types.is_lock(id) && (type.parameters.size() != 1 || !tir.types.is_lock_payload(type.parameters.front())))
             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR lock payload", {});
@@ -478,16 +480,28 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             }
                             break;
                         case BuiltinId::VecRead:
-                        case BuiltinId::VecWrite: {
-                            // Reading or replacing an owned element copies its storage.
-                            // Pop transfers the existing allocation instead.
-                            const auto element = call->builtin == BuiltinId::VecRead ? value.type
-                                : use(call->arguments.back(), value.span).type;
-                            analysis.effects.may_allocate |= tir.types.is_resource(element);
+                        case BuiltinId::VecWrite:
+                        case BuiltinId::VecPop: {
+                            // A native leaf is borrowed on read and detached on
+                            // pop. Replacement and eventual cleanup can call
+                            // its releaser even without a local constructor.
+                            const auto element = call->builtin == BuiltinId::VecWrite
+                                ? use(call->arguments.back(), value.span).type : value.type;
+                            auto effects = [&](auto&& self, TypeId id) -> void {
+                                if (!tir.types.is_resource(id)) return;
+                                const auto& type = tir.types.get(id);
+                                if (type.resource) {
+                                    if (call->builtin != BuiltinId::VecRead)
+                                        analysis.effects.calls.push_back(*type.releaser);
+                                } else if (type.kind == TypeKind::Struct) {
+                                    for (auto field : type.parameters) self(self, field);
+                                } else if (call->builtin != BuiltinId::VecPop)
+                                    analysis.effects.may_allocate = true;
+                            };
+                            effects(effects, element);
                             break;
                         }
                         case BuiltinId::VecLength:
-                        case BuiltinId::VecPop:
                         case BuiltinId::SyncRead:
                         case BuiltinId::SyncWrite:
                         case BuiltinId::SyncReplace:

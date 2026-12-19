@@ -62,6 +62,15 @@ Array decisions(const SourceMap& sources, const TirFunction& function,
                     {"location", location(sources, value.span)},
                     {"bounds", memory.buffer_bounds && memory.buffer_bounds->direct.contains(id) ? "proven" : "runtime"}});
                 break;
+            case BuiltinId::VecAppend:
+            case BuiltinId::VecWrite:
+                if (memory.managed_identity && memory.managed_identity->boxes.moves.contains(id))
+                    event("vec_adopt");
+                break;
+            case BuiltinId::VecRead:
+                if (memory.managed_identity && memory.managed_identity->boxes.pins.contains(call->arguments.front().value))
+                    event("vec_borrow");
+                break;
             case BuiltinId::BoxCreate:
             case BuiltinId::BoxGet:
                 if (const auto& cert = memory.managed_identity) {

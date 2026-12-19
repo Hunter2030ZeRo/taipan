@@ -1,4 +1,5 @@
 #include "analysis/memory.hpp"
+#include "container_rules.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include <algorithm>
 #include <set>
@@ -7,6 +8,7 @@ namespace taipan {
 namespace {
 TypeId leaf(const TypeStore& types, TypeId type, const managed::Path& path) {
     for (auto field : path) {
+        if (types.is_vec(type)) type = types.get(type).parameters.front();
         const auto& shape = types.get(type);
         type = shape.parameters.at(shape.kind == TypeKind::Array ? 0 : field);
     }
@@ -68,7 +70,7 @@ void analyze_slices(const Tir& tir, Analysis& analysis, OwnershipReplay replay) 
                 for (const auto& root : roots) {
                     // A forwarded input view has a caller-owned backing. A
                     // local view of a Vec parameter still pins a local slot.
-                    if (!root.input || tir.types.get(root.kind).kind != TypeKind::Slice)
+                    if (!container_rules::escapes[root.input][tir.types.get(root.kind).kind == TypeKind::Slice])
                         throw DiagnosticError(DiagnosticKind::Semantic,
                             "cannot return a Slice borrowing a function-local array value or Vec; return owned storage or borrow a Slice parameter", value.span);
                     if (!receiver) parameters.insert(root.index);

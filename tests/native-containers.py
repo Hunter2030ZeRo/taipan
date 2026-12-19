@@ -114,7 +114,8 @@ struct View:
     data: Slice[i32]
 def bad() -> None:
     rows: auto = Vec[View]()
-""", "Vec elements"),
+    view: auto = rows[:]
+""", "cannot slice a Vec"),
         ("""
 struct Row:
     data: Buffer

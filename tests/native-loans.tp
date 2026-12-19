@@ -1,0 +1,67 @@
+from binding import NativeBuffer, create
+from alloc import Box
+import c "native.h" as audit
+
+struct View:
+    data: Slice[i32]
+
+struct Row:
+    item: NativeBuffer
+    view: View
+    data: Buffer
+
+def first(rows: Vec[Row]) -> Slice[i32]:
+    return rows[0].view.data
+
+def build(s: Slice[i32]) -> Vec[Row]:
+    rows: auto = Vec[Row]()
+    h: auto = create(11)
+    alias: auto = h
+    print(h.read())
+    rows.append(Row(alias, View(s), Buffer(2)))
+    return rows
+
+def work() -> None:
+    xs: auto = Vec[i32]()
+    xs.append(42)
+    rows: auto = build(xs[:])
+    print(first(rows)[0])
+    saved: auto = rows[0]
+    print(saved.item.read())
+    print(saved.data.length())
+    new: auto = Row(create(22), View(xs[:]), Buffer(3))
+    rows[0] = new
+    taken: auto = rows.pop()
+    taken.item.add(2)
+    print(taken.item.read())
+    rows.append(taken)
+    view: auto = View(xs[:])
+    for i in range(9):
+        rows.append(Row(create(4), view, Buffer(5)))
+    total: i32 = 0
+    for row in rows:
+        total = total + row.item.read()
+    print(total)
+    print(rows[-1].view.data[0])
+    xs.append(33)
+
+struct Label:
+    number: i32
+    data: Slice[i32]
+
+def boxed_view() -> None:
+    v: auto = Vec[i32]()
+    v.append(42)
+    owner: auto = Box[Vec[i32]](v)
+    borrowed: auto = *owner
+    rows: auto = Vec[Label]()
+    rows.append(Label(1, borrowed[:]))
+    assert(rows[0].data[0] == 42)
+
+def main() -> None:
+    boxed_view()
+    work()
+    unsafe:
+        print(audit.tp_resource_created())
+        print(audit.tp_resource_destroyed())
+        print(audit.tp_resource_live())

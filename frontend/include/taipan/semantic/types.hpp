@@ -149,6 +149,7 @@ public:
     std::vector<std::uint8_t> state;
     const auto visit = [&](auto&& self, TypeId current) -> bool {
       if (current.value >= size()) return false;
+      if (restricted_vector(current)) return false;
       if (is_task_scalar(current) || is_storage(current) || current == string_) return true;
       const auto& type = get(current);
       if (type.kind != TypeKind::Struct || type.resource) return false;
@@ -205,6 +206,7 @@ public:
       if (visited[current.value]) return true;
       visited[current.value] = true;
       const auto& t = get(current);
+      if (restricted_vector(current)) return false;
       if (is_numeric(current) || current == bool_ || current == char_ || current == buffer_ || is_vec(current)) return true;
       if (t.resource || (!is_box(current) && !is_sum(current) && t.kind != TypeKind::Struct && t.kind != TypeKind::Array)) return false;
       for (auto child : t.parameters) if (!visit(child)) return false;
@@ -212,7 +214,24 @@ public:
     };
     return visit(id);
   }
+  // Vec is an indirection boundary. Walk only inline fields here so that
+  // recursive declarations do not recurse through another container.
+  bool has_inline_field(TypeId id, bool native) const {
+    const auto& t = get(id);
+    if (t.resource) return native;
+    if (t.kind == TypeKind::Slice) return !native;
+    if (t.kind != TypeKind::Struct && !is_sum(id)) return false;
+    for (auto field : t.parameters) if (has_inline_field(field, native)) return true;
+    return false;
+  }
+  bool has_native(TypeId id) const { return has_inline_field(id, true); }
+  bool restricted_vector(TypeId id) const {
+    if (!is_vec(id)) return false;
+    auto element = get(id).parameters.front();
+    return has_native(element) || has_inline_field(element, false);
+  }
   bool contains_slice(TypeId id) const {
+    if (is_vec(id)) return has_inline_field(get(id).parameters.front(), false);
     const auto& t = get(id);
     if (t.kind == TypeKind::Slice) return true;
     if (t.kind != TypeKind::Struct && t.kind != TypeKind::Array && !is_sum(id)) return false;
@@ -223,23 +242,24 @@ public:
     const auto& t = get(id);
     return t.kind == TypeKind::Array && t.parameters.front() == buffer_;
   }
-  // Vector snapshots need a clone and a drop for every owned leaf.
-  // A foreign releaser alone does not provide a clone operation.
+  // Native leaves move into the record. Slice leaves keep their backing
+  // dependency. Neither policy can use a recursive vector clone.
   bool is_vector_element(TypeId id) const {
     const auto& t = get(id);
-    if (id == string_ || id == buffer_ || is_vec(id)) return true;
+    if (is_vec(id)) return !restricted_vector(id);
+    if (id == string_ || id == buffer_) return true;
     if (is_box(id)) return !owns_children(id);
     if (t.kind != TypeKind::Struct) return is_plain_data(id);
-    if (t.resource) return false;
+    if (t.resource) return true;
     for (auto field : t.parameters) {
-      if (is_buffer_array(field)) continue;
+      if (is_buffer_array(field) || get(field).kind == TypeKind::Slice) continue;
       if (is_sum(field) && is_copy_value(field) && !contains_slice(field)) continue;
       if (!is_vector_element(field)) return false;
     }
     return true;
   }
   bool is_lock_payload(TypeId id) const {
-    return (is_owned_storage(id) && !owns_children(id)) || is_plain_data(id);
+    return (is_owned_storage(id) && !owns_children(id) && !restricted_vector(id)) || is_plain_data(id);
   }
   TypeId lock_type(TypeId element, bool readers) {
     const Type value{readers ? TypeKind::RwLock : TypeKind::Mutex, {element}, {},
