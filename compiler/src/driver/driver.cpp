@@ -58,6 +58,9 @@ void report(const CompileStats& stats, const CompileOptions& options) {
       {"parse_hits", stats.incremental.parse_hits}, {"parse_misses", stats.incremental.parse_misses},
       {"semantic_hits", stats.incremental.semantic_hits}, {"tir_hits", stats.incremental.tir_hits},
       {"local_proof_hits", stats.incremental.proof_hits}, {"llvm_ir_hits", stats.incremental.ir_hits},
+      {"ownership_hits", stats.incremental.ownership_hits}, {"ownership_misses", stats.incremental.ownership_misses},
+      {"managed_proof_hits", stats.incremental.managed_proof_hits},
+      {"buffer_lifetime_hits", stats.incremental.buffer_lifetime_hits}, {"execution_hits", stats.incremental.execution_hits},
       {"cache_write_errors", stats.incremental.write_errors},
       {"frontend_ms", stats.frontend}, {"tir_ms", stats.tir}, {"analysis_ms", stats.analysis},
       {"memory_plan_ms", stats.plan}, {"backend_ms", stats.backend}, {"link_ms", stats.link},
@@ -163,7 +166,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
   }
   const auto tir = stages.lower(frontend);
   stats.tir = elapsed(clock);
-  const auto analysis = analyze_memory(tir, {stats.limit, &stats.analysis_threads});
+  const auto analysis = stages.analyze(tir, {stats.limit, &stats.analysis_threads});
   stats.analysis = elapsed(clock);
   const auto plan = stages.plan(tir, analysis);
   stats.plan = elapsed(clock);

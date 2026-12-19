@@ -751,7 +751,7 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
 // Both modes share only the local transition/projection rules. The verifier
 // checks the supplied may facts with one replay of each block and grounds
 // owner candidates separately, without recomputing full inference.
-void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certificate) {
+void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certificate, OwnershipReplay replay) {
     Shapes shapes{tir.types, {}};
     std::vector<Summary> summaries(tir.functions.size());
     std::vector<bool> active(tir.functions.size());
@@ -761,6 +761,16 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
         active[id] = active_function(function, shapes);
         auto& summary = summaries[id];
         summary = external_summary(tir, function);
+        // A restored summary is a fixed input to every changed caller. Never
+        // extend the old fixed point with a changed recursive component.
+        if (replay.find(id)) {
+            const auto& saved = certificate ? certificate->functions[id].managed_identity
+                                            : analysis.functions[id].managed_identity;
+            check(bool(saved) == (active[id] || bool(function.foreign)));
+            if (saved) summary = saved->summary;
+            active[id] = false;
+            continue;
+        }
         if (certificate) {
             const auto& claimed = certificate->functions[id].managed_identity;
             check(bool(claimed) == (active[id] || bool(function.foreign)));
@@ -937,19 +947,23 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
 }
 }
 
-void analyze_aggregates(const Tir& tir, Analysis& analysis) {
-    run_aggregates(tir, analysis, nullptr);
+void analyze_aggregates(const Tir& tir, Analysis& analysis, OwnershipReplay replay) {
+    run_aggregates(tir, analysis, nullptr, replay);
 }
 
-bool verify_managed_identities(const Tir& tir, const MemoryPlan& plan) {
+bool check_managed_identities(const Tir& tir, const MemoryPlan& plan, OwnershipReplay replay) {
     if (plan.functions.size() != tir.functions.size()) return false;
     Analysis scratch;
     scratch.functions.resize(tir.functions.size());
     for (std::size_t i = 0; i < tir.functions.size(); ++i)
         scratch.functions[i].places.resize(tir.functions[i].places.size());
-    try { run_aggregates(tir, scratch, &plan); }
+    try { run_aggregates(tir, scratch, &plan, replay); }
     catch (const DiagnosticError&) { return false; }
     catch (const std::out_of_range&) { return false; }
     return true;
+}
+
+bool verify_managed_identities(const Tir& tir, const MemoryPlan& plan) {
+    return check_managed_identities(tir, plan, {});
 }
 }

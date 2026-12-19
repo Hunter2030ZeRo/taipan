@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <set>
+#include <span>
 
 namespace taipan {
 
@@ -110,21 +111,42 @@ struct FunctionMemoryPlan {
     std::optional<BufferLifetimePlan> buffer_lifetime;
     // Missing evidence always selects the checked runtime operation.
     std::optional<BufferBoundsPlan> buffer_bounds;
+    // Keep site IDs so replay always reports the current source positions.
+    std::set<ValueId> automatic_joins;
 };
 struct MemoryPlan {
     std::vector<FunctionMemoryPlan> functions;
     // One diagnostic per source site, even across exits and generic instances.
     std::set<Span> automatic_task_joins;
 };
+// One successful dependency-closed result. The driver owns the entries
+// throughout analysis and planning. Only the optional's presence is used
+// after its facts and lifetime tables have been consumed.
+struct OwnershipSnapshot {
+    FunctionAnalysis facts;
+    std::vector<std::vector<bool>> resource_live_in;
+    std::vector<std::vector<std::uint8_t>> execution_in;
+    std::set<ValueId> automatic_joins;
+    std::optional<BufferBoundsPlan> buffer_bounds;
+    std::optional<BufferLifetimePlan> buffer_lifetime;
+};
+struct OwnershipReplay {
+    std::span<std::optional<OwnershipSnapshot>> entries{};
+    OwnershipSnapshot* find(std::size_t i) const {
+        return i < entries.size() && entries[i] ? &*entries[i] : nullptr;
+    }
+};
 struct AnalysisOptions {
     unsigned max_threads{1};
     unsigned* used_threads{};
+    OwnershipReplay replay{};
 };
 [[nodiscard]] Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options = {});
 // Memoize only checks whose complete inputs are one function and its
 // initialization/definition rows. Public verify_* always recheck every row.
 using LocalProofCache = std::function<bool(const TirFunction&, const FunctionMemoryPlan&)>;
-[[nodiscard]] MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis, const LocalProofCache& reuse = {});
+[[nodiscard]] MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis, const LocalProofCache& reuse = {},
+                                     OwnershipReplay replay = {});
 // Checks only definite binding initialization on all finite CFG paths.
 // It is not yet a heap/ownership, FFI, or concurrency proof.
 [[nodiscard]] bool verify_initialization(const Tir& tir, const MemoryPlan& plan);
@@ -133,21 +155,21 @@ using LocalProofCache = std::function<bool(const TirFunction&, const FunctionMem
 void check_lock_lifetimes(const Tir& tir);
 [[nodiscard]] bool verify_array_identities(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_managed_identities(const Tir& tir, const MemoryPlan& plan);
-void infer_buffer_bounds(const Tir& tir, MemoryPlan& plan);
+void infer_buffer_bounds(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay = {});
 [[nodiscard]] bool verify_buffer_bounds(const Tir& tir, const MemoryPlan& plan);
-void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan);
+void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay = {});
 [[nodiscard]] bool verify_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan);
-void infer_execution_lifetimes(const Tir& tir, MemoryPlan& plan);
+void infer_execution_lifetimes(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay = {});
 // Checks direct resource carrier uses and cleanup schedule consistency,
 // not physical allocation identity or the validity of unsafe pointers.
 [[nodiscard]] bool verify_resource_carriers(const Tir& tir, const MemoryPlan& plan);
-void infer_resource_carriers(const Tir& tir, MemoryPlan& plan);
+void infer_resource_carriers(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay = {});
 // Whether this build checked the native rule table against the Lean model.
 [[nodiscard]] bool has_verified_initialization_rules() noexcept;
 void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis);
 void analyze_resources(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis);
-void analyze_aggregates(const Tir& tir, Analysis& analysis);
+void analyze_aggregates(const Tir& tir, Analysis& analysis, OwnershipReplay replay = {});
 void analyze_slices(const Tir& tir, Analysis& analysis);
-void analyze_array_backings(const Tir& tir, Analysis& analysis);
+void analyze_array_backings(const Tir& tir, Analysis& analysis, OwnershipReplay replay = {});
 
 }

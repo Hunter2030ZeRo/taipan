@@ -203,9 +203,13 @@ bool verify_value_definitions(const Tir& tir, const MemoryPlan& plan) {
     return true;
 }
 
-void infer_resource_carriers(const Tir& tir, MemoryPlan& plan) {
+void infer_resource_carriers(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay) {
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
         auto& memory = plan.functions.at(i);
+        if (auto* saved = replay.find(i)) {
+            memory.resource_live_in = std::move(saved->resource_live_in);
+            continue;
+        }
         const auto flow = project(tir, tir.functions[i], memory);
         if (!flow) throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR resource carrier schedule", {});
         memory.resource_live_in = infer(*flow, tir.functions[i].entry);

@@ -240,13 +240,20 @@ Linux 파일 잠금으로 같은 출력에 대한 Hiss 실행을 직렬화하며
 
 Linux에서 일반 실행 파일을 다시 빌드할 때도 `taipanc`는 모듈별 파싱 결과와
 함수별 초기화·값 정의 검증 결과를 재사용한다. 스칼라 연산과 직접 호출로 구성된
-함수는 본문의 의미 분석 결과, TIR, LLVM IR도 재사용할 수 있다. 함수 간 효과,
-자원 수명과 Task 검증 및 최종 링크는 다시 수행한다. TIR 함수가 두 개 이상이면
+함수는 본문의 의미 분석 결과, TIR, LLVM IR도 재사용할 수 있다.
+
+`Buffer`, `Vec`, 구조체, Task와 외부 자원의 소유권 분석은 함수 호출, Task 대상,
+`@resource` 해제 함수와 타입 배치에 의존한다. 함수 본문이 바뀌면 그 함수를
+직간접적으로 호출하는 함수도 다시 분석한다. 상호 재귀 함수는 한 묶음으로 처리한다.
+백엔드는 코드 생성 전에 전체 증명 자료를 다시 검증한다. TIR 함수가 두 개 이상이면
 모듈·함수별 목적 파일 캐시도 자동으로 사용한다.
 
 `hiss build --time-report`에서 실제 컴파일이 일어나면 `parse_hits`, `semantic_hits`,
 `tir_hits`, `local_proof_hits`, `llvm_ir_hits`와 목적 파일의 `module_hits`,
-`function_hits`를 확인할 수 있다. `--rebuild`는 이를 지원하는 컴파일러에서
+`function_hits`를 확인할 수 있다. `ownership_hits`와 `ownership_misses`는 소유권 분석을
+재사용하거나 다시 계산한 함수 수다. `managed_proof_hits`, `buffer_lifetime_hits`,
+`execution_hits`는 각각 관리 자원의 별칭·반환 관계, 물리적 수명, Task·Executor 상태를
+재사용한 함수 수다. `--rebuild`는 이를 지원하는 컴파일러에서
 모든 단계의 캐시를 건너뛴다. ThinLTO는 기존 방식으로 빌드한다.
 자세한 범위와 캐시 위치는 [증분 컴파일 안내](../docs/parallel-build.md#incremental-executable-builds)를 참고한다.
 

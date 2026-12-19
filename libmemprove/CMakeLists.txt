@@ -8,6 +8,7 @@ endif()
 find_package(Threads REQUIRED)
 add_library(memprove STATIC
     src/analysis/memory.cpp
+    src/analysis/dependencies.cpp
     src/analysis/buffer.cpp
     src/analysis/resource.cpp
     src/analysis/aggregate.cpp

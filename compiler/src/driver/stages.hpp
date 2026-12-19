@@ -2,6 +2,7 @@
 
 #include "backend/llvm/incremental.hpp"
 #include "taipan/frontend.hpp"
+#include "analysis/dependencies.hpp"
 
 namespace taipan {
 class StageCache {
@@ -9,6 +10,7 @@ public:
     StageCache(IncrementalCodegen& stats, bool enabled, bool freestanding);
     void configure(ModuleOptions& modules, BodyReplay& replay);
     Tir lower(const FrontendResult& frontend);
+    Analysis analyze(const Tir& tir, AnalysisOptions options);
     MemoryPlan plan(const Tir& tir, const Analysis& analysis);
 
 private:
@@ -19,6 +21,13 @@ private:
         std::vector<AstStmtId> variables, assignments;
         std::optional<TirFunction> tir;
     };
+    struct PendingGroup {
+        std::string key;
+        OwnershipGroup group;
+    };
+    std::vector<std::optional<OwnershipSnapshot>> entries_;
+    std::vector<PendingGroup> pending_;
+    void publish(const Analysis&, const MemoryPlan&);
     incremental::Cache store_;
     IncrementalCodegen& stats_;
     std::string environment_;

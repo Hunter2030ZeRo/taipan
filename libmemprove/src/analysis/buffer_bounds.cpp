@@ -265,9 +265,11 @@ bool verify(const TypeStore& types, const TirFunction& f, const Plan& plan) {
 }
 } // namespace
 
-void infer_buffer_bounds(const Tir& tir, MemoryPlan& plan) {
-    for (std::size_t i = 0; i < tir.functions.size(); ++i)
-        plan.functions.at(i).buffer_bounds = infer(tir.types, tir.functions[i]);
+void infer_buffer_bounds(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay) {
+    for (std::size_t i = 0; i < tir.functions.size(); ++i) {
+        auto* saved = replay.find(i);
+        plan.functions.at(i).buffer_bounds = saved ? std::move(saved->buffer_bounds) : infer(tir.types, tir.functions[i]);
+    }
 }
 
 bool verify_buffer_bounds(const Tir& tir, const MemoryPlan& plan) {

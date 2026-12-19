@@ -50,6 +50,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     }
     Analysis result;
     auto analyze_function = [&](const TirFunction& function) -> FunctionAnalysis {
+        if (auto* saved = options.replay.find(function.id.value)) return std::move(saved->facts);
         if (function.foreign) {
             if (!function.foreign_contracts.empty() && function.foreign_contracts.size() != function.parameters.size())
                 throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR foreign contract parameter count", {});
@@ -633,6 +634,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     std::size_t work = 0, largest = 0;
     unsigned independent = 0;
     for (const auto& function : tir.functions) {
+        if (options.replay.find(function.id.value)) continue;
         work += function.values.size();
         largest = std::max(largest, function.values.size());
         independent += function.values.size() >= 128;
@@ -676,9 +678,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     }
     check_lock_lifetimes(tir);
     analyze_pointers(tir, result);
-    analyze_array_backings(tir, result);
+    analyze_array_backings(tir, result, options.replay);
     analyze_slices(tir, result);
-    analyze_aggregates(tir, result);
+    analyze_aggregates(tir, result, options.replay);
     bool changed;
     do {
         changed = false;
@@ -701,7 +703,11 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
 bool check_initialization(const TirFunction&, const FunctionMemoryPlan&);
 bool check_value_definitions(const TirFunction&, const FunctionMemoryPlan&);
 
-MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis, const LocalProofCache& reuse) {
+bool check_managed_identities(const Tir&, const MemoryPlan&, OwnershipReplay);
+bool check_buffer_lifetimes(const Tir&, const MemoryPlan&, OwnershipReplay);
+
+MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis, const LocalProofCache& reuse,
+                       OwnershipReplay replay) {
     MemoryPlan plan;
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
         const auto& function = tir.functions[i];
@@ -759,21 +765,21 @@ MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis, const LocalProo
         if (!check_value_definitions(function, memory))
             throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the value definition certificate", {});
     }
-    infer_resource_carriers(tir, plan);
+    infer_resource_carriers(tir, plan, replay);
     if (!verify_resource_carriers(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the resource carrier certificate", {});
-    infer_execution_lifetimes(tir, plan);
+    infer_execution_lifetimes(tir, plan, replay);
     if (!verify_execution_lifetimes(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the execution lifetime certificate", {});
     if (!verify_array_identities(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the array identity certificate", {});
-    if (!verify_managed_identities(tir, plan))
+    if (!check_managed_identities(tir, plan, replay))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the managed identity certificate", {});
-    infer_buffer_bounds(tir, plan);
+    infer_buffer_bounds(tir, plan, replay);
     if (!verify_buffer_bounds(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the Buffer bounds certificate", {});
-    infer_buffer_lifetimes(tir, plan);
-    if (!verify_buffer_lifetimes(tir, plan))
+    infer_buffer_lifetimes(tir, plan, replay);
+    if (!check_buffer_lifetimes(tir, plan, replay))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the physical Buffer lifetime certificate", {});
     return plan;
 }

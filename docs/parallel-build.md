@@ -57,6 +57,10 @@ The additional JSON counters in `--time-report` count actual reuse.
 | `semantic_hits` | One restored function body's expression types, literals, bindings and assignments. Declarations, parameters and attributes are checked first. |
 | `tir_hits` | One restored TIR body after checking current parameter access and receiver effects. |
 | `local_proof_hits` | One pair of initialization and value-definition checks in the memory planner. The key covers the full TIR function and both incoming fact tables. |
+| `ownership_hits`, `ownership_misses` | Functions restored or recomputed in eligible ownership groups. |
+| `managed_proof_hits` | Restored managed identity certificates, including interprocedural access and return summaries. |
+| `buffer_lifetime_hits` | Restored physical lifetime plans, including certified aggregate fields. |
+| `execution_hits` | Functions with restored Task or Executor lifetime states. |
 | `llvm_ir_hits` | One verified function bitcode fragment rebound to current LLVM declarations before module verification. |
 
 Body reuse currently covers top-level functions with scalar parameters and a
@@ -64,20 +68,52 @@ scalar result, local arithmetic, assignments, comparisons, branches, while
 loops and direct scalar calls. It uses resolved syntax and the signatures of
 called functions. A caller can survive a callee body edit. Relative source,
 symbol and AST positions let an unchanged body move after an earlier edit.
-TIR locations are restored at the new offsets. Proof and LLVM keys use current
+TIR locations are restored at the new offsets. Local proof and LLVM keys use current
 positions, so an edit moving a checked operation can require new code.
 
-Unsupported bodies, including managed storage, methods and Task operations,
-follow the normal semantic and lowering paths. They can still hit the parser,
-local proof and native object caches. Comptime, specialization, interprocedural
-effects, memory analysis, resource and concurrency checks run for the current
-program. The backend independently rechecks certificates before using cached
-IR. The compiler publishes local proof entries only after planning succeeds.
-ThinLTO and non-executable outputs bypass these caches.
+Managed storage, methods and Task operations still use normal semantic and
+TIR lowering. Their memory analysis can be reused independently.
+
+### Ownership dependencies
+
+After lowering, libmemprove groups mutually recursive functions into strongly
+connected components. It follows direct calls, Task callbacks and implicit
+`@resource` releasers. Each cache key includes the component's TIR, reachable
+type layouts, parameter access modes, foreign contracts and the keys of its
+dependencies. A change to a callee's body invalidates every transitive caller
+even when its signature stays the same. This conservative rule also applies
+to scalar helpers called by managed functions. Pure scalar subgraphs do not
+need separate ownership snapshots.
+
+For example, suppose `main` submits `inspect` as a Task and `inspect` calls
+`borrow`. Changing `borrow` from returning an input field to returning a fresh
+Buffer invalidates all three. An independent Vec helper can still hit. The
+compiler remaps type and function IDs within each component, and records
+automatic joins by TIR site so warnings point to the current source.
+
+The driver restores local ownership facts, alias and liveness certificates,
+return and mutation summaries, resource carriers, Task/Executor states, Buffer
+bounds and physical release plans. Changed callers use restored summaries as
+inputs when solving their own fixed points. Recursive groups are stored as one
+entry after successful planning. A missing or damaged entry forces the group
+and its dependent callers to be recomputed.
+
+Pointer and Slice analysis, lock checks and effect propagation still run.
+The planner checks resource carriers, execution, array identities and bounds.
+The LLVM backend independently verifies the complete certificates before code
+generation. ThinLTO and non-executable outputs bypass the stage caches.
+
+Run `python3 tests/benchmark-ownership.py build/compiler/taipanc` to time five
+edits of a Buffer producer in a 65-function program. The benchmark checks the
+output and expects 62 ownership hits per edit. Use `--baseline PATH` to include
+an earlier incremental compiler. Analysis and planning times exclude the
+backend's separate certificate checks.
+
+### Native code generation
 
 After verifying the LLVM module, the backend groups definitions by source
-module. Each module
-key covers serialized LLVM bitcode, including target layout, used declarations,
+module. Each module key covers serialized LLVM bitcode, including target
+layout, used declarations,
 private data, task callbacks and the selected entry wrapper. A matching module
 manifest supplies its ordered function object keys. A module miss triggers
 a second lookup for each function. A changed callee body can leave the caller

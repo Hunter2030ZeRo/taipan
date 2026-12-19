@@ -258,7 +258,8 @@ MemoryPlan StageCache::plan(const Tir& tir, const Analysis& analysis) {
         }
         pending.push_back(key);
         return false;
-    });
+    }, {entries_});
+    publish(analysis, plan);
     for (const auto& key : pending) save(key, "verified");
     return plan;
 }

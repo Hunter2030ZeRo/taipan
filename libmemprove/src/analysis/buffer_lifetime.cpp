@@ -554,7 +554,7 @@ bool check(const Flow& flow, const Plan& plan, const Summaries& summaries, std::
 }
 }
 
-void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan) {
+void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay) {
     const auto count = tir.functions.size();
     std::vector<std::optional<Flow>> flows(count);
     std::vector<Indices> callers(count);
@@ -563,6 +563,11 @@ void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan) {
     std::vector<bool> queued(count);
     for (Index i = 0; i < count; ++i) {
         auto& memory = plan.functions.at(i);
+        if (auto* saved = replay.find(i)) {
+            memory.buffer_lifetime = std::move(saved->buffer_lifetime);
+            if (memory.buffer_lifetime) summaries[i] = memory.buffer_lifetime->returns;
+            continue;
+        }
         memory.buffer_lifetime.reset();
         flows[i] = project(tir, tir.functions[i], memory);
         if (!flows[i]) continue;
@@ -589,7 +594,9 @@ void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan) {
         queued[i] = false;
         if (!flows[i]) continue;
         const auto& flow = *flows[i];
-        if (std::any_of(flow.dependencies.begin(), flow.dependencies.end(), [&](Index j) { return !flows[j]; })) {
+        if (std::any_of(flow.dependencies.begin(), flow.dependencies.end(), [&](Index j) {
+                return replay.find(j) ? !plan.functions[j].buffer_lifetime : !flows[j];
+            })) {
             invalidate(i);
             continue;
         }
@@ -605,25 +612,29 @@ void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan) {
     }
     for (Index i = 0; i < count; ++i) {
         auto& physical = plan.functions[i].buffer_lifetime;
-        if (physical && (!valid_summary(*flows[i], *physical) ||
+        if (!replay.find(i) && physical && (!valid_summary(*flows[i], *physical) ||
                          !check(*flows[i], *physical, summaries, &physical->drops))) invalidate(i);
     }
 }
 
-bool verify_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan) {
+bool check_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan, OwnershipReplay replay) {
     if (plan.functions.size() != tir.functions.size()) return false;
     try {
         Summaries summaries(plan.functions.size());
         std::vector<std::optional<Flow>> flows(plan.functions.size());
         for (Index i = 0; i < plan.functions.size(); ++i)
             if (const auto& physical = plan.functions[i].buffer_lifetime) {
+                if (replay.find(i)) {
+                    summaries[i] = physical->returns;
+                    continue;
+                }
                 flows[i] = project(tir, tir.functions[i], plan.functions[i]);
                 if (!flows[i] || !valid_summary(*flows[i], *physical)) return false;
                 summaries[i] = physical->returns;
             }
         for (Index i = 0; i < plan.functions.size(); ++i) {
             const auto& memory = plan.functions[i];
-            if (!memory.buffer_lifetime) continue;
+            if (!memory.buffer_lifetime || replay.find(i)) continue;
             for (auto dependency : flows[i]->dependencies)
                 if (!plan.functions.at(dependency).buffer_lifetime) return false;
             if (!check(*flows[i], *memory.buffer_lifetime, summaries)) return false;
@@ -631,5 +642,9 @@ bool verify_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan) {
         return true;
     } catch (const DiagnosticError&) { return false; }
     catch (const std::out_of_range&) { return false; }
+}
+
+bool verify_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan) {
+    return check_buffer_lifetimes(tir, plan, {});
 }
 }

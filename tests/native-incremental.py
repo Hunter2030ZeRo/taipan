@@ -214,3 +214,144 @@ def main() -> None:
         run(cc, main, "--no-incremental", "-o", program)
         assert errors[-1] == run(program, failure=True).stderr and b"overflow" in errors[-1]
     assert errors[0] != errors[1]
+
+    # Ownership analysis includes transitive calls, callbacks and releasers.
+    os.environ["XDG_CACHE_HOME"] = str(root / "ownership")
+    def ownership(source, expected, hits, misses, *args):
+        main.write_text(source)
+        result = run(cc, main, "--time-report", *args, "-o", program)
+        stats = report(result)
+        assert (stats["ownership_hits"], stats["ownership_misses"]) == (hits, misses), stats
+        full = run(cc, main, "--no-incremental", "-o", root / "full")
+        assert run(program).stdout == run(root / "full").stdout == expected, stats
+        assert full.stderr == result.stderr.split(b"taipanc timings: ")[0], result.stderr
+        return stats, full.stderr
+
+    def rejected(source, message):
+        previous = program.read_bytes()
+        main.write_text(source)
+        cached = run(cc, main, "--incremental", "-o", program, failure=True)
+        full = run(cc, main, "--no-incremental", "-o", program, failure=True)
+        assert message in cached.stderr and cached.stderr == full.stderr, cached.stderr
+        assert program.read_bytes() == previous
+
+    chain = """from std.concurrent import Executor, Task
+
+struct Packet:
+    data: Buffer
+
+def fetch(item: Packet) -> Buffer:
+    return item.data
+
+def forward(item: Packet) -> Buffer:
+    return fetch(item)
+
+def inspect(item: Packet) -> u32:
+    return forward(item).read(0)
+
+def separate() -> i32:
+    values: auto = Vec[i32]()
+    values.append(5)
+    return values.pop()
+
+def main() -> None:
+    data: auto = Buffer(2)
+    data.write(0, 7)
+    item: auto = Packet(data)
+    pool: auto = Executor(mode="local")
+    job: auto = Task(inspect, item, executor=pool)
+    print(job.join())
+    print(separate())
+"""
+    ownership(chain, b"7\n5\n", 0, 5)
+    warm, _ = ownership(chain, b"7\n5\n", 5, 0)
+    assert warm["managed_proof_hits"] == warm["buffer_lifetime_hits"] == 5, warm
+    assert warm["execution_hits"] == 1, warm
+    ownership(chain, b"7\n5\n", 0, 0, "--no-incremental")
+    ownership(chain, b"7\n5\n", 0, 0, "--lto", "thin")
+
+    # Inserting an independent function shifts function IDs. Only it is new.
+    added = "def unrelated() -> Buffer:\n    return Buffer(9)\n\n"
+    ownership(chain.replace("def fetch", added + "def fetch"), b"7\n5\n", 5, 1)
+    # Borrowed -> fresh changes the leaf, both wrappers and the Task owner.
+    # The independent Vec function survives, including its renumbered type.
+    ownership(chain.replace("return item.data", "return Buffer(1)"), b"0\n5\n", 1, 4)
+    ownership(chain.replace("append(5)", "append(10)"), b"7\n10\n", 3, 2)
+    rejected(chain.replace("return item.data", "item.data.write(0, 9)\n    return item.data"),
+             b"mutable capture")
+    automatic = chain.replace("print(job.join())", "print(42)")
+    _, before = ownership(automatic, b"42\n5\n", 4, 1)
+    moved, after = ownership("\n\n" + automatic, b"42\n5\n", 5, 0)
+    assert moved["execution_hits"] == 1 and before != after and b"automatically joined" in after
+
+    # No stale result when an unchanged caller writes through a returned alias.
+    alias = """struct Pair:
+    a: Buffer
+    b: Buffer
+
+def pick(p: Pair) -> Buffer:
+    return p.a
+
+def relay(p: Pair) -> Buffer:
+    return pick(p)
+
+def main() -> None:
+    p: auto = Pair(Buffer(2), Buffer(3))
+    saved: auto = relay(p)
+    p.b.write(0, 1)
+    print(saved.length())
+"""
+    ownership(alias, b"2\n", 0, 3)
+    ownership(alias, b"2\n", 3, 0)
+    rejected(alias.replace("return p.a", "return p.b"), b"mutation conflicts")
+
+    # The recursive component and its callers must invalidate together.
+    recursive = """struct Packet:
+    data: Buffer
+
+def left(item: Packet, n: i32) -> Buffer:
+    if n == 0:
+        return item.data
+    return right(item, n - 1)
+
+def right(item: Packet, n: i32) -> Buffer:
+    if n == 0:
+        return item.data
+    return left(item, n - 1)
+
+def main() -> None:
+    print(left(Packet(Buffer(2)), 3).length())
+"""
+    ownership(recursive, b"2\n", 0, 3)
+    ownership(recursive, b"2\n", 3, 0)
+    changed = recursive.replace("return item.data", "return Buffer(3)", 1)
+    ownership(changed, b"2\n", 0, 3)
+    ownership(changed, b"2\n", 3, 0)
+
+    resource = """@resource(release)
+struct Token:
+    tag: i32
+
+def release(value: Token) -> None:
+    print(42)
+
+def make() -> Token:
+    unsafe:
+        return Token(12)
+
+def main() -> None:
+    t: auto = make()
+    print(1)
+"""
+    ownership(resource, b"1\n42\n", 0, 3)
+    ownership(resource, b"1\n42\n", 3, 0)
+    ownership(resource.replace("print(42)", "print(43)"), b"1\n43\n", 0, 3)
+    # Changing the handle layout leaves its nominal ID and syntax of uses intact.
+    ownership(resource.replace("tag: i32", "tag: i64"), b"1\n42\n", 0, 3)
+
+    # A torn snapshot is a miss. Repopulation also restores join diagnostics.
+    for path in (root / "ownership" / "taipanc").rglob("*"):
+        if path.is_file():
+            path.write_bytes(b"truncated")
+    ownership(automatic, b"42\n5\n", 0, 5)
+    ownership(automatic, b"42\n5\n", 5, 0)

@@ -1,7 +1,12 @@
 #pragma once
 
 #include "ir/tir.hpp"
+#include "analysis/dependencies.hpp"
+#include <algorithm>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <set>
 #include <string_view>
 #include <type_traits>
 
@@ -57,9 +62,23 @@ struct Writer {
     std::string bytes;
     Origin origin{};
     bool relative_ids{};
+    const OwnershipGroup* ownership{};
     std::optional<std::uint32_t> expression_base, statement_base;
-    void write(Span span) { (*this)(span.start - origin.offset, span.end - origin.offset); }
-    void write(SymbolId id) { write(id.value - origin.symbol); }
+    void write(Span span) { if (!ownership) (*this)(span.start - origin.offset, span.end - origin.offset); }
+    void write(SymbolId id) { if (!ownership) write(id.value - origin.symbol); }
+    template<class Id> void write_index(const std::vector<Id>& ids, Id id) {
+        const auto found = std::ranges::lower_bound(ids, id);
+        if (found == ids.end() || *found != id) throw Invalid{};
+        write(static_cast<std::uint32_t>(found - ids.begin()));
+    }
+    void write(TypeId id) {
+        if (ownership) write_index(ownership->types, id);
+        else write(id.value);
+    }
+    void write(AstFunctionId id) {
+        if (ownership) write_index(ownership->references, id);
+        else write(id.value);
+    }
     void write(AstExprId id) {
         if (relative_ids && !expression_base) expression_base = id.value;
         write(id.value - expression_base.value_or(0));
@@ -83,6 +102,18 @@ struct Writer {
         write(v.size());
         for (const T& element : v) write(element);
     }
+    template<class T> void write(const std::shared_ptr<const T>& v) {
+        write(bool(v));
+        if (v) write(*v);
+    }
+    template<class T> void write(const std::set<T>& v) {
+        write(v.size());
+        for (const auto& item : v) write(item);
+    }
+    template<class K, class V> void write(const std::map<K, V>& v) {
+        write(v.size());
+        for (const auto& [key, value] : v) (*this)(key, value);
+    }
     template<class... T> void write(const std::variant<T...>& v) {
         write(static_cast<std::uint8_t>(v.index()));
         std::visit([this](const auto& item) { write(item); }, v);
@@ -92,6 +123,21 @@ struct Writer {
 struct Reader {
     std::string_view bytes;
     Origin origin{};
+    const OwnershipGroup* ownership{};
+    template<class Id> void read_index(const std::vector<Id>& ids, Id& id) {
+        std::uint32_t index;
+        read(index);
+        if (index >= ids.size()) throw Invalid{};
+        id = ids[index];
+    }
+    void read(TypeId& id) {
+        if (ownership) read_index(ownership->types, id);
+        else read(id.value);
+    }
+    void read(AstFunctionId& id) {
+        if (ownership) read_index(ownership->references, id);
+        else read(id.value);
+    }
     void read(SymbolId& id) { read(id.value); id.value += origin.symbol; }
     void read(Span& span) {
         (*this)(span.start, span.end);
@@ -137,6 +183,32 @@ struct Reader {
             } else if constexpr (std::is_same_v<T, AstExpr>) {
                 read(v.emplace_back(AstExpr{AstIntegerExpr{0}, {}}));
             } else read(v.emplace_back());
+        }
+    }
+    template<class T> void read(std::shared_ptr<const T>& v) {
+        bool present;
+        read(present);
+        if (!present) { v.reset(); return; }
+        auto item = std::make_shared<T>();
+        read(*item);
+        v = std::move(item);
+    }
+    template<class T> void read(std::set<T>& v) {
+        const auto size = length();
+        for (std::size_t i = 0; i < size; ++i) {
+            T item{};
+            read(item);
+            if (!v.insert(std::move(item)).second) throw Invalid{};
+        }
+    }
+    template<class K, class V> void read(std::map<K, V>& v) {
+        const auto size = length();
+        for (std::size_t i = 0; i < size; ++i) {
+            K key{};
+            read(key);
+            auto [it, inserted] = v.try_emplace(std::move(key));
+            if (!inserted) throw Invalid{};
+            read(it->second);
         }
     }
     template<class... T> void read(std::variant<T...>& v) {

@@ -49,10 +49,10 @@ std::vector<bool> cyclic_blocks(const TirControlFlow& flow) {
 }
 }
 
-void analyze_array_backings(const Tir& tir, Analysis& analysis) {
+void analyze_array_backings(const Tir& tir, Analysis& analysis, OwnershipReplay replay) {
     auto array = [&](TypeId type) { return tir.types.get(type).kind == TypeKind::Array; };
     for (const auto& function : tir.functions) {
-        if (function.foreign) continue;
+        if (function.foreign || replay.find(function.id.value)) continue;
         auto& facts = analysis.functions[function.id.value];
         const auto pc = function.places.size(), vc = function.values.size(), bc = function.blocks.size();
         facts.array_backings.resize(vc);
