@@ -379,8 +379,23 @@ path and propagate the inner view paths separately. A nested vector of
 borrowed rows uses ordinary snapshot storage. A nested vector with native
 descendants moves as one handle. Indexing borrows that handle, and pop
 detaches it. The owner stays pinned even when an indexed child goes into
-a Task frame. The frame has no drop obligation for that child. These
-vectors still cannot be put into a Box or lock.
+a Task frame. The frame has no drop obligation for that child.
+
+Box, Mutex and RwLock can directly own these vectors at any supported
+vector depth. The wrapper has a distinct owning handle. Nonempty view
+paths forward the original backings through creation, dereference, guard
+acquisition and replacement. Storing rows with views through a write guard
+also extends the local lock binding's backing set. Such stores require a
+direct binding without another live alias or capture. A caller-owned lock
+cannot acquire new view dependencies through a callee. Native-only rows
+have no such write-back requirement.
+
+Borrowing a boxed native vector into a Task reserves the box until join.
+For a shared lock, the generated lock mode serializes native reads while
+leaving the source binding read-only. Unlock retires the matching pinned
+operand slots and rejects surviving native loans and protected views,
+including projections of earlier payloads. A detached pop result can
+outlive unlock if its fields have no outstanding protected loans.
 
 [Containers.lean](../libmemprove/proof/Containers.lean) proves that valid
 traces of one native identity preserve the owner while readers are active
@@ -390,7 +405,11 @@ condition for escaping views and conservative selection for fixed array
 updates. The nested model accounts for each identity on store, replacement
 and detach. Projection preserves backing coverage. The Task model proves
 shared-read and exclusive access rules, and that joining one task cannot
-cancel a remaining exclusive loan. Proof-enabled builds compare the generated decisions with the
+cancel a remaining exclusive loan. The wrapper model proves preservation
+of the ownership count and forbids detachment during a live loan. It also
+proves backing coverage after guarded updates, exclusion of native shared
+reads and absence of live protected loans on successful guard exit.
+Proof-enabled builds compare the generated decisions with the
 header used by both inference and replay. These results assume sound alias,
 liveness and origin facts and faithful runtime operations. They do not prove
 that every execution terminates or releases its resources, or verify the

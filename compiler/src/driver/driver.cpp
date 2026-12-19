@@ -262,7 +262,8 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
           op && (op->builtin == BuiltinId::SyncRead || op->builtin == BuiltinId::SyncWrite)) {
         const auto owner = function.values.at(op->arguments.front().value).type;
         report << "  lock " << tir.types.name(owner) << " at value " << site
-               << (op->builtin == BuiltinId::SyncRead ? " shared read" : " exclusive write")
+               << (op->builtin == BuiltinId::SyncWrite ? " exclusive write" :
+                   managed::exclusive_lock(tir.types, function.values[site].type, false) ? " exclusive read" : " shared read")
                << "; unlock checked on every exit\n";
       }
       if (const auto& cert = plan.functions[i].managed_identity; cert && cert->lock_transfers.contains(site)) {
@@ -288,9 +289,10 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
         report << "  Task " << site << " -> " << target.name << " argument " << arg
                << " (" << tir.types.name(type) << ") retained until join";
         if (identity) for (const auto& path : identity->summary.accesses.at(arg)) {
-          auto leaf = type;
-          for (const auto field : path) leaf = tir.types.get(leaf).parameters.at(field);
-          report << (tir.types.is_lock(leaf) ? "; synchronized access to " : "; shared read of ") << tir.types.name(leaf);
+          const auto leaf = managed::leaf_type(tir.types, type, path);
+          report << (tir.types.is_lock(leaf) ? "; synchronized access to " :
+                     managed::exclusive_capture(tir.types, leaf) ? "; exclusive loan of " : "; shared read of ")
+                 << tir.types.name(leaf);
           for (const auto field : path) report << '.' << field;
         }
         report << '\n';

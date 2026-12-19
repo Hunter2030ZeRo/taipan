@@ -5,16 +5,15 @@
 #include <set>
 
 namespace taipan {
-namespace {
-TypeId leaf(const TypeStore& types, TypeId type, const managed::Path& path) {
+TypeId managed::leaf_type(const TypeStore& types, TypeId type, const managed::Path& path) {
     for (auto field : path) {
         if (types.get(type).kind == TypeKind::Slice) type = types.get(type).parameters.front();
+        if (types.wraps_vector(type)) type = types.get(type).parameters.front();
         type = types.vector_base(type);
         const auto& shape = types.get(type);
         type = shape.parameters.at(shape.kind == TypeKind::Array ? 0 : field);
     }
     return type;
-}
 }
 
 // Reuse field-sensitive origins and backwards demand. A view derived from a
@@ -67,7 +66,7 @@ void analyze_slices(const Tir& tir, Analysis& analysis, OwnershipReplay replay) 
             const auto& value = f.values[id.value];
             if (!tir.types.contains_slice(value.type)) return;
             for (const auto& [path, roots] : flow.values[id.value]) {
-                if (tir.types.get(leaf(tir.types, value.type, path)).kind != TypeKind::Slice) continue;
+                if (tir.types.get(managed::leaf_type(tir.types, value.type, path)).kind != TypeKind::Slice) continue;
                 for (const auto& root : roots) {
                     // A forwarded input view has a caller-owned backing. A
                     // local view of a Vec parameter still pins a local slot.

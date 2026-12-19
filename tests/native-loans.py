@@ -34,6 +34,7 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
     for fixture, expected in [
         ("native-loans.tp", "11\n42\n11\n2\n24\n60\n42\n11\n11\n0\n"),
         ("native-nested-loans.tp", "43\n40\n5\n42\n5\n8\n15\n47\n12\n12\n12\n4\n4\n0\n"),
+        ("native-guard-loans.tp", "42\n42\n2\n7\n40\n42\n42\n42\n40\n5\n9\n8\n8\n0\n"),
     ]:
         source.write_bytes((root / "tests" / fixture).read_bytes())
         if embedded:
@@ -44,6 +45,15 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
                     assert stats["ownership_hits"] and not stats["ownership_misses"] and stats["slice_hits"], stats
                 assert run(binary).stdout == expected
         run(compiler, source, "--emit-llvm", "-o", ir)
+        if fixture == "native-guard-loans.tp":
+            report = run(compiler, source, "--explain-memory").stdout
+            assert "exclusive read; unlock checked on every exit" in report
+            assert "shared read; unlock checked on every exit" in report
+            assert "exclusive loan of Box[Vec[Row]]" in report
+            # Check the actual ABI flag at each read, independent of function order.
+            for lock, flag in [("lock.read()", 1), ("plain.read()", 0)]:
+                offset = source.read_text().index(lock)
+                assert re.search(rf"call ptr @__taipan_sync_lock\(ptr [^,]+, i32 {flag}, i64 {offset}\)", ir.read_text())
         run(clang, "-O3", ir, native, runtime, *libs)
         assert run(binary).stdout == expected
         ir.write_text(re.sub(r"(?m)^(define .*) \{$", r"\1 sanitize_address {", ir.read_text()))
@@ -114,7 +124,110 @@ struct Row:
     item: auto = v[0]
     j: auto = Task(read, rows, executor=e)
 """
+    guard = """from std.concurrent import Task, Executor
+from std.sync import Mutex, RwLock
+from alloc import Box
+from binding import NativeBuffer, create
+
+struct Row:
+    item: NativeBuffer
+    data: Slice[i32]
+
+struct View:
+    data: Slice[i32]
+
+def build(data: Slice[i32]) -> Vec[Row]:
+    rows: auto = Vec[Row]()
+    rows.append(Row(create(2), data))
+    return rows
+
+"""
     invalid = [
+        (guard + """def bad() -> Box[Vec[Row]]:
+    a: Array[i32, 1] = [1]
+    return Box[Vec[Row]](build(a[:]))""", "function-local"),
+        (guard + """def bad() -> Mutex[Vec[Row]]:
+    a: Array[i32, 1] = [1]
+    return Mutex[Vec[Row]](build(a[:]))""", "function-local"),
+        (guard + """def bad(lock: Mutex[Vec[Row]]) -> None:
+    a: Array[i32, 1] = [1]
+    with lock.lock() as rows:
+        rows.append(Row(create(1), a[:]))""", "caller-owned lock"),
+        (guard + """def bad() -> None:
+    a: auto = Vec[i32]()
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    with lock.lock() as rows:
+        rows.append(View(a[:]))
+    a.append(3)
+    with lock.lock() as rows:
+        print(rows[0].data[0])""", "live aggregate"),
+        (guard + """def bad(lock: RwLock[Vec[Row]]) -> None:
+    with lock.read() as rows:
+        item: auto = rows.pop()""", "read-only"),
+        (guard + """def bad(owner: Box[Vec[Row]]) -> None:
+    lock: auto = Mutex[Vec[Row]](*owner)""", "borrowed Box field"),
+        (guard + """def bad(lock: Mutex[Vec[Row]]) -> Row:
+    with lock.lock() as rows:
+        return rows[0]""", "borrowed Vec resource"),
+        (guard + """def bad(lock: Mutex[Vec[Row]]) -> Slice[i32]:
+    with lock.lock() as rows:
+        return rows[0].data""", "protected Vec"),
+        (guard + """def bad(s: Slice[i32]) -> None:
+    rows: auto = build(s)
+    box: auto = Box[Vec[Row]](rows)
+    print(rows[0].item.read())""", "transfer conflicts"),
+        (guard + """def peek(owner: Box[Vec[Row]]) -> i32:
+    rows: auto = *owner
+    return rows[0].item.read()
+
+def bad(owner: Box[Vec[Row]]) -> None:
+    pool: auto = Executor(mode="pool", workers=2)
+    rows: auto = *owner
+    t: auto = Task(peek, owner, executor=pool)
+    print(rows[0].item.read())
+    print(t.join())""", "exclusively borrowed"),
+        (guard + """def peek(lock: Mutex[Vec[Row]]) -> i32:
+    with lock.lock() as rows:
+        return rows[0].data[0]
+
+def bad() -> None:
+    a: auto = Vec[i32]()
+    lock: auto = Mutex[Vec[Row]](build(a[:]))
+    pool: auto = Executor(mode="pool", workers=2)
+    t: auto = Task(peek, lock, executor=pool)
+    a.append(1)
+    print(t.join())""", "live Task"),
+        (guard + """def bad() -> None:
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    for i in range(3):
+        a: Array[i32, 1] = [1]
+        with lock.lock() as rows:
+            rows.append(View(a[:]))
+    with lock.lock() as rows:
+        print(rows[0].data[0])""", "loop iteration"),
+        (guard + """def bad() -> None:
+    a: auto = Vec[i32]()
+    lock: auto = Mutex[Vec[Row]](Vec[Row]())
+    with lock.lock() as rows:
+        rows = build(a[:])
+    a.append(3)
+    with lock.lock() as rows:
+        print(rows[0].data[0])""", "live aggregate"),
+        (guard + """def bad() -> None:
+    a: auto = Vec[i32]()
+    owner: auto = Box[Vec[Row]](build(a[:]))
+    a.append(1)
+    rows: auto = *owner
+    print(rows[0].data[0])""", "live aggregate"),
+        (guard + """def bad() -> None:
+    a: auto = Vec[i32]()
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    alias: auto = lock
+    with lock.lock() as rows:
+        rows.append(View(a[:]))
+    a.append(3)
+    with alias.lock() as rows:
+        print(rows[0].data[0])""", "live aggregate"),
         (job + "    print(read(alias))\n    print(j.join())", "exclusively borrowed"),
         (job + "    print(item.item.read())\n    print(j.join())", "exclusively borrowed"),
         (job + "    Task(read, rows, executor=e)\n    print(j.join())", "exclusively borrowed"),

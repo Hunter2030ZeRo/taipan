@@ -153,6 +153,13 @@ For shared updates, pass a [Mutex or RwLock](specification.md#sync) and use
 `with` in the worker. All tasks share the same lock. A guard must end before
 a yield, sleep, new task, join or another acquisition. Waiting for the lock
 can block the OS thread, including the thread running a local executor.
+Passing a Box containing a native vector reserves the box and its
+projected handles until join. For concurrent access pass the lock itself.
+An RwLock protecting a vector that owns native handles serializes even
+readers. A read guard still rejects mutation. Vectors holding only ordinary
+borrowed views keep shared reads. Access to the backings remains checked
+until join, independently of the lock.
+
 A lock can own a Buffer, Vec or Box. Move the resource into the lock before
 submitting tasks and pass the same lock to each worker. See [sync.tp](../examples/sync.tp)
 and [sync-managed.tp](../examples/sync-managed.tp).

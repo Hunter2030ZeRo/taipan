@@ -1,0 +1,117 @@
+from std.concurrent import Task, Executor
+from std.sync import Mutex, RwLock
+from alloc import Box
+from binding import NativeBuffer, create
+import c "native.h" as audit
+
+struct Row:
+    item: NativeBuffer
+    data: Slice[i32]
+
+struct View:
+    data: Slice[i32]
+
+def build(data: Slice[i32]) -> Vec[Row]:
+    rows: auto = Vec[Row]()
+    rows.append(Row(create(2), data))
+    return rows
+
+def boxed(data: Slice[i32]) -> Box[Vec[Row]]:
+    return Box[Vec[Row]](build(data))
+
+def take(data: Slice[i32]) -> Vec[Row]:
+    owner: auto = boxed(data)
+    return *owner
+
+def peek(owner: Box[Vec[Row]]) -> i32:
+    rows: auto = *owner
+    return rows[0].item.read() + rows[0].data[0]
+
+def read(lock: RwLock[Vec[Vec[Row]]]) -> i32:
+    with lock.read() as grid:
+        view: auto = grid[0][:]
+        row: auto = view[0]
+        return row.item.read() + row.data[0]
+
+struct Handle:
+    item: NativeBuffer
+
+def push(lock: Mutex[Vec[Handle]]) -> None:
+    with lock.lock() as rows:
+        rows.append(Handle(create(5)))
+
+def remove(lock: Mutex[Vec[Handle]]) -> Handle:
+    with lock.lock() as rows:
+        return rows.pop()
+
+def handles() -> None:
+    lock: auto = Mutex[Vec[Handle]](Vec[Handle]())
+    push(lock)
+    for i in range(4):
+        with lock.lock() as rows:
+            assert(rows[0].item.read() == 5)
+    with lock.lock() as rows:
+        previous: auto = rows[0]
+        rows = Vec[Handle]()
+        print(previous.item.read())
+        rows.append(Handle(create(8)))
+    removed: auto = remove(lock)
+    removed.item.add(1)
+    print(removed.item.read())
+
+def work() -> None:
+    xs: auto = Vec[i32]()
+    xs.append(40)
+    owner: auto = boxed(xs[:])
+    pool: auto = Executor(mode="pool", workers=2)
+    first: auto = Task(peek, owner, executor=pool)
+    print(first.join())
+    print(peek(owner))
+    locked(xs[:])
+    nested(xs[:])
+    borrowed(xs[:])
+
+def locked(data: Slice[i32]) -> None:
+    lock: auto = Mutex[Vec[Row]](take(data))
+    with lock.lock() as rows:
+        print(rows[0].item.read())
+        rows = build(data)
+        rows.append(Row(create(3), data))
+    with lock.lock() as rows:
+        item: auto = rows.pop()
+        item.item.add(4)
+        print(item.item.read())
+        print(rows[0].data[0])
+
+def nested(data: Slice[i32]) -> None:
+    pool: auto = Executor(mode="pool", workers=2)
+    grid: auto = Vec[Vec[Row]]()
+    grid.append(build(data))
+    shared: auto = RwLock[Vec[Vec[Row]]](grid)
+    a: auto = Task(read, shared, executor=pool)
+    b: auto = Task(read, shared, executor=pool)
+    print(a.join())
+    print(b.join())
+    with shared.write() as matrix:
+        matrix[0] = build(data)
+    print(read(shared))
+
+def borrowed(data: Slice[i32]) -> None:
+    raw: auto = Vec[View]()
+    raw.append(View(data))
+    owner: auto = Box[Vec[View]](raw)
+    snapshot: auto = *owner
+    assert(snapshot[0].data[0] == 40)
+    plain: auto = RwLock[Vec[View]](Vec[View]())
+    with plain.write() as views:
+        views.append(View(data))
+    with plain.read() as views:
+        print(views[0].data[0])
+
+def main() -> None:
+    work()
+    handles()
+    unsafe:
+        print(audit.tp_resource_created())
+        print(audit.tp_resource_destroyed())
+        print(audit.tp_resource_live())

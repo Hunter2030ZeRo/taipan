@@ -1324,7 +1324,9 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         } else {
                             const auto acquire = module.getOrInsertFunction("__taipan_sync_lock",
                                 llvm::FunctionType::get(ptr, {ptr, i32, i64}, false));
-                            auto* payload = builder.CreateCall(acquire, {first, builder.getInt32(builtin->builtin == BuiltinId::SyncWrite),
+                            const bool exclusive = managed::exclusive_lock(tir.types, value.type,
+                                builtin->builtin == BuiltinId::SyncWrite);
+                            auto* payload = builder.CreateCall(acquire, {first, builder.getInt32(exclusive),
                                 builder.getInt64(value.span.start)});
                             emitted = builder.CreateLoad(type(value.type), payload);
                         }

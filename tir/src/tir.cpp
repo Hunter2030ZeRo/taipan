@@ -246,7 +246,24 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
       std::optional<ValueId> receiver;
       if (function.mutates_receiver)
         receiver = emit_value(TirRead{places.at(info.parameters.front().symbol)}, info.parameters.front().type, span);
-      function.blocks.at(current->value).terminator = TirReturn{value, receiver};
+      auto& block = function.blocks.at(current->value);
+      block.terminator = TirReturn{value, receiver};
+      const auto first = block.cleanups.size();
+      cleanup_to(0);
+      // An enclosing with inserts unlock instructions after inner scopes
+      // have ended. Keep the return carriers alive through those instructions.
+      std::vector<ValueId> retained;
+      for (auto i = first; i < block.cleanups.size(); ++i) {
+        auto& cleanup = block.cleanups[i];
+        if (cleanup.before_instruction == block.instructions.size()) break;
+        std::erase_if(cleanup.values, [&](ValueId id) {
+          if (id != value && id != receiver) return false;
+          retained.push_back(id);
+          return true;
+        });
+      }
+      if (!retained.empty())
+        block.cleanups.push_back({block.instructions.size(), std::move(retained), {}, {}, {}});
     };
     std::function<ValueId(AstExprId)> expression;
     // Keep a single managed root and the indices, never an interior pointer
@@ -363,7 +380,6 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
         const auto error = emit_value(TirEnumField{input, 1}, error_type, expr.span);
         const auto result = emit_value(TirEnumConstruct{1, {error}}, function.return_type, expr.span);
         return_value(result, expr.span);
-        cleanup_to(0);
         scopes.pop_back();
 
         current = success;
@@ -925,7 +941,6 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           const auto &returned = std::get<AstReturnStmt>(stmt.kind);
           if (returned.value) value = expression(*returned.value);
           return_value(value, stmt.span);
-          cleanup_to(0);
           current.reset();
         }
         end_scope();
@@ -941,7 +956,6 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
                               "non-None function falls through in TIR lowering",
                               source.span);
       return_value({}, source.span);
-      cleanup_to(0);
     }
     tir.functions.push_back(std::move(function));
   }

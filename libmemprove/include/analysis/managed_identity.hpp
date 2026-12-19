@@ -5,7 +5,11 @@
 #include <set>
 
 namespace taipan::managed {
+bool exclusive_lock(const TypeStore& types, TypeId payload, bool writing);
+
 using Path = std::vector<std::uint32_t>;
+TypeId leaf_type(const TypeStore& types, TypeId type, const Path& path);
+bool exclusive_capture(const TypeStore& types, TypeId kind);
 struct Output { bool receiver{}; Path path; auto operator<=>(const Output&) const = default; };
 // A parameter leaf or a symbolic production site. A static site may have
 // several dynamic instances; these origins are not physical addresses.

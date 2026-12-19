@@ -174,6 +174,45 @@ theorem join_preserves_exclusion (left right : List Bool) (joined writing : Bool
 
 theorem last_join_restores (writing : Bool) : allowed [] writing = true := rfl
 
+-- The mode requested by the program controls write permission. The
+-- physical lock must additionally serialize reads of opaque handles.
+def exclusiveLock (native writing : Bool) := native || writing
+def guardExit (protectedLoan live : Bool) := !(protectedLoan && live)
+
+theorem compatible_reads {native a b : Bool}
+    (shared : exclusiveLock native a = false ∧ exclusiveLock native b = false) :
+    native = false ∧ a = false ∧ b = false := by
+  simp [exclusiveLock] at shared
+  exact ⟨shared.1.1, shared.1.2, shared.2.2⟩
+
+theorem unlock_no_loan {protectedLoan live : Bool}
+    (exit : guardExit protectedLoan live = true) (held : protectedLoan = true) :
+    live = false := by
+  simpa [guardExit, held] using exit
+
+-- One slot represents a Box or a synchronized payload. Acquiring a
+-- reference does not detach it. Detach is reserved for a last-use move.
+inductive Action where
+  | share | release | take
+
+def wrapped (s : Forest) (loans : Nat) : Action → Option (Forest × Nat)
+  | .share => some (s, loans + 1)
+  | .release => if loans = 0 then none else some (s, loans - 1)
+  | .take => if guardExit true (loans != 0) then some (detach s, 0) else none
+
+theorem wrapper_preserves {s t : Forest} {n k : Nat} {op : Action}
+    (ha : accounted s) (h : wrapped s n op = some (t, k)) :
+    accounted t ∧ t.retired = s.retired ∧ (n ≠ 0 → t = s) := by
+  cases op <;> cases n <;> simp [wrapped, guardExit] at h
+  all_goals obtain ⟨rfl, rfl⟩ := h
+  all_goals simp [ha, (detach_preserves ha).1, (detach_preserves ha).2]
+
+theorem lock_update_backing {old added next a b : Origins}
+    (ha : covers old a) (hb : covers added b)
+    (effect : covers next (join old added)) {x : Nat} (used : next x)
+    {alive : Origins} (valid : covers (join a b) alive) : alive x :=
+  valid x (weak_update ha hb effect x used)
+
 def header : String :=
   let bits := [false, true]
   let pair (f : Bool → Bool → Bool) :=
@@ -187,8 +226,13 @@ def header : String :=
     pair (transfer true) ++ "};\n" ++
   "inline constexpr bool access[2][2][2] = {" ++ pair (access false) ++ ", " ++
     pair (access true) ++ "};\n" ++
+  table "exclusive_lock" exclusiveLock ++ table "guard_exit" guardExit ++
   table "edit" edit ++ table "escapes" escapes ++ table "selected" selected ++ "}\n"
 
+#print axioms compatible_reads
+#print axioms unlock_no_loan
+#print axioms wrapper_preserves
+#print axioms lock_update_backing
 #print axioms store_preserves
 #print axioms detach_preserves
 #print axioms nested_unique

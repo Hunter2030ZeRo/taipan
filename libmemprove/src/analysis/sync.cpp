@@ -103,8 +103,8 @@ struct Borrows {
     }
 };
 
-// Vec reads detach nested values, pop transfers an element, and insertion
-// copies its argument. None of these operations exports the owner handle.
+// The owner handle stays scoped. Aggregate analysis separately checks
+// native index loans, detached pop results and borrowed field paths.
 bool scoped_operation(BuiltinId op) {
     switch (op) {
     case BuiltinId::BufferRead: case BuiltinId::BufferWrite: case BuiltinId::BufferLength:

@@ -204,14 +204,14 @@ public:
     return is_box(id) && is_resource(get(id).parameters.front());
   }
   // A Box is a layout boundary. The payload can contain independently
-  // movable storage, but never a raw borrow or an opaque external owner.
+  // movable storage. A direct Vec payload tracks its own row loans and drops.
   bool is_box_payload(TypeId id) const {
     std::vector<bool> visited(size());
     std::function<bool(TypeId)> visit = [&](TypeId current) {
       if (visited[current.value]) return true;
       visited[current.value] = true;
       const auto& t = get(current);
-      if (restricted_vector(current)) return false;
+      if (current != id && restricted_vector(current)) return false;
       if (is_numeric(current) || current == bool_ || current == char_ || current == buffer_ || is_vec(current)) return true;
       if (t.resource || (!is_box(current) && !is_sum(current) && t.kind != TypeKind::Struct && t.kind != TypeKind::Array)) return false;
       for (auto child : t.parameters) if (!visit(child)) return false;
@@ -241,7 +241,11 @@ public:
   bool restricted_vector(TypeId id) const {
     return is_vec(id) && (native_vector(id) || contains_slice(id));
   }
+  bool wraps_vector(TypeId id) const {
+    return (is_box(id) || is_lock(id)) && is_vec(get(id).parameters.front());
+  }
   bool contains_slice(TypeId id) const {
+    if (wraps_vector(id)) return contains_slice(get(id).parameters.front());
     if (is_vec(id)) return has_inline_field(vector_base(id), false);
     const auto& t = get(id);
     if (t.kind == TypeKind::Slice) return true;
@@ -270,7 +274,7 @@ public:
     return true;
   }
   bool is_lock_payload(TypeId id) const {
-    return (is_owned_storage(id) && !owns_children(id) && !restricted_vector(id)) || is_plain_data(id);
+    return (is_owned_storage(id) && !owns_children(id)) || is_plain_data(id);
   }
   TypeId lock_type(TypeId element, bool readers) {
     const Type value{readers ? TypeKind::RwLock : TypeKind::Mutex, {element}, {},
