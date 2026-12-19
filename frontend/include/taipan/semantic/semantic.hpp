@@ -15,7 +15,7 @@ struct HostedFunction;
 class Semantic {
 public:
     explicit Semantic(const Ast& ast, GenericContext* generics = nullptr) : ast_(ast), generics_(generics) {}
-    [[nodiscard]] SemanticModel analyze();
+    [[nodiscard]] SemanticModel analyze(const BodyReplay& replay = {});
 private:
     const Ast& ast_;
     GenericContext* generics_{};

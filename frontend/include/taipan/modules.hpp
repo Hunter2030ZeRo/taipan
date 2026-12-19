@@ -11,7 +11,11 @@ namespace taipan {
 struct ModuleSource { std::string identity, text; };
 struct ModuleRequest { std::string module, importer; Span span; };
 using ModuleResolver = std::function<ModuleSource(const ModuleRequest&)>;
-struct ModuleOptions { std::string source_path; ModuleResolver resolver; };
+struct ModuleOptions {
+    std::string source_path;
+    ModuleResolver resolver;
+    std::function<Ast(std::string_view)> parse{};
+};
 struct SourceFile { std::string path, text; std::size_t base{}; };
 struct SourceMap {
     std::vector<SourceFile> files;

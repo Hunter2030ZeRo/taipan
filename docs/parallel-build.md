@@ -41,18 +41,42 @@ for unrelated application processes or every helper thread in system libraries.
 
 ## Incremental executable builds
 
-Run `taipanc app.tp --time-report -o app` twice, then change a function body
-and build again. Linux executable builds with more than one TIR function
-automatically use the native object cache. Use `--incremental` to include
-single-function programs or `--no-incremental` for a baseline that neither
-reads nor populates the object cache. Hiss still checks its executable and
-dependency graph first. When the compiler advertises incremental support,
-`hiss build --rebuild` also bypasses the compiler's object cache.
+Run `taipanc app.tp --time-report -o app` twice, then edit one function and
+build again. On Linux, ordinary executable builds look up stage results by
+default. Native object partitioning still starts at two TIR functions unless
+`--incremental` is explicit. The `incremental` status describes this last
+step. `--no-incremental` bypasses reads and writes at **every** stage.
+Hiss checks its executable and dependency graph first. `hiss build --rebuild`
+also requests a full compilation from compilers advertising this option.
 
-Every compiler invocation repeats parsing, type checking, comptime, TIR
-construction, whole-program memory analysis, certificate checking and LLVM
-lowering. Only the native object emission step is incremental. After verifying
-the LLVM module, the backend groups definitions by source module. Each module
+The additional JSON counters in `--time-report` count actual reuse.
+
+| Counter | Unit and conditions |
+| --- | --- |
+| `parse_hits`, `parse_misses` | One parser output per source module, keyed by the full input bytes before relocation. Imports and headers resolve again. |
+| `semantic_hits` | One restored function body's expression types, literals, bindings and assignments. Declarations, parameters and attributes are checked first. |
+| `tir_hits` | One restored TIR body after checking current parameter access and receiver effects. |
+| `local_proof_hits` | One pair of initialization and value-definition checks in the memory planner. The key covers the full TIR function and both incoming fact tables. |
+| `llvm_ir_hits` | One verified function bitcode fragment rebound to current LLVM declarations before module verification. |
+
+Body reuse currently covers top-level functions with scalar parameters and a
+scalar result, local arithmetic, assignments, comparisons, branches, while
+loops and direct scalar calls. It uses resolved syntax and the signatures of
+called functions. A caller can survive a callee body edit. Relative source,
+symbol and AST positions let an unchanged body move after an earlier edit.
+TIR locations are restored at the new offsets. Proof and LLVM keys use current
+positions, so an edit moving a checked operation can require new code.
+
+Unsupported bodies, including managed storage, methods and Task operations,
+follow the normal semantic and lowering paths. They can still hit the parser,
+local proof and native object caches. Comptime, specialization, interprocedural
+effects, memory analysis, resource and concurrency checks run for the current
+program. The backend independently rechecks certificates before using cached
+IR. The compiler publishes local proof entries only after planning succeeds.
+ThinLTO and non-executable outputs bypass these caches.
+
+After verifying the LLVM module, the backend groups definitions by source
+module. Each module
 key covers serialized LLVM bitcode, including target layout, used declarations,
 private data, task callbacks and the selected entry wrapper. A matching module
 manifest supplies its ordered function object keys. A module miss triggers

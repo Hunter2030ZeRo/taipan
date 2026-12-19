@@ -323,9 +323,26 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         }
         if (function.inline_hint) functions.back()->addFnAttr(llvm::Attribute::InlineHint);
     }
+    incremental::Cache ir_cache;
+    if (options.incremental && !options.incremental->ir_keys.empty())
+        ir_cache.dir = incremental::cache_directory(options.incremental->freestanding);
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
         const auto& function = tir.functions[i];
         if (function.foreign) continue;
+        if (!ir_cache.dir.empty() && i < options.incremental->ir_keys.size()) {
+            auto& key = options.incremental->ir_keys[i];
+            if (!key.empty()) {
+                key = incremental::digest(key, functions[i]->getName());
+                for (const auto& value : function.values)
+                    if (const auto* call = std::get_if<TirCall>(&value.kind))
+                        key = incremental::digest(key, functions.at(call->function.value)->getName());
+                if (incremental::restore_ir(*functions[i], ir_cache, key)) {
+                    ++options.incremental->ir_hits;
+                    key.clear();
+                    continue;
+                }
+            }
+        }
         const auto& memory = plan.functions[i];
         const auto& flow = flows[i];
         auto* target = functions.at(function.id.value);

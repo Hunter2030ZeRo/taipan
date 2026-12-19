@@ -37,6 +37,15 @@ def measure(root, count, steps):
                                  capture_output=True, text=True, env=env, check=True, timeout=120)
         times[mode].append((time.perf_counter() - start) * 1000)
         stats = json.loads(process.stderr.split("taipanc timings: ")[-1])
+        if mode == "full":
+            assert not any(stats[key] for key in ("parse_hits", "parse_misses", "semantic_hits",
+                                                  "tir_hits", "local_proof_hits", "llvm_ir_hits")), stats
+        if mode in ("warm", "edit"):
+            changed = int(mode == "edit")
+            assert stats["parse_hits"] == 5 - changed, stats
+            assert stats["local_proof_hits"] == count + 1 - changed, stats
+            for key in ("semantic_hits", "tir_hits", "llvm_ir_hits"):
+                assert stats[key] == count - changed, stats
         if mode == "edit":
             assert stats["module_hits"] == 4 and stats["function_misses"] == 1, stats
         if mode == "warm":

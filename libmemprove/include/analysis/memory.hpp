@@ -121,7 +121,10 @@ struct AnalysisOptions {
     unsigned* used_threads{};
 };
 [[nodiscard]] Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options = {});
-[[nodiscard]] MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis);
+// Memoize only checks whose complete inputs are one function and its
+// initialization/definition rows. Public verify_* always recheck every row.
+using LocalProofCache = std::function<bool(const TirFunction&, const FunctionMemoryPlan&)>;
+[[nodiscard]] MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis, const LocalProofCache& reuse = {});
 // Checks only definite binding initialization on all finite CFG paths.
 // It is not yet a heap/ownership, FFI, or concurrency proof.
 [[nodiscard]] bool verify_initialization(const Tir& tir, const MemoryPlan& plan);

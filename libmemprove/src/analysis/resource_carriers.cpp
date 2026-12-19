@@ -150,51 +150,55 @@ bool verify(const ResourceFlow& flow, BlockId entry, const std::vector<Facts>& i
 }
 }
 
+bool check_value_definitions(const TirFunction& function, const FunctionMemoryPlan& memory) {
+    const auto& incoming = memory.defined_in;
+    if (function.foreign) {
+        if (!incoming.empty() || !function.blocks.empty()) return false;
+        return true;
+    }
+    TirControlFlow cfg;
+    try { cfg = analyze_control_flow(function); }
+    catch (const DiagnosticError&) { return false; }
+    const auto count = function.values.size();
+    if (incoming.size() != function.blocks.size()) return false;
+    for (const auto& facts : incoming) if (facts.size() != count) return false;
+    for (bool fact : incoming[function.entry.value]) if (fact) return false;
+    std::vector<bool> defined_once(count);
+    for (const auto& block : function.blocks) {
+        auto facts = incoming[block.id.value];
+        auto use = [&](ValueId id) {
+            return id.value < count && availability::advance(facts[id.value], Op::Read).has_value();
+        };
+        auto read = [&](PlaceId id) { return id.value < function.places.size(); };
+        for (const auto& instruction : block.instructions) {
+            if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
+                if (!read(assign->place) || !use(assign->value)) return false;
+            } else if (const auto* store = std::get_if<TirStore>(&instruction)) {
+                if (!use(store->pointer) || !use(store->value)) return false;
+            } else {
+                const auto id = std::get<ValueId>(instruction);
+                if (id.value >= count || defined_once[id.value]
+                    || !reads(function.values[id.value].kind, use, read)) return false;
+                defined_once[id.value] = true;
+                facts[id.value] = *availability::advance(facts[id.value], Op::Write);
+            }
+        }
+        if (const auto* ret = std::get_if<TirReturn>(&block.terminator)) {
+            if ((ret->value && !use(*ret->value)) || (ret->receiver && !use(*ret->receiver))) return false;
+        } else if (const auto* branch = std::get_if<TirBranch>(&block.terminator)) {
+            if (!use(branch->condition)) return false;
+        }
+        for (auto successor : cfg.successors[block.id.value])
+            for (std::size_t j = 0; j < count; ++j)
+                if (!availability::implies(incoming[successor.value][j], facts[j])) return false;
+    }
+    return true;
+}
+
 bool verify_value_definitions(const Tir& tir, const MemoryPlan& plan) {
     if (plan.functions.size() != tir.functions.size()) return false;
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
-        const auto& function = tir.functions[i];
-        const auto& incoming = plan.functions[i].defined_in;
-        if (function.foreign) {
-            if (!incoming.empty() || !function.blocks.empty()) return false;
-            continue;
-        }
-        TirControlFlow cfg;
-        try { cfg = analyze_control_flow(function); }
-        catch (const DiagnosticError&) { return false; }
-        const auto count = function.values.size();
-        if (incoming.size() != function.blocks.size()) return false;
-        for (const auto& facts : incoming) if (facts.size() != count) return false;
-        for (bool fact : incoming[function.entry.value]) if (fact) return false;
-        std::vector<bool> defined_once(count);
-        for (const auto& block : function.blocks) {
-            auto facts = incoming[block.id.value];
-            auto use = [&](ValueId id) {
-                return id.value < count && availability::advance(facts[id.value], Op::Read).has_value();
-            };
-            auto read = [&](PlaceId id) { return id.value < function.places.size(); };
-            for (const auto& instruction : block.instructions) {
-                if (const auto* assign = std::get_if<TirAssign>(&instruction)) {
-                    if (!read(assign->place) || !use(assign->value)) return false;
-                } else if (const auto* store = std::get_if<TirStore>(&instruction)) {
-                    if (!use(store->pointer) || !use(store->value)) return false;
-                } else {
-                    const auto id = std::get<ValueId>(instruction);
-                    if (id.value >= count || defined_once[id.value]
-                        || !reads(function.values[id.value].kind, use, read)) return false;
-                    defined_once[id.value] = true;
-                    facts[id.value] = *availability::advance(facts[id.value], Op::Write);
-                }
-            }
-            if (const auto* ret = std::get_if<TirReturn>(&block.terminator)) {
-                if ((ret->value && !use(*ret->value)) || (ret->receiver && !use(*ret->receiver))) return false;
-            } else if (const auto* branch = std::get_if<TirBranch>(&block.terminator)) {
-                if (!use(branch->condition)) return false;
-            }
-            for (auto successor : cfg.successors[block.id.value])
-                for (std::size_t j = 0; j < count; ++j)
-                    if (!availability::implies(incoming[successor.value][j], facts[j])) return false;
-        }
+        if (!check_value_definitions(tir.functions[i], plan.functions[i])) return false;
     }
     return true;
 }

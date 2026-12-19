@@ -238,12 +238,16 @@ Linux 사용자 전용 캐시(`$XDG_CACHE_HOME/hiss/graphs-v1`, 기본
 Linux 파일 잠금으로 같은 출력에 대한 Hiss 실행을 직렬화하며, 종료 시 잠금은
 자동 해제된다. 출력 옆의 `.hiss-lock` 파일은 잠금 이름을 유지하기 위해 남긴다.
 
-실행 파일을 다시 빌드할 때도 `taipanc`는 모듈·함수별 목적 파일을 재사용한다.
-Linux에서 TIR 함수가 두 개 이상인 일반 실행 파일은 자동으로 적용된다.
-`hiss build --time-report`로 실제 컴파일이 일어날 때 `module_hits`, `function_hits`,
-`function_misses`를 확인할 수 있다. `--rebuild`는 이를 지원하는 컴파일러에서
-목적 파일 캐시도 건너뛴다. 타입 검사, 메모리 검증, LLVM IR 생성과 최종 링크는
-매번 수행한다. ThinLTO와 외부 비트코드 브리지는 기존 방식으로 빌드한다.
+Linux에서 일반 실행 파일을 다시 빌드할 때도 `taipanc`는 모듈별 파싱 결과와
+함수별 초기화·값 정의 검증 결과를 재사용한다. 스칼라 연산과 직접 호출로 구성된
+함수는 본문의 의미 분석 결과, TIR, LLVM IR도 재사용할 수 있다. 함수 간 효과,
+자원 수명과 Task 검증 및 최종 링크는 다시 수행한다. TIR 함수가 두 개 이상이면
+모듈·함수별 목적 파일 캐시도 자동으로 사용한다.
+
+`hiss build --time-report`에서 실제 컴파일이 일어나면 `parse_hits`, `semantic_hits`,
+`tir_hits`, `local_proof_hits`, `llvm_ir_hits`와 목적 파일의 `module_hits`,
+`function_hits`를 확인할 수 있다. `--rebuild`는 이를 지원하는 컴파일러에서
+모든 단계의 캐시를 건너뛴다. ThinLTO는 기존 방식으로 빌드한다.
 자세한 범위와 캐시 위치는 [증분 컴파일 안내](../docs/parallel-build.md#incremental-executable-builds)를 참고한다.
 
 실행 파일의 진입 소스에는 `main`이 필요하다. 컴파일러가 빌드 입력

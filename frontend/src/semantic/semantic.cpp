@@ -1239,7 +1239,7 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
   return flow;
 }
 
-SemanticModel Semantic::analyze() {
+SemanticModel Semantic::analyze(const BodyReplay& replay) {
   declarations();
   for (const auto& [name, subject] : ast_.comptime_layouts) {
     const auto type = resolve_type(subject);
@@ -1312,7 +1312,6 @@ SemanticModel Semantic::analyze() {
         } else if (const auto* region = std::get_if<AstUnsafeStmt>(&kind)) collect_assignments(region->body);
       }
     };
-    collect_assignments(function.body);
     self_type_ = function.owner ? std::optional{model_.structures[function.owner->value].type} : std::nullopt;
     receiver_.reset();
     const auto &signature = functions_.at(function_name(function));
@@ -1399,6 +1398,11 @@ SemanticModel Semantic::analyze() {
     if (function.foreign && (result.test || result.inline_hint || function.owner || !function.generics.empty() || function.name == "main"))
       throw DiagnosticError(DiagnosticKind::Semantic, "external declarations require a non-generic top-level signature; main/test/inline are not allowed", function.span);
     function_return_ = signature.return_type;
+    if (!function.foreign && replay && replay(ast_, result, functions_, model_, next_symbol_)) {
+      model_.functions.push_back(std::move(result));
+      continue;
+    }
+    collect_assignments(function.body);
     const auto flow = function.foreign ? 0 : statements(function.body, signature.return_type);
     if ((flow & 1) && signature.return_type != model_.types.void_type())
       throw DiagnosticError(DiagnosticKind::Semantic,

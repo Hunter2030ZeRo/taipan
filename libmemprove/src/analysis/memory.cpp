@@ -698,7 +698,10 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     return result;
 }
 
-MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis) {
+bool check_initialization(const TirFunction&, const FunctionMemoryPlan&);
+bool check_value_definitions(const TirFunction&, const FunctionMemoryPlan&);
+
+MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis, const LocalProofCache& reuse) {
     MemoryPlan plan;
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
         const auto& function = tir.functions[i];
@@ -747,10 +750,15 @@ MemoryPlan plan_memory(const Tir& tir, const Analysis& analysis) {
         }
         plan.functions.push_back(std::move(memory));
     }
-    if (!verify_initialization(tir, plan))
-        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the initialization certificate", {});
-    if (!verify_value_definitions(tir, plan))
-        throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the value definition certificate", {});
+    for (std::size_t i = 0; i < tir.functions.size(); ++i) {
+        const auto& function = tir.functions[i];
+        const auto& memory = plan.functions[i];
+        if (reuse && reuse(function, memory)) continue;
+        if (!check_initialization(function, memory))
+            throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the initialization certificate", {});
+        if (!check_value_definitions(function, memory))
+            throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the value definition certificate", {});
+    }
     infer_resource_carriers(tir, plan);
     if (!verify_resource_carriers(tir, plan))
         throw DiagnosticError(DiagnosticKind::Internal, "memprove rejected the resource carrier certificate", {});

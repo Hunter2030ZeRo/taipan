@@ -182,6 +182,7 @@ struct TirControlFlow {
 };
 
 [[nodiscard]] TirControlFlow analyze_control_flow(const TirFunction &function);
-[[nodiscard]] Tir lower_tir(const Ast &ast, const SemanticModel &semantics);
+using TirReplay = std::function<std::optional<TirFunction>(const FunctionInfo&)>;
+[[nodiscard]] Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& replay = {});
 
 } // namespace taipan

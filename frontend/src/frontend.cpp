@@ -9,7 +9,8 @@
 
 namespace taipan {
 
-FrontendResult analyze_source(std::string_view source, const ForeignResolver& resolver, const ModuleOptions& modules) {
+FrontendResult analyze_source(std::string_view source, const ForeignResolver& resolver, const ModuleOptions& modules,
+                              const BodyReplay& replay) {
     SourceMap sources;
     try {
         auto ast = resolve_modules(source, resolver, modules, sources);
@@ -17,7 +18,7 @@ FrontendResult analyze_source(std::string_view source, const ForeignResolver& re
         GenericContext generics(ast);
         for (;;) {
             try {
-                auto semantics = Semantic(ast, &generics).analyze();
+                auto semantics = Semantic(ast, &generics).analyze(replay);
                 return {std::move(ast), std::move(semantics), std::move(sources)};
             } catch (const GenericRestart&) {}
         }

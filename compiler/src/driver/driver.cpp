@@ -1,4 +1,5 @@
 #include "driver/driver.hpp"
+#include "driver/stages.hpp"
 #include "driver/memory_report.hpp"
 
 #include <algorithm>
@@ -54,6 +55,9 @@ void report(const CompileStats& stats, const CompileOptions& options) {
       {"incremental", stats.incremental.status},
       {"module_hits", stats.incremental.module_hits}, {"module_misses", stats.incremental.module_misses},
       {"function_hits", stats.incremental.function_hits}, {"function_misses", stats.incremental.function_misses},
+      {"parse_hits", stats.incremental.parse_hits}, {"parse_misses", stats.incremental.parse_misses},
+      {"semantic_hits", stats.incremental.semantic_hits}, {"tir_hits", stats.incremental.tir_hits},
+      {"local_proof_hits", stats.incremental.proof_hits}, {"llvm_ir_hits", stats.incremental.ir_hits},
       {"cache_write_errors", stats.incremental.write_errors},
       {"frontend_ms", stats.frontend}, {"tir_ms", stats.tir}, {"analysis_ms", stats.analysis},
       {"memory_plan_ms", stats.plan}, {"backend_ms", stats.backend}, {"link_ms", stats.link},
@@ -130,7 +134,12 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
   auto clock = Clock::now();
   ImportSession imports(options);
   const auto& target = resolve_target(options);
-  const auto frontend = analyze_source(source, target_resolver(imports, target), module_options(options));
+  StageCache stages(stats.incremental, partitions && !options.thin_lto && options.incremental.value_or(true),
+                    false);
+  auto modules = module_options(options);
+  BodyReplay replay;
+  stages.configure(modules, replay);
+  const auto frontend = analyze_source(source, target_resolver(imports, target), modules, replay);
   stats.frontend = elapsed(clock);
   try {
   if (!options.output_path.empty()) for (const auto& file : frontend.sources.files) if (file.path != "<memory>") {
@@ -152,11 +161,11 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
       if (function.test && frontend.ast.function(function.id).name == test) found = true;
     if (!found) throw DiagnosticError(DiagnosticKind::Semantic, "unknown test: " + std::string(test), {});
   }
-  const auto tir = lower_tir(frontend.ast, frontend.semantics);
+  const auto tir = stages.lower(frontend);
   stats.tir = elapsed(clock);
   const auto analysis = analyze_memory(tir, {stats.limit, &stats.analysis_threads});
   stats.analysis = elapsed(clock);
-  const auto plan = plan_memory(tir, analysis);
+  const auto plan = stages.plan(tir, analysis);
   stats.plan = elapsed(clock);
   for (const auto span : plan.automatic_task_joins) {
     const auto location = frontend.sources.locate(span);
@@ -165,8 +174,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
                  "Call .join() on the task handle to choose when to wait.\n";
   }
   const auto bridges = output == OutputKind::Object || output == OutputKind::Llvm ? imports.compile_bridges() : std::vector<std::string>{};
-  // Keep the full semantic, TIR and memory proofs on every build. Attribute
-  // each lowered function to its source file, including specializations.
+  // Group current definitions by source, including specializations.
   IncrementalCodegen* incremental = nullptr;
   if (partitions && options.incremental.value_or(tir.functions.size() > 1)) {
     if (options.thin_lto) stats.incremental.status = "thin-lto";

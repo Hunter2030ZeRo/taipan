@@ -11,6 +11,8 @@ struct IncrementalCodegen {
     std::string status{"disabled"};
     unsigned module_hits{}, module_misses{}, function_hits{}, function_misses{}, write_errors{};
     bool freestanding{};
+    unsigned parse_hits{}, parse_misses{}, semantic_hits{}, tir_hits{}, proof_hits{}, ir_hits{};
+    std::vector<std::string> ir_keys;
 };
 
 struct CodegenOptions {

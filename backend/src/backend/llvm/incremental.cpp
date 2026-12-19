@@ -3,6 +3,7 @@
 
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -36,10 +37,10 @@ std::string emit_native_object(llvm::Module& module, llvm::TargetMachine& machin
     return std::string(bytes.begin(), bytes.end());
 }
 
-namespace {
+namespace incremental {
 namespace fs = std::filesystem;
 
-std::string digest(llvm::StringRef tag, llvm::StringRef bytes) {
+std::string digest(std::string_view tag, std::string_view bytes) {
     llvm::SHA256 hash;
     hash.update(tag);
     hash.update(bytes);
@@ -72,35 +73,76 @@ fs::path cache_directory(bool freestanding) {
 
 // Entries consist of a SHA-256 checksum bound to the key and the payload.
 // Atomic replacement allows independent compiler processes to fill the same key.
-struct Cache {
-    fs::path dir;
+std::string Cache::read(const std::string& key) const {
+    const auto path = dir / key;
+    std::error_code error;
+    if (!fs::is_regular_file(fs::symlink_status(path, error))) return {};
+    auto buffer = llvm::MemoryBuffer::getFile(path.string(), false, false);
+    if (!buffer) return {};
+    const auto data = (*buffer)->getBuffer();
+    if (data.size() <= 64 || data.take_front(64) != digest(key, data.drop_front(64))) return {};
+    return data.drop_front(64).str();
+}
 
-    std::string read(const std::string& key) const {
-        const auto path = dir / key;
-        std::error_code error;
-        if (!fs::is_regular_file(fs::symlink_status(path, error))) return {};
-        auto buffer = llvm::MemoryBuffer::getFile(path.string(), false, false);
-        if (!buffer) return {};
-        const auto data = (*buffer)->getBuffer();
-        if (data.size() <= 64 || data.take_front(64) != digest(key, data.drop_front(64))) return {};
-        return data.drop_front(64).str();
-    }
+bool Cache::write(const std::string& key, std::string_view bytes) const {
+    int fd = -1;
+    llvm::SmallString<256> tmp;
+    if (llvm::sys::fs::createUniqueFile((dir / ".tmp-%%%%%%%%").string(), fd, tmp,
+                                        llvm::sys::fs::OF_None, 0600)) return false;
+    llvm::FileRemover cleanup(tmp);
+    llvm::raw_fd_ostream stream(fd, true);
+    stream << digest(key, bytes) << bytes;
+    stream.close();
+    if (stream.has_error()) { stream.clear_error(); return false; }
+    if (llvm::sys::fs::rename(tmp, (dir / key).string())) return false;
+    cleanup.releaseFile();
+    return true;
+}
 
-    bool write(const std::string& key, llvm::StringRef bytes) const {
-        int fd = -1;
-        llvm::SmallString<256> tmp;
-        if (llvm::sys::fs::createUniqueFile((dir / ".tmp-%%%%%%%%").string(), fd, tmp,
-                                            llvm::sys::fs::OF_None, 0600)) return false;
-        llvm::FileRemover cleanup(tmp);
-        llvm::raw_fd_ostream stream(fd, true);
-        stream << digest(key, bytes) << bytes;
-        stream.close();
-        if (stream.has_error()) { stream.clear_error(); return false; }
-        if (llvm::sys::fs::rename(tmp, (dir / key).string())) return false;
-        cleanup.releaseFile();
-        return true;
+// Only closed scalar bodies are candidates. Rebind references to the current
+// module's declarations, preserving the identity of every current call site.
+// Perform all fallible checks before changing the destination.
+bool restore_ir(llvm::Function& target, const Cache& cache, const std::string& key) {
+    const auto bytes = cache.read(key);
+    if (bytes.empty()) return false;
+    auto& module = *target.getParent();
+    auto parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "incremental"), module.getContext());
+    if (!parsed) {
+        llvm::consumeError(parsed.takeError());
+        return false;
     }
-};
+    auto& unit = **parsed;
+    auto* body = unit.getFunction(target.getName());
+    if (!body || body->isDeclaration() || body->getFunctionType() != target.getFunctionType()
+        || unit.getTargetTriple() != module.getTargetTriple() || unit.getDataLayout() != module.getDataLayout()
+        || !unit.global_empty() || !unit.alias_empty() || !unit.ifunc_empty() || llvm::verifyModule(unit))
+        return false;
+    for (auto& fn : unit) {
+        if (&fn == body) continue;
+        if (!fn.isDeclaration()) return false;
+        if (auto* current = module.getNamedValue(fn.getName()))
+            if (!llvm::isa<llvm::Function>(current) || current->getValueType() != fn.getFunctionType()) return false;
+    }
+    for (auto& fn : llvm::make_early_inc_range(unit)) {
+        if (&fn == body) continue;
+        if (auto* current = module.getFunction(fn.getName())) fn.replaceAllUsesWith(current);
+        else {
+            fn.removeFromParent();
+            module.getFunctionList().push_back(&fn);
+        }
+    }
+    for (auto& arg : body->args()) arg.replaceAllUsesWith(target.getArg(arg.getArgNo()));
+    body->replaceAllUsesWith(&target);
+    target.splice(target.end(), body);
+    return true;
+}
+
+}
+
+namespace {
+using incremental::Cache;
+using incremental::cache_directory;
+using incremental::digest;
 
 // Each root owns its private data and any generated task callbacks. References
 // to other public definitions become ABI declarations. Do not duplicate local
@@ -146,11 +188,11 @@ std::unique_ptr<llvm::Module> extract(const llvm::Module& source, Select selecte
     return unit;
 }
 
-std::string unit_key(const llvm::Module& unit, llvm::StringRef kind) {
+std::string bitcode(const llvm::Module& unit) {
     llvm::SmallVector<char, 0> bytes;
     llvm::raw_svector_ostream stream(bytes);
     llvm::WriteBitcodeToFile(unit, stream);
-    return digest(kind, llvm::StringRef(bytes.data(), bytes.size()));
+    return {bytes.begin(), bytes.end()};
 }
 
 // A module manifest is an ordered vector of fixed-size object keys. Stage
@@ -204,21 +246,26 @@ bool emit_incremental(llvm::Module& module, llvm::TargetMachine& machine,
             const auto it = owners.find(value);
             return it != owners.end() && stats.source_modules[it->second] == source;
         });
-        const auto key = unit_key(whole ? *whole : module, "module");
-        if (reuse_module(cache, key, roots.size(), objects)) {
+        const auto key = digest("module", bitcode(whole ? *whole : module));
+        const bool hit = reuse_module(cache, key, roots.size(), objects);
+        if (hit) {
             ++stats.module_hits;
             stats.function_hits += roots.size();
-            continue;
-        }
-        ++stats.module_misses;
+        } else ++stats.module_misses;
         std::string keys;
         bool complete = true;
         for (const auto root : roots) {
+            // Repair a missing IR entry even on a native manifest hit.
+            const bool save_ir = root < stats.ir_keys.size() && !stats.ir_keys[root].empty();
+            if (hit && !save_ir) continue;
             auto part = whole && roots.size() == 1 ? std::move(whole) : extract(module, [&](const llvm::GlobalValue* value) {
                 const auto it = owners.find(value);
                 return it != owners.end() && it->second == root;
             });
-            const auto object_key = unit_key(*part, "function");
+            const auto ir = bitcode(*part);
+            if (save_ir && !cache.write(stats.ir_keys[root], ir)) ++stats.write_errors;
+            if (hit) continue;
+            const auto object_key = digest("function", ir);
             auto bytes = cache.read(object_key);
             if (bytes.empty()) {
                 ++stats.function_misses;
@@ -230,7 +277,7 @@ bool emit_incremental(llvm::Module& module, llvm::TargetMachine& machine,
             keys += object_key;
             objects.push_back(std::move(bytes));
         }
-        if (complete && !cache.write(key, keys)) ++stats.write_errors;
+        if (!hit && complete && !cache.write(key, keys)) ++stats.write_errors;
     }
     return true;
 }

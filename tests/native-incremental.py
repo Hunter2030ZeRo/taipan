@@ -123,3 +123,94 @@ def invalid() -> Slice[i32]:
     os.environ["XDG_CACHE_HOME"] = str(obj)
     assert report(run(cc, main, "--time-report", "-o", program))["incremental"] == "unavailable"
     assert run(program).stdout == edited
+
+    # Observe each stage independently of the final object cache.
+    os.environ["XDG_CACHE_HOME"] = str(root / "stages")
+    main.write_text("""import numbers
+
+def twice(a: i32) -> i32:
+    return numbers.answer(a) * 2
+
+def main() -> None:
+    print(twice(7))
+    print(numbers.other(5))
+""")
+    library = """def answer(a: i32) -> i32:
+    return a + 1
+
+def other(a: i32) -> i32:
+    x: i32 = a
+    while x > 2:
+        x = x - 1
+    return x
+"""
+    lib.write_text(library)
+    fields = ("parse_hits", "parse_misses", "semantic_hits", "tir_hits", "local_proof_hits", "llvm_ir_hits")
+
+    def stages(expected, *args):
+        stats = report(run(cc, main, "--time-report", *args, "-o", program))
+        run(cc, main, "--no-incremental", "-o", root / "full")
+        assert run(program).stdout == run(root / "full").stdout == expected, stats
+        return tuple(stats[k] for k in fields)
+
+    assert stages(b"16\n2\n") == (0, 2, 0, 0, 0, 0)
+    assert stages(b"16\n2\n") == (2, 0, 3, 3, 4, 3)
+    assert stages(b"16\n2\n", "--no-incremental") == (0,) * 6
+    assert stages(b"16\n2\n", "--lto", "thin") == (0,) * 6
+    # Recover missing bitcode even when the whole native module is still cached.
+    bitcode = [p for p in (root / "stages").rglob("*") if p.is_file() and p.read_bytes()[64:68] == b"BC\xc0\xde"]
+    assert len(bitcode) == 3
+    for path in bitcode:
+        path.write_bytes(b"broken")
+    assert stages(b"16\n2\n") == (2, 0, 3, 3, 4, 0)
+    assert stages(b"16\n2\n") == (2, 0, 3, 3, 4, 3)
+
+    # A leaf edit preserves its caller and the other function in the edited module.
+    lib.write_text(library.replace("a + 1", "a + 2"))
+    assert stages(b"18\n2\n") == (1, 1, 2, 2, 3, 2)
+    # Move the second function and shift both AST indices and symbol numbers.
+    lib.write_text(library.replace("return a + 1", "t: i32 = a + 3\n    return t"))
+    assert stages(b"20\n2\n")[0:4] == (1, 1, 2, 2)
+    # Changing a direct callee's return type must invalidate its caller.
+    lib.write_text(library.replace("a: i32) -> i32", "a: i64) -> i64", 1))
+    previous = program.read_bytes()
+    for flag in ("--incremental", "--no-incremental"):
+        error = run(cc, main, flag, "-o", program, failure=True)
+        assert b"main.tp" in error.stderr and program.read_bytes() == previous
+        if flag == "--incremental":
+            incremental_error = error.stderr
+        else:
+            assert error.stderr == incremental_error
+
+    # A changed callee can change the whole-program allocation fixed point
+    # without changing its signature or the cached caller body.
+    main.write_text(main.read_text().replace("def twice", "@no_alloc\ndef twice"))
+    lib.write_text(library)
+    stages(b"16\n2\n")
+    lib.write_text(library.replace("return a + 1", "data: Buffer = Buffer(3)\n    return a + 1"))
+    for flag in ("--incremental", "--no-incremental"):
+        assert b"@no_alloc" in run(cc, main, flag, "-o", program, failure=True).stderr
+    assert run(program).stdout == b"16\n2\n"
+
+
+    # A replayed function moves after an earlier edit. Its runtime error
+    # must use the new source offset, even if its own syntax is identical.
+    overflow = """def before() -> i32:
+    return 1
+
+def plus(x: i32) -> i32:
+    return x + 1
+
+def main() -> None:
+    print(plus(2147483647))
+"""
+    errors = []
+    for replacement in ("return 1", "y: i32 = 1\n    return y"):
+        main.write_text(overflow.replace("return 1", replacement))
+        stats = report(run(cc, main, "--incremental", "--time-report", "-o", program))
+        if errors:
+            assert stats["tir_hits"] == 1, stats
+        errors.append(run(program, failure=True).stderr)
+        run(cc, main, "--no-incremental", "-o", program)
+        assert errors[-1] == run(program, failure=True).stderr and b"overflow" in errors[-1]
+    assert errors[0] != errors[1]

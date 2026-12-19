@@ -89,7 +89,7 @@ TirControlFlow analyze_control_flow(const TirFunction& function) {
   return flow;
 }
 
-Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
+Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& replay) {
   Tir tir{semantics.types, {}};
   std::uint32_t next_symbol = 0;
   for (const auto &[id, local] : semantics.variables) {
@@ -105,6 +105,12 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics) {
     for (const auto& arm : arms) for (const auto& binding : arm.bindings)
       next_symbol = std::max(next_symbol, binding.variable.symbol.value + 1);
   for (const auto &info : semantics.functions) {
+    if (replay) {
+      if (auto cached = replay(info)) {
+        tir.functions.push_back(std::move(*cached));
+        continue;
+      }
+    }
     const auto &source = ast.function(info.id);
     TirFunction function;
     function.id = info.id;

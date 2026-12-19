@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
             std::cout << "--list-targets: show available targets in this build\n";
             std::cout << "--threads N|auto: maximum compiler/linker threads; small inputs stay serial\n";
             std::cout << "--lto thin|off: ThinLTO bitcode object and executable linking (default: off)\n";
-            std::cout << "--incremental | --no-incremental: enable or bypass executable object caching (default: auto)\n";
+            std::cout << "--incremental | --no-incremental: enable or bypass incremental executable builds (default: auto)\n";
             std::cout << "--time-report: print stage times and selected parallelism as JSON on stderr\n";
             return 0;
         }

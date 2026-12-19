@@ -14,6 +14,7 @@ struct FrontendResult {
     SourceMap sources;
 };
 
-[[nodiscard]] FrontendResult analyze_source(std::string_view source, const ForeignResolver& resolver = {}, const ModuleOptions& modules = {});
+[[nodiscard]] FrontendResult analyze_source(std::string_view source, const ForeignResolver& resolver = {}, const ModuleOptions& modules = {},
+                                            const BodyReplay& replay = {});
 
 }

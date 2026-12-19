@@ -275,7 +275,10 @@ struct Composer {
         units.push_back(std::move(unit));
         auto& current = *units[id];
         stack.push_back(current.identity);
-        try { current.ast = relocate(Parser(Lexer(source.text).lex()).parse(), base, source.identity); }
+        try {
+            auto parsed = options.parse ? options.parse(source.text) : Parser(Lexer(source.text).lex()).parse();
+            current.ast = relocate(parsed, base, source.identity);
+        }
         catch (DiagnosticError& error) { error.span = shifted(error.span, base); throw; }
         for (const auto& item : current.ast.imports) current.foreign_aliases.insert(item.alias);
         resolve_imports(current.ast, foreign);

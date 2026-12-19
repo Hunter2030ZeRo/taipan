@@ -1,10 +1,13 @@
 #pragma once
 
+#include <functional>
+#include <unordered_map>
 #include <map>
 #include <optional>
 #include <vector>
 
 #include "taipan/semantic/types.hpp"
+#include "taipan/syntax/ast.hpp"
 #include "taipan/semantic/symbols.hpp"
 #include "taipan/foreign_contracts.hpp"
 #include "taipan/support/ids.hpp"
@@ -148,5 +151,11 @@ struct SemanticModel {
     std::vector<ProtoConformance> conformances;
     std::vector<FunctionInfo> functions;
 };
+
+// A host may replay body facts after parameters and attributes have been
+// checked. Declaration checks and interprocedural effects always run.
+using FunctionTable = std::unordered_map<std::string, FunctionSymbol>;
+using BodyReplay = std::function<bool(const Ast&, const FunctionInfo&, const FunctionTable&,
+                                      SemanticModel&, std::uint32_t&)>;
 
 }
