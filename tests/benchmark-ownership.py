@@ -1,4 +1,4 @@
-"""Measure one changed Buffer producer and the two callers that depend on it."""
+"""Measure a Buffer body edit that preserves the contract seen by both callers."""
 import argparse
 import json
 import os
@@ -45,7 +45,7 @@ def measure(root, compiler, baseline):
             elapsed = (time.perf_counter() - start) * 1000
             stats = json.loads(result.stderr.split(b"taipanc timings: ")[-1])
             if name == "incremental":
-                expected = (62, 3) if edit else (0, 65)
+                expected = (64, 1) if edit else (0, 65)
                 assert (stats["ownership_hits"], stats["ownership_misses"]) == expected, stats
                 assert stats["managed_proof_hits"] == stats["buffer_lifetime_hits"] == expected[0], stats
             expected_output = (b"2\n" if edit == 3 else b"3\n") + b"3\n" * 31

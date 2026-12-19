@@ -267,7 +267,7 @@ bool verify(const TypeStore& types, const TirFunction& f, const Plan& plan) {
 
 void infer_buffer_bounds(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay) {
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
-        auto* saved = replay.find(i);
+        auto* saved = replay.cached(i);
         plan.functions.at(i).buffer_bounds = saved ? std::move(saved->buffer_bounds) : infer(tir.types, tir.functions[i]);
     }
 }

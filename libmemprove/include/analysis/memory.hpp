@@ -40,6 +40,20 @@ struct ArrayIdentityFacts {
     std::vector<Origins> values;
     std::vector<std::vector<Origins>> incoming;
 };
+// Paths start at a parameter and follow zero or more pointer loads.
+struct PointerOrigin {
+    std::size_t root, depth{};
+    auto operator<=>(const PointerOrigin&) const = default;
+};
+struct PointerStore {
+    PointerOrigin target, source;
+    auto operator<=>(const PointerStore&) const = default;
+};
+struct PointerSummary {
+    std::set<PointerOrigin> returned, written, deallocated;
+    std::set<PointerStore> stored;
+    bool operator==(const PointerSummary&) const = default;
+};
 struct FunctionAnalysis {
     struct ResourceDependency {
         bool receiver{};
@@ -50,6 +64,9 @@ struct FunctionAnalysis {
     std::vector<PlaceInfo> places;
     FunctionEffects effects;
     std::vector<BlockAnalysis> blocks;
+    PointerSummary pointers;
+    bool interrupts_lock{};
+    bool checks_lock{};
     std::vector<std::size_t> slice_return_parameters;
     std::vector<ResourceDependency> resource_returns;
     // Array values proven to denote a single version initialized at most once.
@@ -132,6 +149,16 @@ struct OwnershipSnapshot {
 };
 struct OwnershipReplay {
     std::span<std::optional<OwnershipSnapshot>> entries{};
+    // A batch cannot use a deferred caller until its inputs are known.
+    std::span<const std::uint8_t> deferred{};
+    // Earlier batches already inferred facts and physical return rows, but
+    // still need all the other planning passes and certificate checks.
+    std::span<const std::uint8_t> inferred{};
+    bool waiting(std::size_t i) const { return !deferred.empty() && deferred[i]; }
+    bool active(std::size_t i) const { return !waiting(i) && !find(i); }
+    OwnershipSnapshot* cached(std::size_t i) const {
+        return !inferred.empty() && inferred[i] ? nullptr : find(i);
+    }
     OwnershipSnapshot* find(std::size_t i) const {
         return i < entries.size() && entries[i] ? &*entries[i] : nullptr;
     }
@@ -152,7 +179,7 @@ using LocalProofCache = std::function<bool(const TirFunction&, const FunctionMem
 [[nodiscard]] bool verify_initialization(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_value_definitions(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_execution_lifetimes(const Tir& tir, const MemoryPlan& plan);
-void check_lock_lifetimes(const Tir& tir);
+void check_lock_lifetimes(const Tir& tir, Analysis* analysis = nullptr, OwnershipReplay replay = {});
 [[nodiscard]] bool verify_array_identities(const Tir& tir, const MemoryPlan& plan);
 [[nodiscard]] bool verify_managed_identities(const Tir& tir, const MemoryPlan& plan);
 void infer_buffer_bounds(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay = {});
@@ -169,7 +196,7 @@ void infer_resource_carriers(const Tir& tir, MemoryPlan& plan, OwnershipReplay r
 void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis);
 void analyze_resources(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis);
 void analyze_aggregates(const Tir& tir, Analysis& analysis, OwnershipReplay replay = {});
-void analyze_slices(const Tir& tir, Analysis& analysis);
+void analyze_slices(const Tir& tir, Analysis& analysis, OwnershipReplay replay = {});
 void analyze_array_backings(const Tir& tir, Analysis& analysis, OwnershipReplay replay = {});
 
 }

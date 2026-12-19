@@ -256,7 +256,7 @@ void check_function(const Tir& tir, const TirFunction& f, const std::vector<bool
 }
 }
 
-void check_lock_lifetimes(const Tir& tir) {
+void check_lock_lifetimes(const Tir& tir, Analysis* analysis, OwnershipReplay replay) {
     // Propagate through callees, including recursive functions, so a helper
     // cannot suspend a local Executor while its caller owns a pthread lock.
     std::vector<bool> interrupted(tir.functions.size());
@@ -264,7 +264,14 @@ void check_lock_lifetimes(const Tir& tir) {
     std::vector<std::size_t> pending;
     std::vector<const TirFunction*> synchronized;
     for (const auto& f : tir.functions) {
-        if (f.foreign) continue;
+        if (f.foreign || replay.waiting(f.id.value)) continue;
+        if (analysis && replay.find(f.id.value)) {
+            if (analysis->functions[f.id.value].interrupts_lock) {
+                interrupted[f.id.value] = true;
+                pending.push_back(f.id.value);
+            }
+            continue;
+        }
         bool uses_lock = false;
         for (const auto& value : f.values) {
             if (const auto* call = std::get_if<TirCall>(&value.kind))
@@ -277,6 +284,7 @@ void check_lock_lifetimes(const Tir& tir) {
                 pending.push_back(f.id.value);
             }
         }
+        if (analysis) analysis->functions[f.id.value].checks_lock = uses_lock;
         if (uses_lock) synchronized.push_back(&f);
     }
     while (!pending.empty()) {
@@ -287,6 +295,8 @@ void check_lock_lifetimes(const Tir& tir) {
             pending.push_back(caller);
         }
     }
+    if (analysis) for (std::size_t i = 0; i < interrupted.size(); ++i)
+        analysis->functions[i].interrupts_lock = interrupted[i];
     for (const auto* f : synchronized) check_function(tir, *f, interrupted);
 }
 }

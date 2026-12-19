@@ -243,9 +243,11 @@ Linux에서 일반 실행 파일을 다시 빌드할 때도 `taipanc`는 모듈�
 함수는 본문의 의미 분석 결과, TIR, LLVM IR도 재사용할 수 있다.
 
 `Buffer`, `Vec`, 구조체, Task와 외부 자원의 소유권 분석은 함수 호출, Task 대상,
-`@resource` 해제 함수와 타입 배치에 의존한다. 함수 본문이 바뀌면 그 함수를
-직간접적으로 호출하는 함수도 다시 분석한다. 상호 재귀 함수는 한 묶음으로 처리한다.
-백엔드는 코드 생성 전에 전체 증명 자료를 다시 검증한다. TIR 함수가 두 개 이상이면
+`@resource` 해제 함수와 타입 배치에 의존한다. 포인터의 반환·쓰기·해제·간접 저장 경로,
+Slice가 빌린 매개변수, 잠금 중 실행을 중단할 수 있는 동작도 추적한다.
+본문이 바뀐 함수는 다시 분석하고, 호출자에게 보이는 메모리 계약이 같으면
+호출자의 기존 증명을 재사용한다. 상호 재귀 함수는 한 묶음으로 처리한다.
+백엔드는 코드 생성 전에 잠금 수명과 전체 증명 자료를 다시 검증한다. TIR 함수가 두 개 이상이면
 모듈·함수별 목적 파일 캐시도 자동으로 사용한다.
 
 `hiss build --time-report`에서 실제 컴파일이 일어나면 `parse_hits`, `semantic_hits`,
@@ -253,7 +255,9 @@ Linux에서 일반 실행 파일을 다시 빌드할 때도 `taipanc`는 모듈�
 `function_hits`를 확인할 수 있다. `ownership_hits`와 `ownership_misses`는 소유권 분석을
 재사용하거나 다시 계산한 함수 수다. `managed_proof_hits`, `buffer_lifetime_hits`,
 `execution_hits`는 각각 관리 자원의 별칭·반환 관계, 물리적 수명, Task·Executor 상태를
-재사용한 함수 수다. `--rebuild`는 이를 지원하는 컴파일러에서
+재사용한 함수 수다. `pointer_hits`, `slice_hits`, `lock_hits`는 포인터 분석,
+Slice 분석, 잠금 검사를 재사용한 함수 수다. 한 함수가 여러 항목에 포함될 수 있다.
+`--rebuild`는 이를 지원하는 컴파일러에서
 모든 단계의 캐시를 건너뛴다. ThinLTO는 기존 방식으로 빌드한다.
 자세한 범위와 캐시 위치는 [증분 컴파일 안내](../docs/parallel-build.md#incremental-executable-builds)를 참고한다.
 

@@ -13,6 +13,7 @@ struct IncrementalCodegen {
     bool freestanding{};
     unsigned parse_hits{}, parse_misses{}, semantic_hits{}, tir_hits{}, proof_hits{}, ir_hits{};
     unsigned ownership_hits{}, ownership_misses{}, managed_proof_hits{}, buffer_lifetime_hits{}, execution_hits{};
+    unsigned pointer_hits{}, slice_hits{}, lock_hits{};
     std::vector<std::string> ir_keys;
 };
 

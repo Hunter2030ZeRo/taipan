@@ -563,6 +563,7 @@ void infer_buffer_lifetimes(const Tir& tir, MemoryPlan& plan, OwnershipReplay re
     std::vector<bool> queued(count);
     for (Index i = 0; i < count; ++i) {
         auto& memory = plan.functions.at(i);
+        if (replay.waiting(i)) continue;
         if (auto* saved = replay.find(i)) {
             memory.buffer_lifetime = std::move(saved->buffer_lifetime);
             if (memory.buffer_lifetime) summaries[i] = memory.buffer_lifetime->returns;
@@ -624,7 +625,7 @@ bool check_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan, OwnershipRep
         std::vector<std::optional<Flow>> flows(plan.functions.size());
         for (Index i = 0; i < plan.functions.size(); ++i)
             if (const auto& physical = plan.functions[i].buffer_lifetime) {
-                if (replay.find(i)) {
+                if (replay.cached(i)) {
                     summaries[i] = physical->returns;
                     continue;
                 }
@@ -634,7 +635,7 @@ bool check_buffer_lifetimes(const Tir& tir, const MemoryPlan& plan, OwnershipRep
             }
         for (Index i = 0; i < plan.functions.size(); ++i) {
             const auto& memory = plan.functions[i];
-            if (!memory.buffer_lifetime || replay.find(i)) continue;
+            if (!memory.buffer_lifetime || replay.cached(i)) continue;
             for (auto dependency : flows[i]->dependencies)
                 if (!plan.functions.at(dependency).buffer_lifetime) return false;
             if (!check(*flows[i], *memory.buffer_lifetime, summaries)) return false;

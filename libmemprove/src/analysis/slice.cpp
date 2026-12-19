@@ -30,9 +30,13 @@ std::vector<ValueId> operands(const TirValue& value) {
 }
 }
 
-void analyze_slices(const Tir& tir, Analysis& analysis) {
+void analyze_slices(const Tir& tir, Analysis& analysis, OwnershipReplay replay) {
     auto slice = [&](TypeId type) { return tir.types.get(type).kind == TypeKind::Slice; };
     std::vector<Origins> summaries(tir.functions.size());
+    for (std::size_t i = 0; i < summaries.size(); ++i) if (replay.find(i)) {
+        const auto& parameters = analysis.functions[i].slice_return_parameters;
+        summaries[i].insert(parameters.begin(), parameters.end());
+    }
     auto analyze = [&](const TirFunction& function, bool validate) {
         bool present = slice(function.return_type);
         for (const auto& value : function.values) present |= slice(value.type);
@@ -161,10 +165,10 @@ void analyze_slices(const Tir& tir, Analysis& analysis) {
     bool changed;
     do {
         changed = false;
-        for (const auto& function : tir.functions) if (!function.foreign)
+        for (const auto& function : tir.functions) if (!function.foreign && replay.active(function.id.value))
             changed |= merge(summaries[function.id.value], analyze(function, false));
     } while (changed);
-    for (const auto& function : tir.functions) if (!function.foreign) {
+    for (const auto& function : tir.functions) if (!function.foreign && replay.active(function.id.value)) {
         const auto parameters = analyze(function, true);
         analysis.functions[function.id.value].slice_return_parameters.assign(parameters.begin(), parameters.end());
     }

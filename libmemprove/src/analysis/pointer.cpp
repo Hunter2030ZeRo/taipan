@@ -4,20 +4,18 @@
 
 namespace taipan {
 namespace {
-struct Origin { std::size_t root, depth{}; auto operator<=>(const Origin&) const = default; };
+using Origin = PointerOrigin;
 using Origins = std::set<Origin>;
-struct Stored { Origin target, source; auto operator<=>(const Stored&) const = default; };
-struct PointerSummary { Origins returned, written, deallocated; std::set<Stored> stored; bool operator==(const PointerSummary&) const = default; };
+using Stored = PointerStore;
 bool merge(Origins& target, const Origins& source) {
     const auto before = target.size(); target.insert(source.begin(), source.end()); return before != target.size();
 }
 }
 
-void analyze_pointers(const Tir& tir, Analysis& analysis) {
-    std::vector<PointerSummary> summaries(tir.functions.size());
+void analyze_pointers(const Tir& tir, Analysis& analysis, OwnershipReplay replay) {
     auto pointer = [&](TypeId type) { return tir.types.get(type).kind == TypeKind::Pointer; };
-    for (const auto& function : tir.functions) if (function.foreign) {
-        auto& summary = summaries[function.id.value];
+    for (const auto& function : tir.functions) if (function.foreign && replay.active(function.id.value)) {
+        auto& summary = analysis.functions[function.id.value].pointers;
         for (std::size_t i = 0; i < function.parameters.size(); ++i) if (pointer(function.parameters[i])) {
             const auto contract = function.foreign_contracts.empty() ? ForeignParameterContract{} : function.foreign_contracts.at(i);
             auto current = function.parameters[i];
@@ -40,7 +38,7 @@ void analyze_pointers(const Tir& tir, Analysis& analysis) {
     do {
         changed = false;
         for (const auto& function : tir.functions) {
-            if (function.foreign) continue;
+            if (function.foreign || !replay.active(function.id.value)) continue;
             const auto pc = function.places.size();
             std::vector<Origins> places(pc), values(function.values.size());
             for (std::size_t i = 0; i < pc; ++i)
@@ -107,7 +105,7 @@ void analyze_pointers(const Tir& tir, Analysis& analysis) {
                             if (builtin->builtin == BuiltinId::MemCopy || builtin->builtin == BuiltinId::MemFill) write(first());
                             if (builtin->builtin == BuiltinId::AllocDeallocate) deallocate(first(), value.span);
                         } else if (const auto* call = std::get_if<TirCall>(&value.kind)) {
-                            const auto& callee = summaries.at(call->function.value);
+                            const auto& callee = analysis.functions.at(call->function.value).pointers;
                             auto argument = [&](Origin path) { return follow(values.at(call->arguments.at(path.root).value), path.depth); };
                             for (const auto path : callee.returned) merge(roots, argument(path));
                             for (const auto path : callee.written) write(argument(path));
@@ -124,7 +122,11 @@ void analyze_pointers(const Tir& tir, Analysis& analysis) {
                         if (origin.root < pc) throw DiagnosticError(DiagnosticKind::Semantic, "cannot return a pointer to function-local storage", function.values[returned->value->value].span);
                         summary.returned.insert({origin.root - pc, origin.depth});
                     }
-            if (summary != summaries[function.id.value]) { summaries[function.id.value] = std::move(summary); changed = true; }
+            auto& previous = analysis.functions[function.id.value].pointers;
+            if (summary != previous) {
+                previous = std::move(summary);
+                changed = true;
+            }
         }
     } while (changed);
 }

@@ -61,6 +61,8 @@ The additional JSON counters in `--time-report` count actual reuse.
 | `managed_proof_hits` | Restored managed identity certificates, including interprocedural access and return summaries. |
 | `buffer_lifetime_hits` | Restored physical lifetime plans, including certified aggregate fields. |
 | `execution_hits` | Functions with restored Task or Executor lifetime states. |
+| `pointer_hits`, `slice_hits` | Restored functions with a pointer or Slice parameter, result, place or value, respectively. |
+| `lock_hits` | Restored functions that previously required a local lock check. |
 | `llvm_ir_hits` | One verified function bitcode fragment rebound to current LLVM declarations before module verification. |
 
 Body reuse currently covers top-level functions with scalar parameters and a
@@ -78,36 +80,46 @@ TIR lowering. Their memory analysis can be reused independently.
 
 After lowering, libmemprove groups mutually recursive functions into strongly
 connected components. It follows direct calls, Task callbacks and implicit
-`@resource` releasers. Each cache key includes the component's TIR, reachable
-type layouts, parameter access modes, foreign contracts and the keys of its
-dependencies. A change to a callee's body invalidates every transitive caller
-even when its signature stays the same. This conservative rule also applies
-to scalar helpers called by managed functions. Pure scalar subgraphs do not
-need separate ownership snapshots.
+`@resource` releasers. A component's body key covers its TIR, referenced
+layouts, call signatures, access modes and foreign contracts. The proof key
+also binds each external reference to that function's current memory contract.
+Function and type IDs are remapped within the component. Automatic joins use
+TIR sites so warnings point to the current source.
 
-For example, suppose `main` submits `inspect` as a Task and `inspect` calls
-`borrow`. Changing `borrow` from returning an input field to returning a fresh
-Buffer invalidates all three. An independent Vec helper can still hit. The
-compiler remaps type and function IDs within each component, and records
-automatic joins by TIR site so warnings point to the current source.
+The contract includes the following facts.
 
-The driver restores local ownership facts, alias and liveness certificates,
-return and mutation summaries, resource carriers, Task/Executor states, Buffer
-bounds and physical release plans. Changed callers use restored summaries as
-inputs when solving their own fixed points. Recursive groups are stored as one
-entry after successful planning. A missing or damaged entry forces the group
-and its dependent callers to be recomputed.
+- Allocation, suspension, Task creation and operations that can interrupt a
+  critical section, including indirect lock acquisition.
+- Returned, written, freed and indirectly stored pointer paths, including
+  dereference depth, and the parameters borrowed by a returned Slice.
+- Managed field accesses, writes and return aliases, plus joint physical
+  return rows for the result and any changed receiver. Local drop sites,
+  block states and the callee's own call list stay private.
 
-Pointer and Slice analysis, lock checks and effect propagation still run.
-The planner checks resource carriers, execution, array identities and bounds.
-The LLVM backend independently verifies the complete certificates before code
-generation. ThinLTO and non-executable outputs bypass the stage caches.
+An edit triggers inference for the changed component. If its contract stays
+the same, callers can reuse their previous proofs. If it changes, propagation
+stops at the first unchanged contract on each path. For example, changing
+which input pointer a function returns requires rechecking the function that
+dereferences it. If that consumer returns an integer and exposes the same
+effects, its caller can still hit. Code generation separately tracks changes
+to executable behavior.
+
+On a cold build, groups without prior entries can be solved together. For
+a previously seen body the compiler waits for pending dependencies before
+looking up its proof. The body marker alone never authorizes reuse. A missing
+or damaged proof triggers fresh inference. The driver publishes only after
+successful planning. Recursive groups share one atomic entry.
+
+The planner still checks resource carriers, execution, array identities and
+bounds. The LLVM backend rechecks lock lifetimes and the full set of memory
+certificates before code generation. ThinLTO and non-executable outputs bypass
+the stage caches.
 
 Run `python3 tests/benchmark-ownership.py build/compiler/taipanc` to time five
-edits of a Buffer producer in a 65-function program. The benchmark checks the
-output and expects 62 ownership hits per edit. Use `--baseline PATH` to include
-an earlier incremental compiler. Analysis and planning times exclude the
-backend's separate certificate checks.
+edits of a Buffer producer in a 65-function program. Each edit preserves the
+contract. The benchmark checks program output and expects 64 ownership hits
+and one miss per edit. Use `--baseline PATH` to include an earlier incremental
+compiler. Analysis and planning times exclude independent backend checks.
 
 ### Native code generation
 

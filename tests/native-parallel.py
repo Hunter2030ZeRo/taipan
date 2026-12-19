@@ -1,6 +1,7 @@
 """Adaptive compiler threads, real ThinLTO, deterministic results and Hiss cache."""
 from pathlib import Path
 import json
+import os
 import resource
 import subprocess
 import sys
@@ -54,9 +55,17 @@ with tempfile.TemporaryDirectory(prefix='parallel thin space ', dir=work) as tem
     source.write_text(''.join(body))
     expected_reports = []
     for threads in (1, 4):
-        stats = report(run(compiler, source, '--threads', threads, '--time-report', '-o', binary))
+        # Give both budgets the same cold workload. The second pass has
+        # all 64 scalar dependencies and the Buffer owner in the cache.
+        os.environ['XDG_CACHE_HOME'] = str(directory / f'cache-{threads}')
+        args = (compiler, source, '--threads', threads, '--time-report', '-o', binary)
+        stats = report(run(*args))
+        assert stats['ownership_misses'] == 65 and stats['ownership_hits'] == 0, stats
         assert (stats['analysis_threads'] > 1) == (threads > 1), stats
         expected_reports.append(run(binary).stdout)
+        warm = report(run(*args))
+        assert warm['ownership_hits'] == 65 and warm['ownership_misses'] == 0, warm
+        assert warm['analysis_threads'] == 1 and run(binary).stdout == expected_reports[-1], warm
     assert expected_reports[0] == expected_reports[1]
     expected = expected_reports[0]
     ir_outputs = []

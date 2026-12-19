@@ -199,7 +199,7 @@ void infer_execution_lifetimes(const Tir& tir, MemoryPlan& plan, OwnershipReplay
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
         auto& memory = plan.functions.at(i);
         const auto& f = tir.functions[i];
-        if (auto* saved = replay.find(i)) {
+        if (auto* saved = replay.cached(i)) {
             memory.execution_in = std::move(saved->execution_in);
             memory.automatic_joins = std::move(saved->automatic_joins);
         } else {

@@ -276,7 +276,7 @@ def main() -> None:
     # Borrowed -> fresh changes the leaf, both wrappers and the Task owner.
     # The independent Vec function survives, including its renumbered type.
     ownership(chain.replace("return item.data", "return Buffer(1)"), b"0\n5\n", 1, 4)
-    ownership(chain.replace("append(5)", "append(10)"), b"7\n10\n", 3, 2)
+    ownership(chain.replace("append(5)", "append(10)"), b"7\n10\n", 4, 1)
     rejected(chain.replace("return item.data", "item.data.write(0, 9)\n    return item.data"),
              b"mutable capture")
     automatic = chain.replace("print(job.join())", "print(42)")
@@ -345,9 +345,120 @@ def main() -> None:
 """
     ownership(resource, b"1\n42\n", 0, 3)
     ownership(resource, b"1\n42\n", 3, 0)
-    ownership(resource.replace("print(42)", "print(43)"), b"1\n43\n", 0, 3)
+    ownership(resource.replace("print(42)", "print(43)"), b"1\n43\n", 2, 1)
     # Changing the handle layout leaves its nominal ID and syntax of uses intact.
     ownership(resource.replace("tag: i32", "tag: i64"), b"1\n42\n", 0, 3)
+
+    # Same contract within a recursive component. Both members miss together.
+    ownership(recursive.replace("n == 0", "n <= 0", 1), b"2\n", 1, 2)
+
+    pointer = """from alloc import deallocate
+
+def select_ptr(a: i32*, b: i32*) -> i32*:
+    return a
+
+def ptr_wrapper(arg: i32*) -> i32*:
+    local: i32 = 5
+    unsafe:
+        return select_ptr(arg, &local)
+
+def main() -> None:
+    n: i32 = 6
+    unsafe:
+        print(*ptr_wrapper(&n))
+"""
+    ownership(pointer, b"6\n", 0, 3)
+    warm, _ = ownership(pointer, b"6\n", 3, 0)
+    assert warm["pointer_hits"] == 3
+    edit = pointer.replace("return a\n", "tmp: auto = a\n    return tmp\n")
+    stable, _ = ownership(edit, b"6\n", 2, 1)
+    assert stable["pointer_hits"] == 2
+    rejected(pointer.replace("return a\n", "return b\n"), b"pointer to function-local")
+    rejected(pointer.replace("return a\n", "unsafe:\n        deallocate(b)\n    return a\n"),
+             b"cannot deallocate function-local")
+    rejected(pointer.replace("print(*ptr_wrapper(&n))", "p: auto = ptr_wrapper(&n)\n        deallocate(p)"),
+             b"cannot deallocate function-local")
+
+    # When a callee starts returning its second input, recompute the
+    # consumer. The consumer returns a scalar and hides this change from main.
+    masked = """def choose(a: i32*, b: i32*) -> i32*:
+    return a
+
+def consume() -> i32:
+    x: i32 = 7
+    y: i32 = 9
+    unsafe:
+        return *choose(&x, &y)
+
+def main() -> None:
+    print(consume())
+"""
+    ownership(masked, b"7\n", 0, 3)
+    ownership(masked.replace("return a\n", "return b\n"), b"9\n", 1, 2)
+    ownership(masked, b"7\n", 3, 0)
+
+    slices = """def select_slice(a: Slice[i32], b: Slice[i32]) -> Slice[i32]:
+    return a[0:]
+
+def slice_wrapper(arg: Slice[i32]) -> Slice[i32]:
+    local: Array[i32, 1] = [99]
+    return select_slice(arg, local[:])
+
+def main() -> None:
+    values: Array[i32, 2] = [7, 8]
+    print(slice_wrapper(values[:])[0])
+"""
+    ownership(slices, b"7\n", 0, 3)
+    warm, _ = ownership(slices, b"7\n", 3, 0)
+    assert warm["slice_hits"] == 3
+    stable, _ = ownership(slices.replace("a[0:]", "a[1:]"), b"8\n", 2, 1)
+    assert stable["slice_hits"] == 2
+    rejected(slices.replace("a[0:]", "b[:]"), b"cannot return a Slice")
+    rejected(slices.replace("def main()", "def bad() -> Slice[i32]:\n    ns: Array[i32, 1] = [1]\n    return slice_wrapper(ns[:])\n\ndef main()"),
+             b"cannot return a Slice")
+
+    locks = """from std.sync import Mutex, RwLock
+from std.time import sleep_ms
+
+def leaf(x: i32) -> i32:
+    return x + 1
+
+def middle(x: i32) -> i32:
+    return leaf(x)
+
+def main() -> None:
+    m: auto = Mutex[i32](5)
+    with m.lock() as v:
+        v = middle(v)
+        print(v)
+    rw: auto = RwLock[i32](2)
+    with rw.read() as v:
+        print(middle(v))
+"""
+    ownership(locks, b"6\n3\n", 0, 3)
+    warm, _ = ownership(locks, b"6\n3\n", 3, 0)
+    assert warm["lock_hits"] == 1
+    stable, _ = ownership(locks.replace("x + 1", "x + 2"), b"7\n4\n", 2, 1)
+    assert stable["lock_hits"] == 1
+    sleep = locks.replace("return x + 1", "sleep_ms(0)\n    return x + 1")
+    rejected(sleep, b"while holding a lock")
+    # A newly added lock owner must see the restored transitive interrupt.
+    ownership(sleep.split("def main")[0] + "def main() -> None:\n    m: auto = Mutex[i32](0)\n    print(middle(5))\n", b"6\n", 0, 3)
+    rejected(sleep, b"while holding a lock")
+
+    # Allocation effects propagate even when the return type stays scalar.
+    no_alloc = """def get_size(b: Buffer) -> i64:
+    return b.length()
+
+@no_alloc
+def no_heap(b: Buffer) -> i64:
+    return get_size(b)
+
+def main() -> None:
+    print(no_heap(Buffer(2)))
+"""
+    ownership(no_alloc, b"2\n", 0, 3)
+    rejected(no_alloc.replace("return b.length()", "return Buffer(1).length()"), b"may allocate")
 
     # A torn snapshot is a miss. Repopulation also restores join diagnostics.
     for path in (root / "ownership" / "taipanc").rglob("*"):

@@ -59,6 +59,8 @@ void report(const CompileStats& stats, const CompileOptions& options) {
       {"semantic_hits", stats.incremental.semantic_hits}, {"tir_hits", stats.incremental.tir_hits},
       {"local_proof_hits", stats.incremental.proof_hits}, {"llvm_ir_hits", stats.incremental.ir_hits},
       {"ownership_hits", stats.incremental.ownership_hits}, {"ownership_misses", stats.incremental.ownership_misses},
+      {"pointer_hits", stats.incremental.pointer_hits}, {"slice_hits", stats.incremental.slice_hits},
+      {"lock_hits", stats.incremental.lock_hits},
       {"managed_proof_hits", stats.incremental.managed_proof_hits},
       {"buffer_lifetime_hits", stats.incremental.buffer_lifetime_hits}, {"execution_hits", stats.incremental.execution_hits},
       {"cache_write_errors", stats.incremental.write_errors},

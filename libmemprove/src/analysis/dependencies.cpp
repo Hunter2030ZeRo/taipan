@@ -66,7 +66,10 @@ std::vector<OwnershipGroup> ownership_groups(const Tir& tir) {
             pending.pop_back();
             for (auto child : type.parameters) include(child);
             if (type.result) include(*type.result);
-            if (type.releaser) depend(*type.releaser);
+            if (type.releaser) {
+                depend(*type.releaser);
+                include(tir.types.void_type());
+            }
         }
     }
     std::vector<OwnershipGroup> groups;
@@ -99,7 +102,7 @@ std::vector<OwnershipGroup> ownership_groups(const Tir& tir) {
         group.references.assign(references.begin(), references.end());
         for (auto type : group.types) {
             const auto& t = tir.types.get(type);
-            if (tir.types.is_storage(type) || t.resource || t.kind == TypeKind::String ||
+            if (tir.types.is_storage(type) || tir.types.is_lock(type) || t.resource || t.kind == TypeKind::String ||
                 t.kind == TypeKind::Task || t.kind == TypeKind::Executor ||
                 t.kind == TypeKind::Struct || t.kind == TypeKind::Slice || t.kind == TypeKind::Pointer) {
                 group.managed = true;

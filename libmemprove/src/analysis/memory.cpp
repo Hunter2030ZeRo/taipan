@@ -15,7 +15,7 @@
 #include "taipan/support/diagnostic.hpp"
 
 namespace taipan {
-void analyze_pointers(const Tir& tir, Analysis& analysis);
+void analyze_pointers(const Tir& tir, Analysis& analysis, OwnershipReplay replay);
 
 Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     std::vector<unsigned> layouts(tir.types.size());
@@ -50,6 +50,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     }
     Analysis result;
     auto analyze_function = [&](const TirFunction& function) -> FunctionAnalysis {
+        if (options.replay.waiting(function.id.value)) return {};
         if (auto* saved = options.replay.find(function.id.value)) return std::move(saved->facts);
         if (function.foreign) {
             if (!function.foreign_contracts.empty() && function.foreign_contracts.size() != function.parameters.size())
@@ -634,7 +635,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     std::size_t work = 0, largest = 0;
     unsigned independent = 0;
     for (const auto& function : tir.functions) {
-        if (options.replay.find(function.id.value)) continue;
+        if (!options.replay.active(function.id.value)) continue;
         work += function.values.size();
         largest = std::max(largest, function.values.size());
         independent += function.values.size() >= 128;
@@ -676,15 +677,17 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         for (auto& thread : threads) thread.join();
         for (const auto& error : errors) if (error) std::rethrow_exception(error);
     }
-    check_lock_lifetimes(tir);
-    analyze_pointers(tir, result);
+    check_lock_lifetimes(tir, &result, options.replay);
+    analyze_pointers(tir, result, options.replay);
     analyze_array_backings(tir, result, options.replay);
-    analyze_slices(tir, result);
+    analyze_slices(tir, result, options.replay);
     analyze_aggregates(tir, result, options.replay);
     bool changed;
     do {
         changed = false;
-        for (auto& function : result.functions) {
+        for (std::size_t i = 0; i < result.functions.size(); ++i) {
+            if (options.replay.find(i)) continue;
+            auto& function = result.functions[i];
             for (const auto callee : function.effects.calls) {
                 const auto& effects = result.functions.at(callee.value).effects;
                 const auto before = function.effects;

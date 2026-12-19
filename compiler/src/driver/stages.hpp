@@ -27,6 +27,8 @@ private:
     };
     std::vector<std::optional<OwnershipSnapshot>> entries_;
     std::vector<PendingGroup> pending_;
+    std::vector<std::uint8_t> inferred_;
+    std::vector<std::string> contracts_;
     void publish(const Analysis&, const MemoryPlan&);
     incremental::Cache store_;
     IncrementalCodegen& stats_;

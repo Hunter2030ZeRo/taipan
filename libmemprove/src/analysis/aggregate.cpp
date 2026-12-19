@@ -758,12 +758,13 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
     for (const auto& function : tir.functions) {
         const auto id = function.id.value;
         check(id < summaries.size() && &function == &tir.functions[id]);
+        if (replay.waiting(id)) continue;
         active[id] = active_function(function, shapes);
         auto& summary = summaries[id];
         summary = external_summary(tir, function);
         // A restored summary is a fixed input to every changed caller. Never
         // extend the old fixed point with a changed recursive component.
-        if (replay.find(id)) {
+        if (certificate ? replay.cached(id) : replay.find(id)) {
             const auto& saved = certificate ? certificate->functions[id].managed_identity
                                             : analysis.functions[id].managed_identity;
             check(bool(saved) == (active[id] || bool(function.foreign)));

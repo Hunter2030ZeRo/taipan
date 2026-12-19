@@ -206,7 +206,7 @@ bool verify_value_definitions(const Tir& tir, const MemoryPlan& plan) {
 void infer_resource_carriers(const Tir& tir, MemoryPlan& plan, OwnershipReplay replay) {
     for (std::size_t i = 0; i < tir.functions.size(); ++i) {
         auto& memory = plan.functions.at(i);
-        if (auto* saved = replay.find(i)) {
+        if (auto* saved = replay.cached(i)) {
             memory.resource_live_in = std::move(saved->resource_live_in);
             continue;
         }
