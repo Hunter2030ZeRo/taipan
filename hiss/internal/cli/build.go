@@ -8,13 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 )
 
 type buildTarget struct {
@@ -33,25 +36,39 @@ const cacheVersion = 2
 // Store digests only. Raw flags, environment values and input paths can
 // contain private information and must not be copied into the cache.
 type buildRecord struct {
-	Version      int               `json:"version"`
-	Source       string            `json:"source"`
-	Compiler     string            `json:"compiler"`
-	Options      string            `json:"options"`
-	Environment  string            `json:"environment"`
-	Dependencies map[string]string `json:"dependencies"`
-	Binary       string            `json:"binary"`
+	Version        int               `json:"version"`
+	Source         string            `json:"source"`
+	Compiler       string            `json:"compiler"`
+	Options        string            `json:"options"`
+	Environment    string            `json:"environment"`
+	Dependencies   map[string]string `json:"dependencies"`
+	LibraryDigests map[string]string `json:"library_digests,omitempty"`
+	Binary         string            `json:"binary"`
+}
+
+func openInput(path string) (*os.File, os.FileInfo, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
+		return nil, nil, fmt.Errorf("not a regular build input: %s", path)
+	}
+	return file, info, nil
 }
 
 func digestFile(path string) (string, error) {
-	file, err := os.Open(path)
+	file, _, err := openInput(path)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return "", fmt.Errorf("not a regular build input: %s", path)
-	}
+	return hashFile(file)
+}
+
+func hashFile(file *os.File) (string, error) {
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		return "", err
@@ -198,23 +215,73 @@ func protectBuildInputs(output string, paths []string) error {
 	return nil
 }
 
-func fingerprint(target buildTarget, compiler string, paths, args []string, environment string) (buildRecord, error) {
+// Share the first read across aliases, parallel targets and both sides of
+// compilation. A new invocation starts empty, including for --rebuild.
+type buildDigests struct {
+	files sync.Map // file stamp -> func() (string, error)
+}
+
+var libraryName = regexp.MustCompile(`[.](a|so([.][0-9]+)*)$`)
+
+func (d *buildDigests) input(path string, compiler bool, old, current buildRecord) (string, error) {
+	file, info, err := openInput(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	if info.Size() < 128<<10 || (!compiler && !libraryName.MatchString(filepath.Base(path))) {
+		return hashFile(file)
+	}
+	stamp := fileStamp(info)
+	if stamp == "" {
+		return hashFile(file)
+	}
+	// Treat persisted entries as hints only for the same input in the
+	// last successful record. Never open a path supplied by the cache.
+	digest, ok := old.LibraryDigests[stamp]
+	if ok && compiler {
+		ok = digestValues(path, digest) == old.Compiler
+	} else if ok {
+		ok = digest == old.Dependencies[digestValues(path)]
+	}
+	if !ok {
+		read, _ := d.files.LoadOrStore(stamp, sync.OnceValues(func() (string, error) {
+			return hashFile(file)
+		}))
+		digest, err = read.(func() (string, error))()
+		if err != nil {
+			return "", err
+		}
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if fileStamp(after) != stamp {
+		return "", fmt.Errorf("build input changed while hashing: %s; retry", path)
+	}
+	current.LibraryDigests[stamp] = digest
+	return digest, nil
+}
+
+func (d *buildDigests) fingerprint(old buildRecord, target buildTarget, compiler string, paths, args []string, environment string) (buildRecord, error) {
 	source, err := digestFile(target.source)
 	if err != nil {
 		return buildRecord{}, err
 	}
 	record := buildRecord{
-		Version:      cacheVersion,
-		Source:       digestValues(target.source, source),
-		Options:      digestValues(append([]string{target.output, "--emit-executable"}, args...)...),
-		Environment:  environment,
-		Dependencies: make(map[string]string),
+		Version:        cacheVersion,
+		Source:         digestValues(target.source, source),
+		Options:        digestValues(append([]string{target.output, "--emit-executable"}, args...)...),
+		Environment:    environment,
+		Dependencies:   make(map[string]string),
+		LibraryDigests: make(map[string]string),
 	}
 	for _, path := range paths {
 		if path == target.source {
 			continue
 		}
-		digest, err := digestFile(path)
+		digest, err := d.input(path, path == compiler, old, record)
 		if err != nil {
 			return buildRecord{}, err
 		}
@@ -251,24 +318,28 @@ func (r buildRecord) changed(old buildRecord, paths []string) string {
 	return ""
 }
 
-func (r buildRecord) cacheMiss(recordPath, output string, paths []string) string {
+func readRecord(recordPath string) (buildRecord, string) {
 	data, err := os.ReadFile(recordPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return "no cache record"
+		return buildRecord{}, "no cache record"
 	}
 	if err != nil {
-		return "unreadable cache record"
+		return buildRecord{}, "unreadable cache record"
 	}
 	var record buildRecord
 	if json.Unmarshal(data, &record) != nil || record.Version == 0 {
-		return "invalid cache record"
+		return buildRecord{}, "invalid cache record"
 	}
 	if record.Version != cacheVersion {
-		return "cache format changed"
+		return buildRecord{}, "cache format changed"
 	}
 	if record.Dependencies == nil || record.Binary == "" || record.Source == "" || record.Compiler == "" || record.Options == "" || record.Environment == "" {
-		return "invalid cache record"
+		return buildRecord{}, "invalid cache record"
 	}
+	return record, ""
+}
+
+func (r buildRecord) cacheMiss(record buildRecord, output string, paths []string) string {
 	if reason := r.changed(record, paths); reason != "" {
 		return reason
 	}
@@ -306,7 +377,7 @@ func writeRecord(path string, record buildRecord) error {
 	return os.Rename(file.Name(), path)
 }
 
-func buildOne(ctx context.Context, o options, target buildTarget, compiler, environment string) result {
+func (d *buildDigests) buildOne(ctx context.Context, o options, target buildTarget, compiler, environment string) result {
 	var report string
 	fail := func(err error) result {
 		return result{code: 1, err: report + fmt.Sprintf("%s: %v\n", target.source, err)}
@@ -327,7 +398,7 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler, envi
 		return fail(ctx.Err())
 	}
 	// Discover inputs after waiting for the lock. No pre-lock dependency
-	// list can go stale while waiting, and each file is hashed once per pass.
+	// list can go stale while waiting.
 	args := o.compilerArgs()
 	paths, inputErr := compilerInputs(ctx, compiler, target.source, args)
 	if inputErr != nil {
@@ -336,11 +407,8 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler, envi
 	if err := protectBuildInputs(target.output, paths); err != nil {
 		return fail(err)
 	}
-	record, err := fingerprint(target, compiler, paths, args, environment)
-	if err != nil {
-		return fail(err)
-	}
 	recordPath := filepath.Join(cacheDir, digestValues(target.output)+".json")
+	var old buildRecord
 	var reason string
 	switch {
 	case inputErr != nil:
@@ -348,7 +416,14 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler, envi
 	case o.rebuild:
 		reason = "forced by --rebuild"
 	default:
-		reason = record.cacheMiss(recordPath, target.output, paths)
+		old, reason = readRecord(recordPath)
+	}
+	record, err := d.fingerprint(old, target, compiler, paths, args, environment)
+	if err != nil {
+		return fail(err)
+	}
+	if reason == "" {
+		reason = record.cacheMiss(old, target.output, paths)
 	}
 	if o.explainCache {
 		if reason == "" {
@@ -358,6 +433,13 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler, envi
 		}
 	}
 	if reason == "" {
+		// Upgrade older records and remember metadata-only changes once.
+		if !maps.Equal(record.LibraryDigests, old.LibraryDigests) {
+			record.Binary = old.Binary
+			if err := writeRecord(recordPath, record); err != nil {
+				report += fmt.Sprintf("cache not saved: %v\n", err)
+			}
+		}
 		return result{err: report + "FRESH " + target.source + "\n"}
 	}
 	file, err := os.CreateTemp(filepath.Dir(target.output), ".hiss-build-*")
@@ -384,7 +466,7 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler, envi
 			return fail(errors.New("build dependencies changed during build; retry"))
 		}
 	}
-	next, err := fingerprint(target, compiler, paths, args, environment)
+	next, err := d.fingerprint(record, target, compiler, paths, args, environment)
 	if err != nil {
 		return fail(err)
 	}
@@ -412,8 +494,8 @@ func buildOne(ctx context.Context, o options, target buildTarget, compiler, envi
 		return fail(err)
 	}
 	if inputErr == nil {
-		record.Binary = binary
-		if err := writeRecord(recordPath, record); err != nil {
+		next.Binary = binary
+		if err := writeRecord(recordPath, next); err != nil {
 			r.err += fmt.Sprintf("cache not saved: %v\n", err)
 		}
 	}
@@ -449,10 +531,11 @@ func runBuild(ctx context.Context, o options, files []string, compiler string, s
 	environment := os.Environ()
 	sort.Strings(environment)
 	host := digestValues(append([]string{runtime.GOOS, runtime.GOARCH}, environment...)...)
+	var digests buildDigests
 	var tasks []func(context.Context) result
 	for _, target := range targets {
 		tasks = append(tasks, func(ctx context.Context) result {
-			return buildOne(ctx, o, target, compiler, host)
+			return digests.buildOne(ctx, o, target, compiler, host)
 		})
 	}
 	code := 0
