@@ -77,7 +77,8 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
     if (f.foreign || plan.cleanups.size() != f.blocks.size()) return {};
     // Heap edges require the checked transfer plan and guarded drops.
     for (const auto& value : f.values)
-        if (tir.types.owns_children(value.type) || tir.types.restricted_vector(value.type)) return {};
+        if (tir.types.owns_children(value.type) || tir.types.restricted_vector(value.type)
+            || (std::holds_alternative<TirSliceIndex>(value.kind) && tir.types.has_native(value.type))) return {};
     const auto& types = tir.types;
     Flow flow;
     flow.entry = f.entry;

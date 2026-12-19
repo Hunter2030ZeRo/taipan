@@ -139,7 +139,11 @@ def main() -> None:
 ```
 
 Each borrow lasts until its explicit or automatic join, even for local execution. Parent
-and sibling reads can overlap. A write through any alias of a field that a
+and sibling reads can overlap for shared data. A vector with native
+`@resource` leaves, its nested children and its slices require an exclusive
+loan on every executor. Even a parent read must wait until join. The worker
+receives read-only access. This does not guarantee that an external library
+allows use on a different OS thread. See the [nested example](../tests/native-nested-loans.tp). A write through any alias of a field that a
 child may read is rejected, including writes made through helper functions.
 An unrelated field can still be written. Rebinding to a fresh Buffer permits
 writes to the new storage while the frame retains the old storage.
@@ -153,8 +157,9 @@ A lock can own a Buffer, Vec or Box. Move the resource into the lock before
 submitting tasks and pass the same lock to each worker. See [sync.tp](../examples/sync.tp)
 and [sync-managed.tp](../examples/sync-managed.tp).
 
-Mutable parameter access, receivers, direct FFI targets, pointers, views,
-arrays, sum types, Task and Executor handles and `@resource` wrappers are excluded. A releaser
+Mutable parameter access, receivers, direct FFI targets, pointers, views other
+than slices of vectors with native or borrowed rows, arrays, sum types, Task
+and Executor handles and standalone `@resource` wrappers are excluded. A releaser
 does not establish whether concurrent reads of an external handle are safe.
 Functions may still use ordinary local resources and explicitly unsafe FFI
 internally. The unsafe binding author remains responsible for foreign thread

@@ -230,9 +230,13 @@ checker also checks the target's transitive write summary. For example, a
 write through a helper's borrowed return can be detected even when the
 frontend cannot infer the write directly from a parameter name.
 
-The alias certificate appends one synthetic reader per Task site with a
-nonempty Buffer read set. Submission links the reader to the possible aliases
-of the accessed argument fields. This keeps distinct input fields separate.
+The alias certificate appends a reader for each managed Task access and
+for captured vectors of borrowed or native records. A separate marker makes
+only the native paths exclusive. Submission links these markers to the possible
+aliases of the captured fields, including slice backings and parent vectors.
+The parent and sibling tasks cannot even read an exclusively borrowed path.
+A helper that submits such a child advertises an exclusive access in its
+write summary, including when the argument was an indexed child. This keeps distinct input fields separate.
 Rebinding updates ordinary carrier edges. An explicit join removes only
 its own reader. Scope cleanup removes the remaining readers at block ends
 and loop exits. A reader surviving on either branch still prevents mutation.
@@ -370,15 +374,23 @@ the possible backings of each Slice field across rows. A store joins origins
 and alias edges into a local binding. Read and pop preserve those origins.
 Replacement and pop do not subtract origins, which can conservatively prolong
 a loan. A store through a borrowed parameter needs a write-back contract and
-is rejected. Vectors carrying either policy cannot themselves be sliced,
-cloned as nested elements, captured by tasks or put into a Box or lock.
+is rejected. Slicing and re-slicing keep the outer backing at the empty
+path and propagate the inner view paths separately. A nested vector of
+borrowed rows uses ordinary snapshot storage. A nested vector with native
+descendants moves as one handle. Indexing borrows that handle, and pop
+detaches it. The owner stays pinned even when an indexed child goes into
+a Task frame. The frame has no drop obligation for that child. These
+vectors still cannot be put into a Box or lock.
 
 [Containers.lean](../libmemprove/proof/Containers.lean) proves that valid
 traces of one native identity preserve the owner while readers are active
 and count exactly one release if the trace ends released. It also proves
 the last-use predicate, coverage under weak updates, the caller-origin
 condition for escaping views and conservative selection for fixed array
-updates. Proof-enabled builds compare the generated decisions with the
+updates. The nested model accounts for each identity on store, replacement
+and detach. Projection preserves backing coverage. The Task model proves
+shared-read and exclusive access rules, and that joining one task cannot
+cancel a remaining exclusive loan. Proof-enabled builds compare the generated decisions with the
 header used by both inference and replay. These results assume sound alias,
 liveness and origin facts and faithful runtime operations. They do not prove
 that every execution terminates or releases its resources, or verify the

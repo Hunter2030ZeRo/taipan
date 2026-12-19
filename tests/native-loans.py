@@ -26,28 +26,31 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
     os.environ.update(XDG_CACHE_HOME=str(base / "cache"), ASAN_OPTIONS="detect_leaks=1", UBSAN_OPTIONS="halt_on_error=1")
     binary, ir, bad = base / "run", base / "test.ll", base / "invalid.tp"
     source = base / "main.tp"
-    source.write_bytes((root / "tests/native-loans.tp").read_bytes())
     for name in ["native.h", "native.c", "binding.tp"]:
         (base / name).write_bytes((root / "examples/resources" / name).read_bytes())
     native = base / "native.o"
     run(clang, "-c", base / "native.c", "-o", native)
-    expected = "11\n42\n11\n2\n24\n60\n42\n11\n11\n0\n"
-    if embedded:
-        for attempt in range(2):
-            report = run(compiler, source, "--incremental", "--time-report", "--link-object", native, "-o", binary)
-            stats = json.loads(report.stderr.split("taipanc timings: ")[1])
-            if attempt:
-                assert stats["ownership_hits"] and not stats["ownership_misses"] and stats["slice_hits"], stats
-            assert run(binary).stdout == expected
-    run(compiler, source, "--emit-llvm", "-o", ir)
     libs = ["-pthread", "-licuuc", "-licudata", "-lm", "-o", binary]
-    run(clang, "-O3", ir, native, runtime, *libs)
-    assert run(binary).stdout == expected
-    ir.write_text(re.sub(r"(?m)^(define .*) \{$", r"\1 sanitize_address {", ir.read_text()))
-    run(clang, "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", ir,
-        base / "native.c", *sorted((root / "runtime/src").glob("*.c")), "-I" + str(root / "frontend/include"),
-        "-I" + str(root / "runtime/include"), *libs)
-    assert run(binary).stdout == expected
+    for fixture, expected in [
+        ("native-loans.tp", "11\n42\n11\n2\n24\n60\n42\n11\n11\n0\n"),
+        ("native-nested-loans.tp", "43\n40\n5\n42\n5\n8\n15\n47\n12\n12\n12\n4\n4\n0\n"),
+    ]:
+        source.write_bytes((root / "tests" / fixture).read_bytes())
+        if embedded:
+            for attempt in range(2):
+                report = run(compiler, source, "--incremental", "--time-report", "--link-object", native, "-o", binary)
+                stats = json.loads(report.stderr.split("taipanc timings: ")[1])
+                if attempt:
+                    assert stats["ownership_hits"] and not stats["ownership_misses"] and stats["slice_hits"], stats
+                assert run(binary).stdout == expected
+        run(compiler, source, "--emit-llvm", "-o", ir)
+        run(clang, "-O3", ir, native, runtime, *libs)
+        assert run(binary).stdout == expected
+        ir.write_text(re.sub(r"(?m)^(define .*) \{$", r"\1 sanitize_address {", ir.read_text()))
+        run(clang, "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", ir,
+            base / "native.c", *sorted((root / "runtime/src").glob("*.c")), "-I" + str(root / "frontend/include"),
+            "-I" + str(root / "runtime/include"), *libs)
+        assert run(binary).stdout == expected
 
     # Zero is a valid native representation, including in a mixed set of
     # drop flags. Rebinding the vector must keep the prior read alive.
@@ -100,7 +103,52 @@ struct Row:
     view = """struct View:
     data: Slice[i32]
 """
+    task = """from std.concurrent import Task, Executor
+""" + row + """def read(rows: Vec[Row]) -> i32:
+    return rows[0].item.read()
+"""
+    job = task + """def bad(rows: Vec[Row]) -> None:
+    e: auto = Executor(mode="thread")
+    alias: auto = rows
+    v: auto = rows[:]
+    item: auto = v[0]
+    j: auto = Task(read, rows, executor=e)
+"""
     invalid = [
+        (job + "    print(read(alias))\n    print(j.join())", "exclusively borrowed"),
+        (job + "    print(item.item.read())\n    print(j.join())", "exclusively borrowed"),
+        (job + "    Task(read, rows, executor=e)\n    print(j.join())", "exclusively borrowed"),
+        (task + """def use(a: Vec[Vec[Row]], b: Vec[Vec[Row]]) -> None:
+    e: auto = Executor(mode="thread")
+    j: auto = Task(read, a[0], executor=e)
+    print(read(b[0]))
+    print(j.join())
+def bad(xs: Vec[Vec[Row]]) -> None:
+    use(xs, xs)""", "overlapping"),
+        (view + """def bad() -> Vec[Vec[View]]:
+    a: Array[i32, 1] = [1]
+    rows: auto = Vec[View]()
+    grid: auto = Vec[Vec[View]]()
+    grid.append(rows)
+    grid[0].append(View(a[:]))
+    return grid""", "function-local"),
+        (view + """def bad() -> Slice[i32]:
+    a: Array[i32, 1] = [1]
+    rows: auto = Vec[View]()
+    rows.append(View(a[:]))
+    return rows[::-1][0].data""", "function-local"),
+        ("from std.concurrent import Task, Executor\n" + view + """def read(items: Vec[View]) -> i32:
+    return items[0].data[0]
+def bad() -> None:
+    xs: auto = Vec[i32]()
+    items: auto = Vec[View]()
+    items.append(View(xs[:]))
+    e: auto = Executor(mode="pool", workers=2)
+    x: auto = Task(read, items, executor=e)
+    y: auto = Task(read, items, executor=e)
+    print(x.join())
+    xs.append(1)
+    print(y.join())""", "live Task"),
         ("""from std.sync import Mutex
 struct View:
     data: Slice[i32]
@@ -132,8 +180,20 @@ def bad() -> None:
     rows: auto = Vec[Pair]()
     h: auto = create(7)
     rows.append(Pair(h, h))""", "same resource twice"),
-        (row + """def bad() -> None:
-    rows: auto = Vec[Vec[Row]]()""", "cannot clone"),
+        (row + """def bad(s: Slice[Row]) -> Row:
+    return s[0]""", "use pop()"),
+        (stored + """    grid: auto = Vec[Vec[Row]]()
+    grid.append(rows)
+    print(len(rows))""", "transfer conflicts"),
+        (stored + """    grid: auto = Vec[Vec[Row]]()
+    grid.append(rows)
+    child: auto = grid[0]
+    child.pop()""", "cannot mutate a borrowed"),
+        (stored + """    grid: auto = Vec[Vec[Row]]()
+    grid.append(rows)
+    old_row: auto = grid[:][0]
+    grid[0] = Vec[Row]()
+    print(len(old_row))""", "still live"),
         (view + """def bad() -> Vec[View]:
     a: Array[i32, 1] = [1]
     xs: auto = Vec[View]()

@@ -35,9 +35,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         if (type.kind == TypeKind::Array && !tir.types.is_buffer_array(id) && !tir.types.is_copy_value(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Internal, "managed array element in TIR", {});
         if ((type.kind == TypeKind::Vec || type.kind == TypeKind::Slice) &&
-            (type.parameters.size() != 1 || !tir.types.is_vector_element(type.parameters.front()) ||
-             (type.kind == TypeKind::Slice && (tir.types.has_native(type.parameters.front()) ||
-                                              tir.types.contains_slice(type.parameters.front())))))
+            (type.parameters.size() != 1 || !tir.types.is_vector_element(type.parameters.front())))
             throw DiagnosticError(DiagnosticKind::Internal, "unsupported TIR sequence element", {});
         if (tir.types.is_lock(id) && (type.parameters.size() != 1 || !tir.types.is_lock_payload(type.parameters.front())))
             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR lock payload", {});
@@ -156,6 +154,23 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                 definitions[index] = std::move(defined);
             }
         } while (flow_changed);
+        // Vec indexing and Slice indexing use the same field policies.
+        // A native child moves or borrows as one handle, but replacing
+        // or dropping the detached child can run every nested releaser.
+        auto element_effects = [&](TypeId element, BuiltinId op) {
+            auto visit = [&](auto&& self, TypeId id, bool clone) -> void {
+                if (!tir.types.is_resource(id)) return;
+                const auto& type = tir.types.get(id);
+                if (type.resource) {
+                    if (op != BuiltinId::VecRead) analysis.effects.calls.push_back(*type.releaser);
+                } else if (tir.types.native_vector(id)) {
+                    if (op != BuiltinId::VecRead) self(self, tir.types.vector_base(id), false);
+                } else if (type.kind == TypeKind::Struct) {
+                    for (auto field : type.parameters) self(self, field, clone);
+                } else if (clone) analysis.effects.may_allocate = true;
+            };
+            visit(visit, element, op != BuiltinId::VecPop);
+        };
         std::vector<std::vector<bool>> uses(function.blocks.size(), std::vector<bool>(place_count));
         std::vector<std::vector<bool>> writes(function.blocks.size(), std::vector<bool>(place_count));
         std::size_t position = 0;
@@ -302,7 +317,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         if (source.kind != TypeKind::Slice || !tir.types.is_integer(use(index->index, value.span).type)
                             || value.type != source.parameters.front())
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR slice index", value.span);
-                        analysis.effects.may_allocate |= tir.types.is_resource(value.type);
+                        element_effects(value.type, BuiltinId::VecRead);
                     }
                     if (std::holds_alternative<TirNone>(value.kind) && value.type != tir.types.none())
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR None value", value.span);
@@ -482,23 +497,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::VecRead:
                         case BuiltinId::VecWrite:
                         case BuiltinId::VecPop: {
-                            // A native leaf is borrowed on read and detached on
-                            // pop. Replacement and eventual cleanup can call
-                            // its releaser even without a local constructor.
                             const auto element = call->builtin == BuiltinId::VecWrite
                                 ? use(call->arguments.back(), value.span).type : value.type;
-                            auto effects = [&](auto&& self, TypeId id) -> void {
-                                if (!tir.types.is_resource(id)) return;
-                                const auto& type = tir.types.get(id);
-                                if (type.resource) {
-                                    if (call->builtin != BuiltinId::VecRead)
-                                        analysis.effects.calls.push_back(*type.releaser);
-                                } else if (type.kind == TypeKind::Struct) {
-                                    for (auto field : type.parameters) self(self, field);
-                                } else if (call->builtin != BuiltinId::VecPop)
-                                    analysis.effects.may_allocate = true;
-                            };
-                            effects(effects, element);
+                            element_effects(element, call->builtin);
                             break;
                         }
                         case BuiltinId::VecLength:

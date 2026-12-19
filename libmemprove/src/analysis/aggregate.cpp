@@ -73,9 +73,9 @@ struct Shapes {
         const auto& type = types.get(id);
         // Keep the owning handle at {}. Nonempty paths summarize the
         // possible backings of each borrowed field across all live rows.
-        if (types.is_vec(id) && types.contains_slice(id))
+        if ((types.is_vec(id) || type.kind == TypeKind::Slice) && types.contains_slice(type.parameters.front()))
             for (const auto& [path, kind] : get(type.parameters.front()))
-                if (types.get(kind).kind == TypeKind::Slice) result.emplace(path, kind);
+                if (!path.empty() && types.get(kind).kind == TypeKind::Slice) result.emplace(path, kind);
         if (types.is_storage(id) || type.resource || type.kind == TypeKind::Pointer || type.kind == TypeKind::Slice) result.emplace(Path{}, id);
         else if (types.is_buffer_array(id)) {
             // Paths and LLVM extractvalue both use 32-bit field indices.
@@ -128,6 +128,22 @@ bool vector_store(const TirBuiltinCall& op) {
 bool vector_load(const TirBuiltinCall& op) {
     return op.builtin == BuiltinId::VecRead || op.builtin == BuiltinId::VecPop;
 }
+// A nested vector with native descendants is itself the indivisible
+// resource. The record walk still clones ordinary fields separately.
+bool native_leaf(const TypeStore& types, TypeId id) {
+    return types.get(id).resource || types.native_vector(id);
+}
+bool exclusive_capture(const TypeStore& types, TypeId kind) {
+    if (types.get(kind).kind == TypeKind::Slice)
+        return types.has_native(types.vector_base(types.get(kind).parameters.front()));
+    return types.native_vector(kind);
+}
+std::optional<ValueId> indexed_source(const TirValue& value) {
+    if (const auto* item = std::get_if<TirSliceIndex>(&value.kind)) return item->object;
+    if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && op->builtin == BuiltinId::VecRead)
+        return op->arguments.front();
+    return {};
+}
 // A weak update keeps earlier rows, even on replacement or pop. A fresh
 // binding clears the summary. Mutating a caller's vector would require a
 // write-back lifetime contract, so only update a tracked local place.
@@ -152,6 +168,9 @@ struct AliasFlow {
     // One synthetic reader per Task site, after all ordinary carriers.
     // It can overlap several leaves without making them aliases of each other.
     std::map<std::size_t, std::size_t> readers;
+    // A task may also capture unrelated shared views. Only native paths
+    // link to the second marker.
+    std::map<std::size_t, std::size_t> exclusive;
     // A read-only binding stays read-only across projections and borrowed
     // call results. A fresh assignment severs the link to this marker.
     std::optional<std::size_t> readonly_box;
@@ -177,6 +196,8 @@ std::optional<std::size_t> carrier(const AliasFlow& flow, bool value, std::size_
 }
 void finish_reader(const AliasFlow& flow, Aliases& state, ValueId task) {
     if (const auto found = flow.readers.find(task.value); found != flow.readers.end())
+        fresh(state, found->second);
+    if (const auto found = flow.exclusive.find(task.value); found != flow.exclusive.end())
         fresh(state, found->second);
 }
 void transition(const Tir& tir, const TirFunction& function, const TirInstruction& instruction,
@@ -212,17 +233,20 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
     if (const auto* task = std::get_if<TirTaskCreate>(&value.kind)) {
         const auto reader = flow.readers.find(id->value);
         if (reader == flow.readers.end()) return;
-        std::vector<std::size_t> inputs;
+        std::vector<std::size_t> inputs, exclusive;
         const auto& summary = summaries.at(task->function.value);
         for (std::size_t i = 0; i < task->arguments.size(); ++i) {
             const auto arg = task->arguments[i].value;
-            if (flow.retain_all_captures) {
-                for (const auto& [path, type] : shapes.get(function.values[arg].type))
-                    if (tir.types.is_storage(type)) inputs.push_back(flow.ids.at({true, arg, path}));
-            } else for (const auto& path : summary.accesses.at(i))
-                inputs.push_back(flow.ids.at({true, arg, path}));
+            for (const auto& [path, type] : shapes.get(function.values[arg].type)) {
+                const auto slot = flow.ids.at({true, arg, path});
+                if (exclusive_capture(tir.types, type)) exclusive.push_back(slot);
+                if (flow.retain_all_captures || summary.accesses.at(i).contains(path)
+                    || tir.types.restricted_vector(type) || tir.types.get(type).kind == TypeKind::Slice)
+                    inputs.push_back(slot);
+            }
         }
         reference(state, reader->second, inputs);
+        if (!exclusive.empty()) reference(state, flow.exclusive.at(id->value), exclusive);
         return;
     }
     if (std::holds_alternative<TirReceiver>(value.kind)) return; // Initialized together with the call result.
@@ -263,9 +287,15 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
             for (const auto& [arg, key] : array_sources(tir.types, function, value, path))
                 roots.push_back(flow.ids.at({true, arg.value, key}));
         } else if (const auto* slice = std::get_if<TirSlice>(&value.kind)) {
-            for (const auto& [key, type] : shapes.get(function.values[slice->object.value].type))
-                roots.push_back(flow.ids.at({true, slice->object.value, key}));
-        }
+            const auto owner = function.values[slice->object.value].type;
+            for (const auto& [key, type] : shapes.get(owner))
+                if (key == path || tir.types.is_buffer_array(owner))
+                    roots.push_back(flow.ids.at({true, slice->object.value, key}));
+        } else if (const auto indexed = indexed_source(value); indexed && native_leaf(tir.types, kind))
+            roots = source(*indexed, {});
+        else if (const auto* index = std::get_if<TirSliceIndex>(&value.kind);
+                 index && tir.types.get(kind).kind == TypeKind::Slice)
+            roots = source(index->object, path);
         else if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && vector_load(*op)
                  && tir.types.get(kind).kind == TypeKind::Slice)
             roots = source(op->arguments.front(), path);
@@ -329,13 +359,21 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
             const auto& summary = summaries.at(task->function.value);
             if (std::ranges::any_of(summary.writes, [](const Demand& paths) { return !paths.empty(); }))
                 throw DiagnosticError(DiagnosticKind::Semantic, "Task target may mutate a captured resource", function.values[i].span);
-            if (retain_all || std::ranges::any_of(summary.accesses, [](const Demand& paths) { return !paths.empty(); }))
+            bool managed_rows = false;
+            for (auto arg : task->arguments) for (const auto& [path, kind] : shapes.get(function.values[arg.value].type)) {
+                managed_rows |= tir.types.restricted_vector(kind) || tir.types.get(kind).kind == TypeKind::Slice;
+                if (exclusive_capture(tir.types, kind)) result.exclusive.emplace(i, 0);
+            }
+            if (retain_all || managed_rows || result.exclusive.contains(i)
+                || std::ranges::any_of(summary.accesses, [](const Demand& paths) { return !paths.empty(); }))
                 result.readers.emplace(i, result.ids.size() + result.readers.size());
         }
+    auto count = result.ids.size() + result.readers.size();
+    for (auto& [site, marker] : result.exclusive) marker = count++;
     for (const auto& place : function.places)
         for (const auto& [path, kind] : shapes.get(place.type))
-            if (tir.types.is_box(kind)) result.readonly_box = result.ids.size() + result.readers.size();
-    auto count = result.ids.size() + result.readers.size() + result.readonly_box.has_value();
+            if (tir.types.is_box(kind)) result.readonly_box = count;
+    count += result.readonly_box.has_value();
     if (retain_all) result.protected_vec = count++;
     Aliases empty(count);
     for (std::size_t i = 0; i < empty.size(); ++i) empty[i].insert(i);
@@ -430,7 +468,9 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                     const auto source = view->object.value;
                     // Keep the storage roots for loan checks, plus a distinct
                     // view site for loop reuse and local escape checks.
-                    for (const auto& [key, roots] : result.values[source]) merge(data[{}], roots);
+                    if (tir.types.is_buffer_array(function.values[source].type)) {
+                        for (const auto& [key, roots] : result.values[source]) merge(data[{}], roots);
+                    } else data = result.values[source];
                     if (tir.types.get(function.values[source].type).kind != TypeKind::Slice)
                         data[{}].insert({false, id->value, {}, {}, value.type});
                 } else if (const auto* projection = std::get_if<TirEnumField>(&value.kind)) {
@@ -479,10 +519,12 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                     } else {
                         const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
                         for (const auto& [path, kind] : shapes.get(value.type)) {
-                            if (op && tir.types.get(kind).kind == TypeKind::Slice) {
-                                if (op->builtin == BuiltinId::VecCreate) continue;
-                                if (vector_load(*op)) {
-                                    data[path] = at(result.values[op->arguments.front().value], path);
+                            if (tir.types.get(kind).kind == TypeKind::Slice) {
+                                if (op && op->builtin == BuiltinId::VecCreate) continue;
+                                const auto* index = std::get_if<TirSliceIndex>(&value.kind);
+                                if (index || (op && vector_load(*op))) {
+                                    const auto owner = index ? index->object : op->arguments.front();
+                                    data[path] = at(result.values[owner.value], path);
                                     continue;
                                 }
                             }
@@ -640,8 +682,13 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
                 // Propagate the child's demand back to the parent's callers.
                 // Distinct formal parameters can alias at a call site.
                 const auto& summary = summaries.at(task->function.value);
-                for (std::size_t j = 0; j < task->arguments.size(); ++j)
-                    merge(live.values[task->arguments[j].value], summary.accesses.at(j));
+                for (std::size_t j = 0; j < task->arguments.size(); ++j) {
+                    const auto arg = task->arguments[j].value;
+                    merge(live.values[arg], summary.accesses.at(j));
+                    for (const auto& [path, kind] : shapes.get(function.values[arg].type))
+                        if (tir.types.restricted_vector(kind) || tir.types.get(kind).kind == TypeKind::Slice)
+                            live.values[arg].insert(path);
+                }
             } else if (const auto* load = std::get_if<TirLoad>(&value.kind)) all(load->pointer);
             else {
                 const auto* call = std::get_if<TirCall>(&value.kind);
@@ -714,17 +761,34 @@ bool add_outputs(Summary& summary, const TirFunction& function, const Flow& flow
             : Dependency{false, 0, {}, fresh.at(root)}).second;
     return changed;
 }
-bool add_writes(Summary& summary, const TirFunction& function, const Flow& flow, const std::vector<Summary>& summaries) {
+bool add_writes(Shapes& shapes, Summary& summary, const TirFunction& function, const Flow& flow, const std::vector<Summary>& summaries) {
     bool changed = false;
-    auto write = [&](ValueId value, const Path& path) {
-        for (const auto& root : at(flow.values[value.value], path))
+    // Indexed loans have a fresh descriptor in this frame. Follow the
+    // backing vector to its actual parameter so callers cannot supply the
+    // same owner through a second parameter during an exclusive capture.
+    std::set<std::pair<ValueId, Path>> visited;
+    auto write = [&](auto&& self, ValueId value, const Path& path) -> void {
+        if (!visited.emplace(value, path).second) return;
+        for (const auto& root : at(flow.values[value.value], path)) {
             if (root.input) changed |= summary.writes.at(root.index).insert(root.path).second;
+            else if (native_leaf(shapes.types, root.kind))
+                if (const auto source = indexed_source(function.values[root.index]))
+                    self(self, *source, {});
+        }
     };
     for (const auto block : analyze_control_flow(function).order)
         for (const auto& instruction : function.blocks[block.value].instructions) {
-            if (const auto* store = std::get_if<TirStore>(&instruction)) write(store->pointer, {});
-            else if (const auto* id = std::get_if<ValueId>(&instruction))
-                for (const auto& [value, path] : writes(function, function.values[id->value], summaries)) write(value, path);
+            if (const auto* store = std::get_if<TirStore>(&instruction)) write(write, store->pointer, {});
+            else if (const auto* id = std::get_if<ValueId>(&instruction)) {
+                const auto& op = function.values[id->value];
+                for (const auto& [value, path] : writes(function, op, summaries)) write(write, value, path);
+                // At the call boundary an exclusive loan requires as much
+                // separation as a write, even for a read-only worker.
+                if (const auto* task = std::get_if<TirTaskCreate>(&op.kind))
+                    for (auto arg : task->arguments)
+                        for (const auto& [path, kind] : shapes.get(function.values[arg.value].type))
+                            if (exclusive_capture(shapes.types, kind)) write(write, arg, path);
+            }
         }
     return changed;
 }
@@ -908,17 +972,20 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (operation(i, BuiltinId::BoxGet)) loads.insert(i);
         creates |= operation(i, BuiltinId::BoxCreate);
-        if (const auto* op = std::get_if<TirBuiltinCall>(&values[i].kind)) {
-            if (op->builtin == BuiltinId::VecRead && types.has_native(values[i].type)) {
-                loads.insert(i);
-                row_reads.insert(i);
-            }
-            if (vector_store(*op) && types.has_native(values[op->arguments.back().value].type))
-                row_stores.insert(i);
+        if (indexed_source(values[i]) && (types.has_native(values[i].type) || types.native_vector(values[i].type))) {
+            loads.insert(i);
+            row_reads.insert(i);
+        }
+        if (const auto* op = std::get_if<TirBuiltinCall>(&values[i].kind); op && vector_store(*op)) {
+            const auto row = values[op->arguments.back().value].type;
+            if (types.has_native(row) || types.native_vector(row)) row_stores.insert(i);
         }
     }
     if (!creates && loads.empty() && row_stores.empty()) return plan;
-    auto argument = [&](std::size_t i) { return std::get<TirBuiltinCall>(values[i].kind).arguments.front(); };
+    auto argument = [&](std::size_t i) {
+        if (const auto source = indexed_source(values[i])) return *source;
+        return std::get<TirBuiltinCall>(values[i].kind).arguments.front();
+    };
     auto reject = [&](std::size_t i, const char* message) {
         throw DiagnosticError(DiagnosticKind::Semantic, message, values[i].span);
     };
@@ -929,7 +996,7 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
         for (const auto& root : roots)
             if (!root.input && loads.contains(root.index)) {
                 if (row_reads.contains(root.index)) {
-                    if (types.get(root.kind).resource)
+                    if (native_leaf(types, root.kind))
                         reject(root.index, "cannot return a borrowed Vec resource; use pop() to take ownership");
                 } else if (takes.insert(root.index).second) work.push_back(root.index);
             }
@@ -950,6 +1017,17 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
         const auto owner = argument(i).value;
         plan.pins.insert(owner);
         dependencies[i].insert(owner);
+        // The Slice descriptor itself owns no storage. Keep each concrete
+        // vector backing pinned through the last indexed loan, including
+        // a re-slice forwarded by a helper and repeated loop sites.
+        if (types.get(values[owner].type).kind == TypeKind::Slice)
+            for (const auto& root : at(flow.values[owner], {})) {
+                if (root.input) continue;
+                const auto* view = std::get_if<TirSlice>(&values[root.index].kind);
+                if (!view) continue;
+                plan.pins.insert(view->object.value);
+                dependencies[i].insert(view->object.value);
+            }
     }
     bool changed;
     do {
@@ -972,7 +1050,7 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
             for (const auto& root : roots) {
                 if (types.get(root.kind).kind == TypeKind::Slice) continue;
                 if (!root.input && dependencies.contains(root.index)
-                    && (!row_reads.contains(root.index) || types.get(root.kind).resource)) {
+                    && (!row_reads.contains(root.index) || native_leaf(types, root.kind))) {
                     // Slice paths (including the synthetic row summary)
                     // pin the backing but never correspond to a drop slot.
                     const auto& layout = shapes.get(values[source.value].type);
@@ -1008,7 +1086,7 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
                 for (const auto& [target, path] : writes(f, value, summaries)) {
                     if (plan.borrowed.contains({true, target.value, path}))
                         reject(i, "cannot mutate a borrowed Box field or Vec resource");
-                    if (!types.restricted_vector(shapes.get(values[target.value].type).at(path))) continue;
+                    if (!types.native_vector(shapes.get(values[target.value].type).at(path))) continue;
                     const auto& links = relations.at(alias.ids.at({true, target.value, path}));
                     for (const auto& [slot, pins] : loans) {
                         bool used = (slot.value ? after.values : after.places)[slot.index].contains(slot.path);
@@ -1019,13 +1097,21 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
                                 reject(i, "cannot change a Vec while a borrowed resource is still live");
                     }
                 }
-                auto forbid_escape = [&](ValueId arg) {
-                    for (const auto& [path, kind] : shapes.get(values[arg.value].type))
+                auto forbid_escape = [&](ValueId arg, bool task = false) {
+                    for (const auto& [path, kind] : shapes.get(values[arg.value].type)) {
+                        // The frame borrows a projected native vector. Its
+                        // root is pinned and exclusively reserved until join.
+                        if (task && types.native_vector(kind)) continue;
+                        if (task && loans.contains({true, arg.value, path}))
+                            for (auto pin : loans.at({true, arg.value, path}))
+                                if (types.is_box(values[pin].type))
+                                    reject(i, "borrowed Box field cannot escape into a Task or lock");
                         if (plan.borrowed.contains({true, arg.value, path}))
                             reject(i, "borrowed Box field cannot escape into a Task or lock");
+                    }
                 };
                 if (const auto* task = std::get_if<TirTaskCreate>(&value.kind))
-                    for (auto arg : task->arguments) forbid_escape(arg);
+                    for (auto arg : task->arguments) forbid_escape(arg, true);
                 if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op &&
                     (op->builtin == BuiltinId::SyncCreate || op->builtin == BuiltinId::SyncReplace))
                     forbid_escape(op->arguments.back());
@@ -1042,7 +1128,7 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
                     const auto arg = row ? std::get<TirBuiltinCall>(value.kind).arguments.back().value : argument(i).value;
                     auto& move = plan.moves[i];
                     for (const auto& [path, kind] : shapes.get(values[arg].type)) {
-                        if (row && !types.get(kind).resource) continue;
+                        if (row && !native_leaf(types, kind)) continue;
                         const auto& roots = at(flow.values[arg], path);
                         if (roots.empty()) continue; // Inactive variant.
                         const bool borrowed = plan.borrowed.contains({true, arg, path});
@@ -1147,7 +1233,7 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                 auto& summary = summaries[function.id.value];
                 const auto flow = origins(tir, function, summaries, shapes);
                 changed |= add_outputs(summary, function, flow);
-                changed |= add_writes(summary, function, flow, summaries);
+                changed |= add_writes(shapes, summary, function, flow, summaries);
                 const auto live = liveness(tir, function, summaries, shapes);
                 changed |= add_accesses(summary, function, live);
             }
@@ -1176,7 +1262,7 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
         if (claimed) {
             auto required = empty_summary(function);
             (void)add_outputs(required, function, flow);
-            (void)add_writes(required, function, flow, summaries);
+            (void)add_writes(shapes, required, function, flow, summaries);
             (void)add_accesses(required, function, live);
             check(included(required, summary));
         }
@@ -1201,13 +1287,14 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                         const auto& links = relations[*target_id];
                         const auto reader = links.lower_bound(alias.ids.size());
                         const bool captured = reader != links.end() && *reader < alias.ids.size() + alias.readers.size();
-                        if (!permission_rules::writes[false][captured])
+                        if (!container_rules::access[false][captured][true])
                             throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live Task capture", span);
                     }
                     const auto& roots = at(flow.values[target.value], path);
                     bool relevant = false;
                     for (const auto& root : roots) {
-                        if (mutable_origin(tir, root) && tir.types.get(root.kind).releaser != function.id) relevant = true;
+                        if ((mutable_origin(tir, root) || exclusive_capture(tir.types, root.kind))
+                            && tir.types.get(root.kind).releaser != function.id) relevant = true;
                         // Use the actual written parameter paths from the
                         // callee summary. Writes to unrelated data are fine.
                         if (!root.input) {
@@ -1243,7 +1330,11 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                         const auto id = carrier(alias, value, index, other);
                         return target_id && id && relations[*target_id].contains(*id);
                     };
-                    auto conflict = [&] { throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live aggregate field or read reference", span); };
+                    auto conflict = [&] {
+                        if (tir.types.native_vector(function.values[target.value].type))
+                            throw DiagnosticError(DiagnosticKind::Semantic, "cannot change a Vec while a borrowed resource is still live", span);
+                        throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live aggregate field or read reference", span);
+                    };
                     bool overlap = false;
                     for (std::size_t j = 0; j < function.places.size(); ++j) for (const auto& needed : after.places[j])
                         if ((!owner || *owner != Location{j, needed}) && !(indexed_owner && owners.contains({j, needed}))
@@ -1275,6 +1366,25 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                 } else {
                     const auto id = std::get<ValueId>(instruction);
                     const auto& value = function.values[id.value];
+                    // Check places and previously evaluated operands. A
+                    // matching explicit or scope join removes both markers.
+                    if (!alias.exclusive.empty()) {
+                        auto access = [&](bool temporary, std::size_t index, TypeId type) {
+                            for (const auto& [path, kind] : shapes.get(type)) {
+                                const auto& links = relations.at(alias.ids.at({temporary, index, path}));
+                                const auto start = alias.ids.size() + alias.readers.size();
+                                const auto marker = links.lower_bound(start);
+                                const bool exclusive = marker != links.end() && *marker < start + alias.exclusive.size();
+                                if (!container_rules::access[exclusive][false][false])
+                                    throw DiagnosticError(DiagnosticKind::Semantic,
+                                        "native Vec is exclusively borrowed by a live Task; join it before accessing this resource", value.span);
+                            }
+                            return true;
+                        };
+                        analysis_detail::reads(value.kind,
+                            [&](ValueId arg) { return access(true, arg.value, function.values[arg.value].type); },
+                            [&](PlaceId arg) { return access(false, arg.value, function.places[arg.value].type); });
+                    }
                     if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && vector_store(*op)) {
                         const auto target = op->arguments.front().value;
                         if (tir.types.contains_slice(function.values[target].type))
@@ -1288,7 +1398,9 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                     if (const auto* call = std::get_if<TirCall>(&value.kind); call && !tir.functions[call->function.value].foreign)
                         for (std::size_t w = 0; w < call->arguments.size(); ++w) for (const auto& path : summaries[call->function.value].writes[w]) {
                             bool relevant = false;
-                            for (const auto& root : at(flow.values[call->arguments[w].value], path)) if (mutable_origin(tir, root) && tir.types.get(root.kind).releaser != function.id) relevant = true;
+                            for (const auto& root : at(flow.values[call->arguments[w].value], path))
+                                if ((mutable_origin(tir, root) || exclusive_capture(tir.types, root.kind))
+                                    && tir.types.get(root.kind).releaser != function.id) relevant = true;
                             const auto target = carrier(alias, true, call->arguments[w].value, path);
                             if (!relevant || !target) continue;
                             for (std::size_t j = 0; j < call->arguments.size(); ++j) for (const auto& needed : summaries[call->function.value].accesses[j]) {
@@ -1316,6 +1428,8 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
         // alone cannot justify this decision, so ground the plan on replay.
         const bool check_boxes = claimed && std::ranges::any_of(function.values, [&](const auto& value) {
             const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
+            if (std::holds_alternative<TirSliceIndex>(value.kind)
+                && (tir.types.has_native(value.type) || tir.types.native_vector(value.type))) return true;
             if (op && (vector_store(*op) || op->builtin == BuiltinId::VecRead)
                 && tir.types.restricted_vector(function.values[op->arguments.front().value].type)) return true;
             return op && (op->builtin == BuiltinId::BoxCreate || op->builtin == BuiltinId::BoxGet)

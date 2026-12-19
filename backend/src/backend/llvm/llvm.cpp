@@ -667,6 +667,11 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             if (op != BuiltinId::VecAppend && op != BuiltinId::VecWrite) continue;
             for (const auto& [path, refs] : moves) for (const auto& ref : refs) {
                 const auto slot = (ref.value ? value_slots : place_slots).at(ref.index).value();
+                // A moved Vec has an ordinary nullable handle, even when
+                // its own elements contain opaque native resources.
+                auto kind = buffer_slots[slot].source_type;
+                for (auto field : ref.path) kind = tir.types.get(kind).parameters.at(field);
+                if (!tir.types.get(kind).resource) continue;
                 auto& flag = native_flags[slot][leaf_index(buffer_slots[slot].source_type, ref.path)];
                 if (flag) continue;
                 flag = builder.CreateAlloca(builder.getInt1Ty(), nullptr, "native.owned");
@@ -683,6 +688,19 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             if (tir.types.get(id).resource)
                 native_flags[*slot][leaf_index(buffer_slots[*slot].source_type, ref.path)] = nullptr;
             else loans[*slot].push_back(ref.path);
+        }
+        // A Task frame receives the same read-only child descriptor as
+        // its argument. Its owner stays pinned, so joining cannot free it.
+        for (const auto& [site, frame] : task_frames) {
+            const auto& task = std::get<TirTaskCreate>(function.values[site].kind);
+            std::size_t capture = 0;
+            for (auto arg : task.arguments) {
+                if (!tir.types.is_resource(function.values[arg.value].type)) continue;
+                const auto source = value_slots[arg.value].value();
+                if (const auto it = loans.find(source); it != loans.end())
+                    loans[frame.captures.at(capture)] = it->second;
+                ++capture;
+            }
         }
         // Borrowed leaves never participate in release or retention. Erase
         // them only from the cleanup projection, never the program value.

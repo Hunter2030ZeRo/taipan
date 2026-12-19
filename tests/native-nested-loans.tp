@@ -1,0 +1,94 @@
+from std.concurrent import Task, Executor
+from binding import NativeBuffer, create
+import c "native.h" as audit
+
+struct Row:
+    item: NativeBuffer
+    data: Slice[i32]
+
+def read(rows: Vec[Row]) -> i32:
+    return rows[0].item.read() + rows[0].data[0]
+
+def first(s: Slice[Row]) -> i32:
+    return s[0].item.read() + s[0].data[0]
+
+def reverse(s: Slice[Row]) -> Slice[Row]:
+    return s[::-1]
+
+def total(matrix: Vec[Vec[Row]]) -> i32:
+    total: i32 = 0
+    for row in matrix[0][:]:
+        total = total + row.item.read()
+    return total
+
+def build(data: Slice[i32]) -> Vec[Vec[Row]]:
+    rows: auto = Vec[Row]()
+    rows.append(Row(create(2), data))
+    rows.append(Row(create(3), data))
+    grid: auto = Vec[Vec[Row]]()
+    grid.append(rows)
+    return grid
+
+def work() -> None:
+    xs: auto = Vec[i32]()
+    xs.append(40)
+    matrix: auto = build(xs[:])
+    print(first(reverse(matrix[0][:])))
+    print(matrix[:][0][0].data[0])
+    local: auto = Executor(mode="local")
+    pool: auto = Executor(mode="pool", workers=2)
+    thread: auto = Executor(mode="thread")
+    j: auto = Task(total, matrix, executor=local)
+    print(j.join())
+    k: auto = Task(read, matrix[0], executor=pool)
+    print(k.join())
+    s: auto = Task(first, matrix[0][::-1], executor=thread)
+    assert(s.join() == 43)
+    m: auto = Task(total, matrix, executor=thread)
+    print(m.join())
+    old: auto = matrix.pop()
+    taken: auto = old.pop()
+    taken.item.add(3)
+    old.append(taken)
+    matrix.append(old)
+    print(total(matrix))
+    replacement: auto = Vec[Row]()
+    replacement.append(Row(create(7), xs[:]))
+    matrix[0] = replacement
+    matrix[0].append(Row(create(8), xs[:]))
+    print(total(matrix))
+    if True:
+        Task(total, matrix, executor=thread)
+    print(read(matrix[0]))
+
+struct View:
+    data: Slice[i32]
+
+def get(items: Slice[View]) -> Slice[i32]:
+    return items[0].data
+
+def shared(items: Vec[View]) -> i32:
+    return get(items[:])[0]
+
+def views() -> None:
+    xs: auto = Vec[i32]()
+    xs.append(12)
+    items: auto = Vec[View]()
+    items.append(View(xs[:]))
+    grid: auto = Vec[Vec[View]]()
+    grid.append(items)
+    e: auto = Executor(mode="pool", workers=2)
+    x: auto = Task(shared, items, executor=e)
+    y: auto = Task(shared, grid[0], executor=e)
+    print(x.join())
+    print(y.join())
+    print(get(grid[0][:])[0])
+    xs.append(4)
+
+def main() -> None:
+    work()
+    views()
+    unsafe:
+        print(audit.tp_resource_created())
+        print(audit.tp_resource_destroyed())
+        print(audit.tp_resource_live())

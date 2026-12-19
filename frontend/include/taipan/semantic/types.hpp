@@ -146,10 +146,15 @@ public:
   // Only the descriptor crosses the task boundary for managed leaves.
   // libmemprove checks the actual access effects and the lifetime until join.
   bool is_task_capture(TypeId id) const {
+    // A view over managed rows has the same owner and field paths as its
+    // source vector. Keep other standalone Slice captures out of this rule.
+    if (id.value < size() && get(id).kind == TypeKind::Slice) {
+      const auto row = vector_base(get(id).parameters.front());
+      return has_native(row) || contains_slice(row);
+    }
     std::vector<std::uint8_t> state;
     const auto visit = [&](auto&& self, TypeId current) -> bool {
       if (current.value >= size()) return false;
-      if (restricted_vector(current)) return false;
       if (is_task_scalar(current) || is_storage(current) || current == string_) return true;
       const auto& type = get(current);
       if (type.kind != TypeKind::Struct || type.resource) return false;
@@ -225,13 +230,19 @@ public:
     return false;
   }
   bool has_native(TypeId id) const { return has_inline_field(id, true); }
+  // A nested sequence retains the policy of its innermost element.
+  TypeId vector_base(TypeId id) const {
+    while (is_vec(id)) id = get(id).parameters.front();
+    return id;
+  }
+  bool native_vector(TypeId id) const {
+    return is_vec(id) && has_native(vector_base(id));
+  }
   bool restricted_vector(TypeId id) const {
-    if (!is_vec(id)) return false;
-    auto element = get(id).parameters.front();
-    return has_native(element) || has_inline_field(element, false);
+    return is_vec(id) && (native_vector(id) || contains_slice(id));
   }
   bool contains_slice(TypeId id) const {
-    if (is_vec(id)) return has_inline_field(get(id).parameters.front(), false);
+    if (is_vec(id)) return has_inline_field(vector_base(id), false);
     const auto& t = get(id);
     if (t.kind == TypeKind::Slice) return true;
     if (t.kind != TypeKind::Struct && t.kind != TypeKind::Array && !is_sum(id)) return false;
@@ -242,11 +253,11 @@ public:
     const auto& t = get(id);
     return t.kind == TypeKind::Array && t.parameters.front() == buffer_;
   }
-  // Native leaves move into the record. Slice leaves keep their backing
-  // dependency. Neither policy can use a recursive vector clone.
+  // A native child vector moves as one handle. A vector of plain views
+  // can be cloned, retaining the same field-wise backing dependencies.
   bool is_vector_element(TypeId id) const {
     const auto& t = get(id);
-    if (is_vec(id)) return !restricted_vector(id);
+    if (is_vec(id)) return true;
     if (id == string_ || id == buffer_) return true;
     if (is_box(id)) return !owns_children(id);
     if (t.kind != TypeKind::Struct) return is_plain_data(id);
@@ -254,7 +265,7 @@ public:
     for (auto field : t.parameters) {
       if (is_buffer_array(field) || get(field).kind == TypeKind::Slice) continue;
       if (is_sum(field) && is_copy_value(field) && !contains_slice(field)) continue;
-      if (!is_vector_element(field)) return false;
+      if (restricted_vector(field) || !is_vector_element(field)) return false;
     }
     return true;
   }

@@ -98,6 +98,82 @@ theorem array_update {known same actual : Bool} (sound : known = true → same =
     (actual = false → selected known (!same) = true) := by
   cases known <;> cases same <;> cases actual <;> simp_all [selected]
 
+-- An outer slot owns the inner vector handle, not a second copy of
+-- its descendants. A path is a sequence of nested owning slots.
+def descend : List Nat → List Nat → List Nat
+  | [], leaf => leaf
+  | x :: xs, leaf => x :: descend xs leaf
+
+theorem nested_unique (path : List Nat) {a b : List Nat}
+    (h : descend path a = descend path b) : a = b := by
+  induction path with
+  | nil => exact h
+  | cons x xs ih => exact ih (List.cons.inj h).2
+
+-- Count owners and completed releases of an arbitrary native identity.
+-- Moving the child changes its path. Replacing a nonempty slot additionally
+-- retires the displaced subtree. The counts can describe any nesting depth.
+structure Forest where
+  source : Nat
+  slot : Nat
+  elsewhere : Nat
+  retired : Nat
+
+def accounted (s : Forest) := s.source + s.slot + s.elsewhere + s.retired = 1
+
+def store (s : Forest) : Forest :=
+  ⟨0, s.source, s.elsewhere, s.retired + s.slot⟩
+
+def detach (s : Forest) : Forest :=
+  ⟨s.source + s.slot, 0, s.elsewhere, s.retired⟩
+
+theorem store_preserves {s : Forest} (h : accounted s) :
+    accounted (store s) ∧ (s.slot = 1 → (store s).retired = 1 ∧ (store s).slot = 0) := by
+  simp [accounted, store] at *
+  omega
+
+theorem detach_preserves {s : Forest} (h : accounted s) :
+    accounted (detach s) ∧ (detach s).retired = s.retired := by
+  simp [accounted, detach] at *
+  omega
+
+-- A row or sub-slice can only select a subset of its source backings.
+theorem projection_covers {outer inner actual summary : Origins}
+    (rows : covers outer summary) (index : covers inner outer)
+    (slice : covers actual inner) : covers actual summary :=
+  fun x hx => rows x (index x (slice x hx))
+
+-- Each bit denotes overlap with the queried leaf, not the task as a whole.
+-- The compiler tracks each task separately until an explicit or scope join.
+def access (exclusive shared writing : Bool) : Bool :=
+  !exclusive && !(shared && writing)
+
+def conflicts (active native : Bool) : Bool := active && native
+
+theorem exclusive_blocks (shared writing : Bool) :
+    access (conflicts true true) shared writing = false := rfl
+
+theorem shared_read_only {writing : Bool} :
+    access (conflicts true false) true writing = true ↔ writing = false := by
+  cases writing <;> decide
+
+def allowed (active : List Bool) (writing : Bool) : Bool :=
+  access (active.any id) (!active.isEmpty) writing
+
+theorem join_preserves_exclusion (left right : List Bool) (joined writing : Bool)
+    (pending : true ∈ left ++ right) :
+    allowed (left ++ joined :: right) writing = false ∧
+    allowed (left ++ right) writing = false := by
+  have before : true ∈ left ++ joined :: right := by
+    simp only [List.mem_append, List.mem_cons] at *
+    exact pending.imp_right Or.inr
+  have blocked (xs : List Bool) (h : true ∈ xs) : allowed xs writing = false := by
+    have a : xs.any id = true := List.any_eq_true.mpr ⟨true, h, rfl⟩
+    simp [allowed, access, a]
+  exact ⟨blocked _ before, blocked _ pending⟩
+
+theorem last_join_restores (writing : Bool) : allowed [] writing = true := rfl
+
 def header : String :=
   let bits := [false, true]
   let pair (f : Bool → Bool → Bool) :=
@@ -109,8 +185,18 @@ def header : String :=
   "namespace taipan::container_rules {\n" ++
   "inline constexpr bool transfer[2][2][2] = {" ++ pair (transfer false) ++ ", " ++
     pair (transfer true) ++ "};\n" ++
+  "inline constexpr bool access[2][2][2] = {" ++ pair (access false) ++ ", " ++
+    pair (access true) ++ "};\n" ++
   table "edit" edit ++ table "escapes" escapes ++ table "selected" selected ++ "}\n"
 
+#print axioms store_preserves
+#print axioms detach_preserves
+#print axioms nested_unique
+#print axioms projection_covers
+#print axioms exclusive_blocks
+#print axioms shared_read_only
+#print axioms join_preserves_exclusion
+#print axioms last_join_restores
 #print axioms transfer_iff
 #print axioms borrowed_stays_owned
 #print axioms released_once

@@ -8,7 +8,8 @@ namespace taipan {
 namespace {
 TypeId leaf(const TypeStore& types, TypeId type, const managed::Path& path) {
     for (auto field : path) {
-        if (types.is_vec(type)) type = types.get(type).parameters.front();
+        if (types.get(type).kind == TypeKind::Slice) type = types.get(type).parameters.front();
+        type = types.vector_base(type);
         const auto& shape = types.get(type);
         type = shape.parameters.at(shape.kind == TypeKind::Array ? 0 : field);
     }

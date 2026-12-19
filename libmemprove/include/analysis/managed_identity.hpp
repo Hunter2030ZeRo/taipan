@@ -56,8 +56,8 @@ struct Certificate {
     Summary summary;
     Flow flow;
     std::vector<Live> live_in;
-    // Place/value leaves in ID and field order, then one reader for each
-    // Task site with a nonempty managed access summary, in ValueId order.
+    // Place/value leaves in ID and field order, then Task reader markers
+    // and the native subset's exclusive markers, each in ValueId order.
     std::vector<Aliases> alias_in;
 };
 }

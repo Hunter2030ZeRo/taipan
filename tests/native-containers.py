@@ -112,10 +112,10 @@ struct View:
         ("""
 struct View:
     data: Slice[i32]
-def bad() -> None:
+def bad() -> Slice[View]:
     rows: auto = Vec[View]()
-    view: auto = rows[:]
-""", "cannot slice a Vec"),
+    return rows[:]
+""", "function-local"),
         ("""
 struct Row:
     data: Buffer

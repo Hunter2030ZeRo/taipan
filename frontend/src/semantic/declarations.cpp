@@ -134,8 +134,7 @@ void Semantic::declarations() {
             throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element or supported owned storage", span);
         if (types.is_vec(id) || type.kind == TypeKind::Slice) {
             const auto element = type.parameters.front();
-            if (!types.is_vector_element(element) || (type.kind == TypeKind::Slice &&
-                (types.has_native(element) || types.contains_slice(element))))
+            if (!types.is_vector_element(element))
                 throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", span);
         }
         if (type.kind == TypeKind::Array) array_element_type(type.parameters.front(), span);

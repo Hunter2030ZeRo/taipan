@@ -170,7 +170,7 @@ llvm::Value* load_vector_element(llvm::IRBuilder<>& builder, llvm::Module& modul
         }
         return types.is_box(element) ? data : builder.CreateInsertValue(stored, data, 0);
     }
-    if (types.is_vec(element) && !take) {
+    if (types.is_vec(element) && !take && !types.native_vector(element)) {
         const auto clone = module.getOrInsertFunction("__taipan_vec_clone",
             llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));
         return builder.CreateCall(clone, {builder.CreateLoad(builder.getPtrTy(), slot)});
@@ -289,6 +289,16 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         }
         if (input) {
             auto* item = argument(call.arguments.size() - 1);
+            if (types.native_vector(element)) {
+                // The transfer certificate has already retired all owning
+                // aliases. An append slot has no previous owner to release.
+                if (indexed) {
+                    auto free_child = module.getOrInsertFunction("__taipan_vec_free",
+                        llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
+                    builder.CreateCall(free_child, {builder.CreateLoad(builder.getPtrTy(), slot)});
+                }
+                return builder.CreateStore(item, slot);
+            }
             if (types.is_vec(element)) {
                 const auto store = module.getOrInsertFunction("__taipan_vec_store_vec", llvm::FunctionType::get(
                     builder.getVoidTy(), {builder.getPtrTy(), builder.getPtrTy()}, false));
