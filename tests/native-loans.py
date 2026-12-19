@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
         ("native-loans.tp", "11\n42\n11\n2\n24\n60\n42\n11\n11\n0\n"),
         ("native-nested-loans.tp", "43\n40\n5\n42\n5\n8\n15\n47\n12\n12\n12\n4\n4\n0\n"),
         ("native-guard-loans.tp", "42\n42\n2\n7\n40\n42\n42\n42\n40\n5\n9\n8\n8\n0\n"),
+        ("native-lock-borrows.tp", "42\n34\n42\n12\n2\n2\n0\n"),
     ]:
         source.write_bytes((root / "tests" / fixture).read_bytes())
         if embedded:
@@ -45,6 +46,12 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
                     assert stats["ownership_hits"] and not stats["ownership_misses"] and stats["slice_hits"], stats
                 assert run(binary).stdout == expected
         run(compiler, source, "--emit-llvm", "-o", ir)
+        if fixture == "native-lock-borrows.tp":
+            report = json.loads(run(compiler, source, "--explain-memory=json").stdout)
+            loans = {f["name"]: f["lock_borrows"] for f in report["functions"]}
+            assert loans["recurse"] == [{"lock": 0, "fields": [0], "parameter": 1, "parameter_fields": [1]}]
+            assert loans["update"] == [{"lock": 0, "fields": [1], "parameter": 1, "parameter_fields": [0]}]
+            assert not loans["work"]
         if fixture == "native-guard-loans.tp":
             report = run(compiler, source, "--explain-memory").stdout
             assert "exclusive read; unlock checked on every exit" in report
@@ -142,7 +149,65 @@ def build(data: Slice[i32]) -> Vec[Row]:
     return rows
 
 """
+    contract = """from std.sync import Mutex, RwLock
+
+struct View:
+    data: Slice[i32]
+
+struct Pair:
+    first: Slice[i32]
+    second: Slice[i32]
+
+def save(lock: Mutex[Vec[View]], data: Slice[i32]) -> None:
+    with lock.lock() as rows:
+        rows.append(View(data[1:]))
+
+def relay(p: Pair, lock: Mutex[Vec[View]]) -> None:
+    save(lock, p.second)
+
+def get(lock: Mutex[Vec[View]]) -> i32:
+    with lock.lock() as rows:
+        return rows[0].data[0]
+
+"""
+    local_lock = contract + """def bad() -> None:
+    xs: auto = Vec[i32]()
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+"""
     invalid = [
+        (contract + """def bad(lock: Mutex[Vec[View]]) -> None:
+    xs: Array[i32, 2] = [1, 2]
+    relay(Pair(xs[:], xs[:]), lock)""", "caller-owned lock"),
+        (contract + """def bad() -> Mutex[Vec[View]]:
+    xs: Array[i32, 2] = [1, 2]
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    save(lock, xs[:])
+    return lock""", "function-local"),
+        (local_lock + """    old: auto = lock
+    save(lock, xs[:])
+    print(get(old))""", "live aggregate"),
+        (local_lock + """    for i in range(3):
+        a: Array[i32, 2] = [1, 2]
+        save(lock, a[:])
+    print(get(lock))""", "loop iteration"),
+        (local_lock + """    save(lock, xs[:])
+    a: Array[i32, 2] = [1, 2]
+    save(lock, a[:])
+    xs.append(1)
+    print(get(lock))""", "live aggregate"),
+        (local_lock + """    if len(xs) == 0:
+        save(lock, xs[:])
+    xs.append(1)
+    print(get(lock))""", "live aggregate"),
+        ("from std.concurrent import Task, Executor\n" + local_lock + """    e: auto = Executor(mode="thread")
+    job: auto = Task(get, lock, executor=e)
+    save(lock, xs[:])
+    print(job.join())""", "live Task"),
+        ("from std.concurrent import Task, Executor\n" + local_lock + """    save(lock, xs[:])
+    e: auto = Executor(mode="thread")
+    job: auto = Task(get, lock, executor=e)
+    xs.append(2)
+    print(job.join())""", "live Task"),
         (guard + """def bad() -> Box[Vec[Row]]:
     a: Array[i32, 1] = [1]
     return Box[Vec[Row]](build(a[:]))""", "function-local"),

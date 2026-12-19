@@ -123,6 +123,14 @@ std::string memory_report_json(const FrontendResult& frontend, const Tir& tir,
         }
         std::size_t cleanups = 0;
         for (const auto& block : memory.cleanups) cleanups += block.size();
+        Array lock_borrows;
+        if (memory.managed_identity) for (const auto& loan : memory.managed_identity->summary.lock_borrows) {
+            Array row, source;
+            for (auto field : loan.field) row.push_back(field);
+            for (auto field : loan.path) source.push_back(field);
+            lock_borrows.push_back(Object{{"lock", loan.lock}, {"fields", std::move(row)},
+                {"parameter", loan.source}, {"parameter_fields", std::move(source)}});
+        }
         Array dependencies;
         for (const auto parameter : facts.slice_return_parameters)
             dependencies.push_back(Object{{"kind", "slice"}, {"parameter", parameter}});
@@ -141,7 +149,7 @@ std::string memory_report_json(const FrontendResult& frontend, const Tir& tir,
             {"foreign", function.foreign.has_value()}, {"may_allocate", facts.effects.may_allocate},
             {"may_spawn", facts.effects.may_spawn}, {"may_suspend", facts.effects.may_suspend},
             {"bindings", std::move(bindings)}, {"cleanup_points", cleanups},
-            {"dependencies", std::move(dependencies)},
+            {"dependencies", std::move(dependencies)}, {"lock_borrows", std::move(lock_borrows)},
             {"writes_checked", facts.buffer_writes_checked}, {"releases", releases(memory, storage)},
             {"decisions", decisions(frontend.sources, function, memory, plan)}});
     }

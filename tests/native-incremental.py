@@ -305,6 +305,37 @@ def main() -> None:
     ownership(alias, b"2\n", 3, 0)
     rejected(alias.replace("return p.a", "return p.b"), b"mutation conflicts")
 
+    # The access and write sets are unchanged when only the source
+    # of a stored Slice changes. The lock contract must invalidate both
+    # the forwarding function and its caller.
+    guarded = """from std.sync import Mutex
+struct View:
+    data: Slice[i32]
+
+def save(lock: Mutex[Vec[View]], a: Slice[i32], b: Slice[i32]) -> None:
+    assert(len(a) == len(b))
+    with lock.lock() as rows:
+        rows.append(View(a))
+
+def forward(lock: Mutex[Vec[View]], a: Slice[i32], b: Slice[i32]) -> None:
+    save(lock, a, b)
+
+def main() -> None:
+    a: auto = Vec[i32]()
+    a.append(16)
+    b: auto = Vec[i32]()
+    b.append(24)
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    forward(lock, a[:], b[:])
+    b.append(3)
+    with lock.lock() as rows:
+        print(rows[0].data[0])
+"""
+    ownership(guarded, b"16\n", 0, 3)
+    ownership(guarded, b"16\n", 3, 0)
+    ownership(guarded.replace("View(a)", "View(a[:])"), b"16\n", 2, 1)
+    rejected(guarded.replace("View(a)", "View(b)"), b"mutation conflicts")
+
     # The recursive component and its callers must invalidate together.
     recursive = """struct Packet:
     data: Buffer

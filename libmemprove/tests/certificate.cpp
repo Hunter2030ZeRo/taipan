@@ -193,6 +193,39 @@ def test() -> u32:
     throw std::runtime_error("managed unlock without original borrow accepted");
 }
 
+void check_lock_borrows() {
+    using namespace taipan;
+    const auto front = analyze_source(R"(from std.sync import Mutex
+struct View:
+    data: Slice[i32]
+struct Pair:
+    a: Slice[i32]
+    b: Slice[i32]
+def save(lock: Mutex[Vec[View]], data: Slice[i32]) -> None:
+    with lock.lock() as rows:
+        rows.append(View(data))
+def relay(pair: Pair, lock: Mutex[Vec[View]]) -> None:
+    save(lock, pair.b)
+)");
+    const auto tir = lower_tir(front.ast, front.semantics);
+    const auto plan = plan_memory(tir, analyze_memory(tir));
+    require(verify_managed_identities(tir, plan), "valid lock borrow rejected");
+    const auto& cert = *plan.functions.at(1).managed_identity;
+    const managed::LockBorrow expected{1, {0}, 0, {1}};
+    require(cert.summary.lock_borrows == std::set{expected}, "incorrect lock borrow substitution");
+    auto reject = [&](std::set<managed::LockBorrow> loans) {
+        auto broken = plan;
+        auto changed = std::make_shared<managed::Certificate>(cert);
+        changed->summary.lock_borrows = std::move(loans);
+        broken.functions[1].managed_identity = changed;
+        require(!verify_managed_identities(tir, broken), "invalid lock borrow accepted");
+    };
+    reject({});
+    reject({{1, {0}, 0, {0}}});
+    reject({expected, {1, {1}, 0, {1}}});
+    reject({expected, {1, {0}, 2, {1}}});
+}
+
 void check_protected_replacement() {
     using namespace taipan;
     const auto front = analyze_source(R"(from std.sync import Mutex
@@ -533,6 +566,7 @@ int main() {
         check_lock_scopes();
         check_managed_locks();
         check_protected_replacement();
+        check_lock_borrows();
         check_explicit_joins();
         check_vector_owners();
         check_folded_buffer();

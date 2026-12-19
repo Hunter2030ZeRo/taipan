@@ -213,6 +213,55 @@ theorem lock_update_backing {old added next a b : Origins}
     {alive : Origins} (valid : covers (join a b) alive) : alive x :=
   valid x (weak_update ha hb effect x used)
 
+-- For one destination lock field, a summary is a set of formal paths.
+-- Each call substitutes the possible origins of its actual arguments.
+-- Origin IDs may themselves designate caller parameters at the next level.
+structure InputPath where
+  parameter : Nat
+  fields : List Nat
+
+def instantiate {α β : Type} (env : α → β → Prop) (deps : α → Prop) : β → Prop :=
+  fun b => ∃ a, deps a ∧ env a b
+
+theorem relay_composes (outer : InputPath → Origins)
+    (inner : InputPath → InputPath → Prop) (deps : InputPath → Prop) (x : Nat) :
+    instantiate outer (instantiate inner deps) x ↔
+      instantiate (fun p => instantiate outer (inner p)) deps x := by
+  constructor
+  · rintro ⟨q, ⟨p, hp, hpq⟩, hqx⟩
+    exact ⟨p, hp, q, hpq, hqx⟩
+  · rintro ⟨p, hp, q, hpq, hqx⟩
+    exact ⟨q, ⟨p, hp, hpq⟩, hqx⟩
+
+-- A conditional store may leave every previous row in place. Neither
+-- an overapproximate call environment nor extra summaries lose coverage.
+theorem call_update_covers {old next prior : Origins}
+    {actual approx : InputPath → Origins} {used declared : InputPath → Prop}
+    (before : covers old prior) (env : ∀ p, covers (actual p) (approx p))
+    (summary : ∀ p, used p → declared p)
+    (effect : covers next (join old (instantiate actual used))) :
+    covers next (join prior (instantiate approx declared)) := by
+  apply weak_update before _ effect
+  rintro x ⟨p, hp, hx⟩
+  exact ⟨p, summary p hp, env p x hx⟩
+
+theorem no_local_writeback {actual : InputPath → Origins}
+    {deps : InputPath → Prop} {input slice : Nat → Bool}
+    (checked : ∀ p, deps p → ∀ x, actual p x → escapes (input x) (slice x) = true)
+    {x : Nat} (stored : instantiate actual deps x) :
+    input x = true ∧ slice x = true := by
+  obtain ⟨p, hp, hx⟩ := stored
+  simpa [escapes] using checked p hp x hx
+
+-- If a live field still uses the backing, the generated edit rule must
+-- reject mutation, even when the dependency arrived via a helper.
+theorem live_call_loan_blocks_edit {next prior : Origins}
+    {env : InputPath → Origins} {deps : InputPath → Prop} {overlap : Nat → Bool}
+    (hc : covers next (join prior (instantiate env deps)))
+    (sound : ∀ x, join prior (instantiate env deps) x → overlap x = true)
+    {x : Nat} (used : next x) : edit true (overlap x) = false := by
+  simp [edit, sound x (hc x used)]
+
 def header : String :=
   let bits := [false, true]
   let pair (f : Bool → Bool → Bool) :=
@@ -229,6 +278,10 @@ def header : String :=
   table "exclusive_lock" exclusiveLock ++ table "guard_exit" guardExit ++
   table "edit" edit ++ table "escapes" escapes ++ table "selected" selected ++ "}\n"
 
+#print axioms relay_composes
+#print axioms call_update_covers
+#print axioms no_local_writeback
+#print axioms live_call_loan_blocks_edit
 #print axioms compatible_reads
 #print axioms unlock_no_loan
 #print axioms wrapper_preserves

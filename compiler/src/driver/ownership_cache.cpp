@@ -36,7 +36,7 @@ std::string contract(const FunctionAnalysis& facts, const std::optional<BufferLi
     // Use the same empty access/write sets as aggregate analysis in that case.
     const auto* summary = facts.managed_identity ? &facts.managed_identity->summary : nullptr;
     auto any = [](const auto& paths) { return !paths.empty(); };
-    const bool shared = summary && (!summary->outputs.empty()
+    const bool shared = summary && (!summary->lock_borrows.empty() || !summary->outputs.empty()
         || std::ranges::any_of(summary->accesses, any) || std::ranges::any_of(summary->writes, any));
     out(shared);
     if (shared) out(*summary);
@@ -44,7 +44,7 @@ std::string contract(const FunctionAnalysis& facts, const std::optional<BufferLi
     const bool transfers = physical && (!physical->inputs.empty() || !physical->outputs.empty());
     out(transfers);
     if (transfers) out(physical->inputs, physical->outputs, physical->returns);
-    return incremental::digest("memory-contract-v1", out.bytes);
+    return incremental::digest("memory-contract-v2", out.bytes);
 }
 
 std::string proof_key(const std::string& body, const OwnershipGroup& group,
@@ -56,7 +56,7 @@ std::string proof_key(const std::string& body, const OwnershipGroup& group,
     for (auto ref : group.references)
         if (!std::ranges::binary_search(group.members, ref.value))
             input(contracts.at(ref.value));
-    return incremental::digest("ownership-v2", input.bytes);
+    return incremental::digest("ownership-v3", input.bytes);
 }
 
 bool uses(const Tir& tir, const TirFunction& f, TypeKind kind) {

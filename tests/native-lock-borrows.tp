@@ -1,0 +1,82 @@
+from std.sync import Mutex, RwLock
+from binding import NativeBuffer, create
+import c "native.h" as audit
+
+struct View:
+    data: Slice[i32]
+
+struct Pair:
+    first: Slice[i32]
+    second: Slice[i32]
+
+def save(lock: Mutex[Vec[View]], data: Slice[i32]) -> None:
+    with lock.lock() as rows:
+        rows.append(View(data[1:]))
+
+def relay(p: Pair, lock: Mutex[Vec[View]]) -> None:
+    save(lock, p.second)
+
+def get(lock: Mutex[Vec[View]]) -> i32:
+    with lock.lock() as rows:
+        return rows[0].data[0]
+
+def recurse(lock: Mutex[Vec[View]], p: Pair, n: i32) -> None:
+    if n == 0:
+        relay(p, lock)
+    else:
+        recurse(lock, p, n - 1)
+
+def filled(data: Slice[i32]) -> Mutex[Vec[View]]:
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    save(lock, data)
+    return lock
+
+struct Row:
+    item: NativeBuffer
+    data: Slice[i32]
+
+def replace(lock: RwLock[Vec[Vec[Row]]], data: Slice[i32]) -> None:
+    inner: auto = Vec[Row]()
+    inner.append(Row(create(2), data))
+    grid: auto = Vec[Vec[Row]]()
+    grid.append(inner)
+    with lock.write() as rows:
+        rows = grid
+
+def update(lock: RwLock[Vec[Vec[Row]]], p: Pair) -> None:
+    inner: auto = Vec[Row]()
+    inner.append(Row(create(3), p.first))
+    with lock.write() as rows:
+        rows[0] = inner
+
+def peek(lock: RwLock[Vec[Vec[Row]]]) -> i32:
+    with lock.read() as rows:
+        item: auto = rows[0][0]
+        return item.item.read() + item.data[0]
+
+def work() -> None:
+    a: auto = Vec[i32]()
+    a.append(40)
+    a.append(42)
+    b: auto = Vec[i32]()
+    b.append(9)
+    b.append(34)
+    lock: auto = Mutex[Vec[View]](Vec[View]())
+    recurse(lock, Pair(b[:], a[:]), 3)
+    b.append(2)
+    print(get(lock))
+    print(get(filled(b[:])))
+    grid: auto = RwLock[Vec[Vec[Row]]](Vec[Vec[Row]]())
+    replace(grid, a[:])
+    print(peek(grid))
+    update(grid, Pair(b[:], a[:]))
+    print(peek(grid))
+    a.append(3)
+    b.append(1)
+
+def main() -> None:
+    work()
+    unsafe:
+        print(audit.tp_resource_created())
+        print(audit.tp_resource_destroyed())
+        print(audit.tp_resource_live())

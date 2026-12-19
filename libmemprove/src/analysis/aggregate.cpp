@@ -57,7 +57,8 @@ bool included(const Live& a, const Live& b) {
     return included(a.places, b.places) && included(a.values, b.values);
 }
 bool included(const Summary& a, const Summary& b) {
-    return included(a.outputs, b.outputs) && included(a.accesses, b.accesses) && included(a.writes, b.writes);
+    return included(a.outputs, b.outputs) && included(a.lock_borrows, b.lock_borrows)
+        && included(a.accesses, b.accesses) && included(a.writes, b.writes);
 }
 void check(bool condition) {
     if (!condition) throw DiagnosticError(DiagnosticKind::Internal, "invalid managed identity facts", {});
@@ -189,24 +190,39 @@ std::optional<ValueId> guard_owner(const TirFunction& f, const TirBuiltinCall& o
     return found->second;
 }
 
-// A weak update keeps earlier rows, even on replacement or pop. A fresh
-// binding clears the summary. Mutating a caller's vector would require a
-// write-back lifetime contract, so only update a tracked local place.
+// Normalize direct stores and callee effects to the same four operands.
+// Field paths on a stored row and the caller's source need not coincide.
 template<class Record>
-void store_views(const TirFunction& f, const TirValue& value, Shapes& shapes, Record record) {
+void view_stores(const TirFunction& f, const TirValue& value, Shapes& shapes,
+                 const std::vector<Summary>& summaries, Record record) {
+    if (const auto* call = std::get_if<TirCall>(&value.kind)) {
+        for (const auto& loan : summaries.at(call->function.value).lock_borrows)
+            record(call->arguments.at(loan.lock), loan.field, call->arguments.at(loan.source), loan.path);
+        return;
+    }
     const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
     if (!op) return;
     auto update = [&](ValueId id) {
-        const auto& target = f.values[id.value];
-        if (!shapes.types.contains_slice(target.type)) return;
-        const auto* read = std::get_if<TirRead>(&target.kind);
-        if (!read)
-            throw DiagnosticError(DiagnosticKind::Semantic, "store borrowed views through a local Vec binding or lock", value.span);
-        for (const auto& [path, kind] : shapes.get(target.type))
-            if (!path.empty()) record(read->place.value, path, op->arguments.back());
+        const auto type = f.values[id.value].type;
+        if (!shapes.types.contains_slice(type)) return;
+        for (const auto& [path, kind] : shapes.get(type))
+            if (!path.empty()) record(id, path, op->arguments.back(), path);
     };
     if (vector_store(*op)) update(op->arguments.front());
     if (const auto lock = guard_owner(f, *op, shapes)) update(*lock);
+}
+
+// Preserve existing rows and conditional writes. A fresh binding clears
+// the accumulated backings. Live aliases are checked at the write site.
+template<class Record>
+void store_views(const TirFunction& f, const TirValue& value, Shapes& shapes,
+                 const std::vector<Summary>& summaries, Record record) {
+    view_stores(f, value, shapes, summaries, [&](ValueId target, const Path& field, ValueId source, const Path& path) {
+        const auto* read = std::get_if<TirRead>(&f.values[target.value].kind);
+        if (!read)
+            throw DiagnosticError(DiagnosticKind::Semantic, "store borrowed views through a local Vec binding or lock", value.span);
+        record(read->place.value, field, source, path);
+    });
 }
 struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> after; };
 struct AliasFlow {
@@ -271,9 +287,9 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
     const auto* id = std::get_if<ValueId>(&instruction);
     if (!id) return;
     const auto& value = function.values[id->value];
-    store_views(function, value, shapes, [&](auto place, const Path& path, ValueId row) {
-        const auto destination = flow.ids.at({false, place, path});
-        reference(state, destination, {destination, flow.ids.at({true, row.value, path})});
+    store_views(function, value, shapes, summaries, [&](auto place, const Path& field, ValueId source, const Path& path) {
+        const auto destination = flow.ids.at({false, place, field});
+        reference(state, destination, {destination, flow.ids.at({true, source.value, path})});
     });
     if (const auto* join = std::get_if<TirTaskJoin>(&value.kind)) {
         finish_reader(flow, state, join->task);
@@ -494,9 +510,10 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                 const auto* id = std::get_if<ValueId>(&instruction);
                 if (!id) continue;
                 const auto& value = function.values[id->value];
-                store_views(function, value, shapes, [&](auto place, const Path& path, ValueId row) {
-                    merge(state.values[place][path], at(result.values[row.value], path));
-                });
+                store_views(function, value, shapes, summaries,
+                    [&](auto place, const Path& field, ValueId source, const Path& path) {
+                        merge(state.values[place][field], at(result.values[source.value], path));
+                    });
                 Data data; Owners owners;
                 if (const auto* read = std::get_if<TirRead>(&value.kind)) {
                     data = state.values[read->place.value];
@@ -828,6 +845,26 @@ bool add_writes(Shapes& shapes, Summary& summary, const TirFunction& function, c
             else if (const auto* id = std::get_if<ValueId>(&instruction)) {
                 const auto& op = function.values[id->value];
                 for (const auto& [value, path] : writes(function, op, summaries)) write(write, value, path);
+                // Compose effects with the reaching origins at this site, not
+                // the bindings at return (either argument can be rebound).
+                view_stores(function, op, shapes, summaries,
+                    [&](ValueId target, const Path& field, ValueId source, const Path& path) {
+                        if (!shapes.types.is_lock(function.values[target.value].type)) return;
+                        for (const auto& lock : at(flow.values[target.value], {})) {
+                            if (!lock.input) continue;
+                            if (!lock.path.empty())
+                                throw DiagnosticError(DiagnosticKind::Semantic,
+                                    "pass the lock directly to store borrowed views", op.span);
+                            for (const auto& root : at(flow.values[source.value], path)) {
+                                const bool slice = shapes.types.get(root.kind).kind == TypeKind::Slice;
+                                if (!container_rules::escapes[root.input][slice])
+                                    throw DiagnosticError(DiagnosticKind::Semantic,
+                                        "cannot store a local view into a caller-owned lock; pass a Slice from the caller", op.span);
+                                changed |= summary.lock_borrows.insert({lock.index, field, root.index, root.path}).second;
+                                changed |= summary.writes.at(lock.index).insert(Path{}).second;
+                            }
+                        }
+                    });
                 // At the call boundary an exclusive loan requires as much
                 // separation as a write, even for a read-only worker.
                 if (const auto* task = std::get_if<TirTaskCreate>(&op.kind))
@@ -877,6 +914,16 @@ void validate_summary(const TirFunction& function, const Summary& summary, Shape
         const auto& leaves = shapes.get(function.parameters[i]);
         for (const auto& path : summary.accesses[i]) check(leaves.contains(path));
         for (const auto& path : summary.writes[i]) check(leaves.contains(path));
+    }
+    for (const auto& loan : summary.lock_borrows) {
+        check(loan.lock < function.parameters.size() && loan.source < function.parameters.size());
+        const auto lock = function.parameters[loan.lock];
+        const auto& fields = shapes.get(lock);
+        const auto& sources = shapes.get(function.parameters[loan.source]);
+        check(shapes.types.is_lock(lock) && !loan.field.empty() && fields.contains(loan.field)
+            && sources.contains(loan.path) && fields.at(loan.field) == sources.at(loan.path)
+            && shapes.types.get(fields.at(loan.field)).kind == TypeKind::Slice
+            && summary.writes[loan.lock].contains(Path{}));
     }
     auto output_valid = [&](const Output& output) {
         if (output.receiver && (!function.mutates_receiver || function.parameters.empty())) return false;
@@ -1445,12 +1492,8 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                                     "cannot store a borrowed view into a caller-owned Vec", value.span);
                     }
                     if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind)) {
-                        if (const auto lock = guard_owner(function, *op, shapes)) {
-                            for (const auto& root : at(flow.values[lock->value], {}))
-                                if (root.input) throw DiagnosticError(DiagnosticKind::Semantic,
-                                    "cannot store a borrowed view into a caller-owned lock", value.span);
+                        if (const auto lock = guard_owner(function, *op, shapes))
                             mutate(*lock, {}, value.span);
-                        }
                     }
                     for (const auto& [target, path] : writes(function, value, summaries)) {
                         mutate(target, path, value.span);

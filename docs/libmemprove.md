@@ -373,8 +373,7 @@ unlock. For Vec, the empty path denotes the owner. Nonempty paths summarize
 the possible backings of each Slice field across rows. A store joins origins
 and alias edges into a local binding. Read and pop preserve those origins.
 Replacement and pop do not subtract origins, which can conservatively prolong
-a loan. A store through a borrowed parameter needs a write-back contract and
-is rejected. Slicing and re-slicing keep the outer backing at the empty
+a loan. A store through a bare borrowed Vec parameter is rejected. Slicing and re-slicing keep the outer backing at the empty
 path and propagate the inner view paths separately. A nested vector of
 borrowed rows uses ordinary snapshot storage. A nested vector with native
 descendants moves as one handle. Indexing borrows that handle, and pop
@@ -386,9 +385,27 @@ vector depth. The wrapper has a distinct owning handle. Nonempty view
 paths forward the original backings through creation, dereference, guard
 acquisition and replacement. Storing rows with views through a write guard
 also extends the local lock binding's backing set. Such stores require a
-direct binding without another live alias or capture. A caller-owned lock
-cannot acquire new view dependencies through a callee. Native-only rows
+direct binding without another live alias or capture. Native-only rows
 have no such write-back requirement.
+
+For a lock parameter, `Summary::lock_borrows` records the destination
+parameter and row field together with the input parameter and path that
+supply the Slice. For example, `relay(pair, lock)` can add a dependency
+on `pair.second` without keeping `pair.first` live. At a call, inference
+substitutes the actual argument paths and joins their possible origins
+and aliases into the lock binding. The old paths remain possible after
+conditional calls and replacements. A lock passed on by another function
+exports the composed relation through the same recursive fixed point.
+A backing local to any intervening frame cannot be exported. Pass the
+Slice itself across that boundary.
+
+Replay checks the path types, write permission and coverage of the
+reconstructed effects. The incremental contract digest includes the
+relation even when read and write sets are unchanged. The text memory
+report lists the edges and JSON exposes them in each function's
+`lock_borrows` array. This rule applies to synchronous calls with a direct
+lock binding. Storing through a live alias, a lock projected from a record,
+or a Task that would write back a new dependency remains unsupported.
 
 Borrowing a boxed native vector into a Task reserves the box until join.
 For a shared lock, the generated lock mode serializes native reads while
@@ -409,6 +426,9 @@ cancel a remaining exclusive loan. The wrapper model proves preservation
 of the ownership count and forbids detachment during a live loan. It also
 proves backing coverage after guarded updates, exclusion of native shared
 reads and absence of live protected loans on successful guard exit.
+For each destination field, the call model proves composition of path
+substitution, conservative coverage after a call, exclusion of callee-local
+backings and rejection of edits to a live overlapping backing.
 Proof-enabled builds compare the generated decisions with the
 header used by both inference and replay. These results assume sound alias,
 liveness and origin facts and faithful runtime operations. They do not prove

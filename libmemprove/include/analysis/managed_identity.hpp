@@ -33,7 +33,17 @@ using Origins = std::set<Origin>;
 using Data = std::map<Path, Origins>;
 using Owners = std::map<Path, std::set<Location>>;
 using Demand = std::set<Path>;
+// A call may extend an input lock's row field with a view from another
+// input path. Neither descriptor addresses nor callee-local IDs escape.
+struct LockBorrow {
+    std::size_t lock;
+    Path field;
+    std::size_t source;
+    Path path;
+    auto operator<=>(const LockBorrow&) const = default;
+};
 struct Summary {
+    std::set<LockBorrow> lock_borrows;
     std::map<Output, std::set<Dependency>> outputs;
     std::vector<Demand> accesses, writes;
     bool operator==(const Summary&) const = default;
