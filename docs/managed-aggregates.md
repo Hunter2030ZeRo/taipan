@@ -115,10 +115,10 @@ aliases. String fields retain the existing runtime guard.
 
 Enums, Optional and Result track managed fields by variant and field path.
 The [ownership example](../examples/ownership.tp) also shows recursive Box
-edges, repeated reads, and a return that consumes a local Box. Raw arrays
-and slices of owning aggregates remain unsupported. A Box whose payload
-owns resources cannot be copied into a vector or placed under a lock.
-Borrowed Slice fields, managed aggregate addresses, raw pointer returns into
+edges, repeated reads, and a return that consumes a local Box. [Managed containers](../examples/managed-containers.tp) include fixed arrays
+of Buffer, vectors of records with clonable fields, and borrowed Slice fields.
+A Box whose payload owns resources cannot be copied into a vector or placed
+under a lock. Managed aggregate addresses, raw pointer returns into
 managed resources, long-lived native capture, parent/context destruction-order
 dependencies and concurrent/asynchronous access remain separate work. The
 representation fields of an explicit native `@resource` stay fixed and restricted

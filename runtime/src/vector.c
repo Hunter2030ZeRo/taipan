@@ -13,6 +13,13 @@ typedef struct {
     int kind;
 } Vec;
 
+// Only vectors of records with owned fields carry type-specific operations.
+typedef struct {
+    Vec base;
+    TaipanVecClone clone;
+    TaipanVecDrop drop;
+} RecordVec;
+
 // Buffers and boxes of plain data share this owned slot. Keeping the size
 // here lets a recursive vector clone copy boxes without runtime type metadata.
 typedef struct {
@@ -26,11 +33,18 @@ static _Noreturn void vec_error(const char *message) {
 }
 
 void *__taipan_vec_create(uint64_t stride, int32_t kind) {
-    Vec *v = calloc(1, sizeof(*v));
+    Vec *v = calloc(1, kind == TAIPAN_VEC_RECORD ? sizeof(RecordVec) : sizeof(Vec));
     if (!v || stride > SIZE_MAX) vec_error("Taipan runtime error: Vec allocation failed\n");
-    v->stride = kind == TAIPAN_VEC_PLAIN ? (stride ? (size_t)stride : 1)
+    v->stride = (kind == TAIPAN_VEC_PLAIN || kind == TAIPAN_VEC_RECORD) ? (stride ? (size_t)stride : 1)
         : kind == TAIPAN_VEC_BYTES ? sizeof(OwnedBytes) : sizeof(void *);
     v->kind = kind;
+    return v;
+}
+
+void *__taipan_vec_create_record(uint64_t stride, TaipanVecClone clone, TaipanVecDrop drop) {
+    RecordVec *v = __taipan_vec_create(stride, TAIPAN_VEC_RECORD);
+    v->clone = clone;
+    v->drop = drop;
     return v;
 }
 
@@ -45,6 +59,10 @@ void __taipan_vec_free(void *handle) {
     } else if (v->kind == TAIPAN_VEC_BYTES) {
         OwnedBytes *items = (OwnedBytes *)v->data;
         for (size_t i = 0; i < v->length; ++i) __taipan_buffer_free(items[i].data);
+    }
+    if (v->kind == TAIPAN_VEC_RECORD) {
+        const RecordVec *records = handle;
+        for (size_t i = 0; i < v->length; ++i) records->drop(v->data + i * v->stride);
     }
     free(v->data);
     free(v);
@@ -99,7 +117,10 @@ static char *copy_text(const char *data, int64_t size) {
 
 void *__taipan_vec_clone(const void *handle) {
     const Vec *v = handle;
-    Vec *copy = __taipan_vec_create(v->stride, v->kind);
+    const RecordVec *records = handle;
+    Vec *copy = v->kind == TAIPAN_VEC_RECORD
+        ? __taipan_vec_create_record(v->stride, records->clone, records->drop)
+        : __taipan_vec_create(v->stride, v->kind);
     if (!v->length) return copy;
     // The source allocation already covers length * stride bytes.
     const size_t bytes = v->length * v->stride;
@@ -118,6 +139,9 @@ void *__taipan_vec_clone(const void *handle) {
         OwnedBytes *dst = (OwnedBytes *)copy->data;
         for (size_t i = 0; i < v->length; ++i)
             dst[i] = (OwnedBytes){__taipan_vec_copy_bytes(src[i].data, src[i].bytes), src[i].bytes};
+    } else if (v->kind == TAIPAN_VEC_RECORD) {
+        for (size_t i = 0; i < v->length; ++i)
+            records->clone(copy->data + i * v->stride, v->data + i * v->stride);
     } else {
         memcpy(copy->data, v->data, bytes);
     }

@@ -212,6 +212,32 @@ public:
     };
     return visit(id);
   }
+  bool contains_slice(TypeId id) const {
+    const auto& t = get(id);
+    if (t.kind == TypeKind::Slice) return true;
+    if (t.kind != TypeKind::Struct && t.kind != TypeKind::Array && !is_sum(id)) return false;
+    for (auto field : t.parameters) if (contains_slice(field)) return true;
+    return false;
+  }
+  bool is_buffer_array(TypeId id) const {
+    const auto& t = get(id);
+    return t.kind == TypeKind::Array && t.parameters.front() == buffer_;
+  }
+  // Vector snapshots need a clone and a drop for every owned leaf.
+  // A foreign releaser alone does not provide a clone operation.
+  bool is_vector_element(TypeId id) const {
+    const auto& t = get(id);
+    if (id == string_ || id == buffer_ || is_vec(id)) return true;
+    if (is_box(id)) return !owns_children(id);
+    if (t.kind != TypeKind::Struct) return is_plain_data(id);
+    if (t.resource) return false;
+    for (auto field : t.parameters) {
+      if (is_buffer_array(field)) continue;
+      if (is_sum(field) && is_copy_value(field) && !contains_slice(field)) continue;
+      if (!is_vector_element(field)) return false;
+    }
+    return true;
+  }
   bool is_lock_payload(TypeId id) const {
     return (is_owned_storage(id) && !owns_children(id)) || is_plain_data(id);
   }
@@ -401,7 +427,7 @@ private:
       if (is_storage(current) || value.resource || (!mutable_only && current == string_)) return true;
       if (visited[current.value]) return false;
       visited[current.value] = true;
-      if (value.kind == TypeKind::Struct || value.kind == TypeKind::Enum || value.kind == TypeKind::Optional)
+      if (value.kind == TypeKind::Struct || value.kind == TypeKind::Array || value.kind == TypeKind::Enum || value.kind == TypeKind::Optional)
         for (const auto field : value.parameters) if (visit(field)) return true;
       return false;
     };

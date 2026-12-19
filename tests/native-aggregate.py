@@ -371,7 +371,7 @@ def main() -> None:
         ("def bad() -> None:\n    a: auto = Outer(make(1), Buffer(1))\n    b: auto = a.replace_nested()\n    b.write(0, 1)\n    print(a.record.data.read(0))\n", "live aggregate field"),
         ("def bad(value: Record) -> None:\n    unsafe:\n        value.native.tag = 9\n", "fixed after adoption"),
         ("def bad(value: Record) -> None:\n    unsafe:\n        p: auto = &value.name\n", "address-of currently requires"),
-        ("struct Bad:\n    value: Slice[i32]\n", "aggregate lifetime"),
+        ("struct Bad:\n    value: Slice[i32]\ndef bad() -> Bad:\n    xs: Array[i32, 1] = [1]\n    return Bad(xs[:])\n", "function-local"),
     ]
     bad = directory / "bad.tp"
     for declaration, message in failures:

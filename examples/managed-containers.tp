@@ -1,0 +1,27 @@
+struct Packet:
+    label: str
+    bytes: Buffer
+
+struct Window:
+    packets: Slice[Packet]
+
+def first(packets: Slice[Packet]) -> Window:
+    return Window(packets[:1])
+
+def main() -> None:
+    buffers: Array[Buffer, 2] = [Buffer(4), Buffer(8)]
+    buffers[0].write(0, 42)
+    old: auto = buffers[0]
+    buffers[0] = Buffer(16)
+
+    packets: auto = Vec[Packet]()
+    packets.append(Packet("original", old))
+    packets.append(Packet("replacement", buffers[0]))
+    packets[1].bytes.write(0, 7)
+
+    window: auto = first(packets[:])
+    print(window.packets[0].label)
+    print(window.packets[0].bytes.read(0))
+    # The view is no longer used, so the vector can change again.
+    last: auto = packets.pop()
+    print(last.bytes.read(0))

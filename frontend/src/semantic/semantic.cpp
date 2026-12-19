@@ -31,7 +31,7 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
     auto element = type;
     --element.pointers;
     const auto target = resolve_type(element);
-    if (model_.types.get(target).kind == TypeKind::Slice)
+    if (model_.types.contains_slice(target))
       throw DiagnosticError(DiagnosticKind::Semantic, "pointer target Slice awaits escape contracts", type.span);
     if (target == model_.types.void_type() || model_.types.is_resource(target))
       throw DiagnosticError(DiagnosticKind::Semantic, "pointer target must currently be a concrete value type", type.span);
@@ -83,7 +83,7 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
       if (!model_.types.is_numeric(element) && element != model_.types.boolean() && element != model_.types.character()
           && kind != TypeKind::Array && kind != TypeKind::Struct)
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements require numbers, bool, char, str, Buffer, Box, Vec or plain values", type.span);
-      if (!model_.types.is_copy_value(element))
+      if (!model_.types.is_vector_element(element))
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", type.span);
     }
     if (model_.types.owns_children(element))
@@ -100,7 +100,8 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
   if (type.name == "Slice") {
     if (type.arguments.size() != 1) throw DiagnosticError(DiagnosticKind::Semantic, "Slice requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
-    if (element != model_.types.string() && !model_.types.is_owned_storage(element)) array_element_type(element, type.span);
+    if (!model_.types.is_vector_element(element))
+      throw DiagnosticError(DiagnosticKind::Semantic, "Slice elements require supported Array or Vec elements", type.span);
     return model_.types.slice_type(element);
   }
   if (type.name == "Optional") {
@@ -161,7 +162,7 @@ void Semantic::check_runtime_symbols(Span span) const {
   for (const auto& [name, function] : functions_) {
     const auto& declaration = ast_.function(function.id);
     const std::string_view symbol = declaration.foreign ? declaration.foreign->symbol : name;
-    if (symbol.starts_with("__taipan_sync_") || symbol.starts_with("__taipan_alloc_") || symbol.starts_with("__taipan_stats_") || symbol.starts_with("__taipan_io_")
+    if (symbol.starts_with("__taipan_vec_") || symbol.starts_with("__taipan_sync_") || symbol.starts_with("__taipan_alloc_") || symbol.starts_with("__taipan_stats_") || symbol.starts_with("__taipan_io_")
         || symbol.starts_with("__taipan_fs_") || symbol.starts_with("__taipan_path_")
         || symbol.starts_with("__taipan_random_") || symbol.starts_with("__taipan_time_") || symbol == "__taipan_sleep_ms")
       throw DiagnosticError(DiagnosticKind::Semantic, "runtime symbol conflicts with user function: " + std::string(symbol), span);
@@ -427,7 +428,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
   } else if (const auto* pointer = std::get_if<AstAddressExpr>(&expr.kind)) {
     if (!unsafe_depth_) throw DiagnosticError(DiagnosticKind::Semantic, "address-of requires unsafe", expr.span);
     const auto target = expression(pointer->operand);
-    if (model_.types.get(target).kind == TypeKind::Slice) throw DiagnosticError(DiagnosticKind::Semantic, "Slice addresses await escape contracts", expr.span);
+    if (model_.types.contains_slice(target)) throw DiagnosticError(DiagnosticKind::Semantic, "Slice addresses await escape contracts", expr.span);
     if (!model_.types.is_copy_value(target)) throw DiagnosticError(DiagnosticKind::Semantic, "address-of currently requires a value type", expr.span);
     const auto place = field_place(pointer->operand);
     if (place && read_guards_.contains(place->root))

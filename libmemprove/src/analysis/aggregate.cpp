@@ -1,5 +1,6 @@
 #include "analysis/memory.hpp"
 #include "taipan/support/diagnostic.hpp"
+#include "taipan/support/array.h"
 #include "permission_rules.hpp"
 #include "operands.hpp"
 #include <algorithm>
@@ -70,12 +71,51 @@ struct Shapes {
         auto& result = cache[id];
         const auto& type = types.get(id);
         if (types.is_storage(id) || type.resource || type.kind == TypeKind::Pointer || type.kind == TypeKind::Slice) result.emplace(Path{}, id);
-        else if (type.kind == TypeKind::Struct || types.is_sum(id))
+        else if (types.is_buffer_array(id)) {
+            // Paths and LLVM extractvalue both use 32-bit field indices.
+            if (*type.array_length > UINT32_MAX)
+                throw DiagnosticError(DiagnosticKind::Semantic, "managed array exceeds the field index range", {});
+            for (std::uint32_t i = 0; i < *type.array_length; ++i)
+                result.emplace(Path{i}, types.buffer());
+        } else if (type.kind == TypeKind::Struct || types.is_sum(id))
             for (std::uint32_t i = 0; i < type.parameters.size(); ++i)
                 for (const auto& [path, kind] : get(type.parameters[i])) result.emplace(prepend(i, path), kind);
         return result;
     }
 };
+// Use the same projection for origins, alias edges and backwards demand.
+// A dynamic index may read any element. A dynamic update preserves each
+// previous element as a possibility in addition to its replacement.
+using Sources = std::vector<std::pair<ValueId, Path>>;
+Sources array_sources(const TypeStore& types, const TirFunction& f, const TirValue& value, const Path& path) {
+    auto position = [&](ValueId array, ValueId index) -> std::optional<std::uint32_t> {
+        const auto& v = f.values[index.value];
+        const auto* neg = std::get_if<TirNegate>(&v.kind);
+        const auto* n = std::get_if<TirInteger>(neg ? &f.values[neg->operand.value].kind : &v.kind);
+        std::uint64_t result;
+        if (n && taipan_array_index(neg ? 0 - n->value : n->value, types.integer_width(v.type),
+                types.integer_signed(v.type), *types.get(f.values[array.value].type).array_length, &result))
+            return static_cast<std::uint32_t>(result);
+        return {};
+    };
+    Sources sources;
+    if (const auto* array = std::get_if<TirArray>(&value.kind)) {
+        sources.emplace_back(array->elements.at(path.front()), Path{});
+    } else if (const auto* read = std::get_if<TirArrayIndex>(&value.kind)) {
+        if (auto i = position(read->object, read->index)) sources.emplace_back(read->object, Path{*i});
+        else for (std::uint32_t i = 0; i < *types.get(f.values[read->object.value].type).array_length; ++i)
+            sources.emplace_back(read->object, Path{i});
+    } else if (const auto* update = std::get_if<TirArrayUpdate>(&value.kind)) {
+        const auto i = position(update->object, update->index);
+        if (!i || *i != path.front()) sources.emplace_back(update->object, path);
+        if (!i || *i == path.front()) sources.emplace_back(update->value, Path{});
+    }
+    return sources;
+}
+bool array_operation(const TirValue& v) {
+    return std::holds_alternative<TirArray>(v.kind) || std::holds_alternative<TirArrayIndex>(v.kind)
+        || std::holds_alternative<TirArrayUpdate>(v.kind);
+}
 struct Liveness { std::vector<Live> incoming; std::vector<std::vector<Live>> after; };
 struct AliasFlow {
     bool retain_all_captures{};
@@ -188,8 +228,13 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
         std::vector<std::size_t> roots;
         if (const auto* read = std::get_if<TirRead>(&value.kind)) {
             if (const auto found = carrier(flow, false, read->place.value, path)) roots.push_back(*found);
-        } else if (const auto* slice = std::get_if<TirSlice>(&value.kind))
-            roots = source(slice->object, {});
+        } else if (array_operation(value)) {
+            for (const auto& [arg, key] : array_sources(tir.types, function, value, path))
+                roots.push_back(flow.ids.at({true, arg.value, key}));
+        } else if (const auto* slice = std::get_if<TirSlice>(&value.kind)) {
+            for (const auto& [key, type] : shapes.get(function.values[slice->object.value].type))
+                roots.push_back(flow.ids.at({true, slice->object.value, key}));
+        }
         else if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && op->builtin == BuiltinId::PtrOffset)
             roots = source(op->arguments.front(), {});
         else if (const auto* projection = std::get_if<TirEnumField>(&value.kind))
@@ -338,9 +383,19 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                     const auto base = op->arguments.front().value;
                     data = result.values[base];
                     owners = result.owners[base];
+                } else if (array_operation(value)) {
+                    for (const auto& [path, kind] : shapes.get(value.type))
+                        for (const auto& [arg, key] : array_sources(tir.types, function, value, path)) {
+                            merge(data[path], at(result.values[arg.value], key));
+                            merge(owners[path], at(result.owners[arg.value], key));
+                        }
                 } else if (const auto* view = std::get_if<TirSlice>(&value.kind)) {
-                    data = result.values[view->object.value];
-                    owners = result.owners[view->object.value];
+                    const auto source = view->object.value;
+                    // Keep the storage roots for loan checks, plus a distinct
+                    // view site for loop reuse and local escape checks.
+                    for (const auto& [key, roots] : result.values[source]) merge(data[{}], roots);
+                    if (tir.types.get(function.values[source].type).kind != TypeKind::Slice)
+                        data[{}].insert({false, id->value, {}, {}, value.type});
                 } else if (const auto* projection = std::get_if<TirEnumField>(&value.kind)) {
                     data = field(result.values[projection->object.value], projection->index);
                     owners = field(result.owners[projection->object.value], projection->index);
@@ -500,7 +555,11 @@ Liveness liveness(const Tir& tir, const TirFunction& function, const std::vector
                 continue;
             }
             if (const auto* read = std::get_if<TirRead>(&value.kind)) merge(live.places[read->place.value], needed);
-            else if (const auto* view = std::get_if<TirSlice>(&value.kind)) all(view->object);
+            else if (array_operation(value)) {
+                for (const auto& path : needed)
+                    for (const auto& [arg, key] : array_sources(tir.types, function, value, path))
+                        live.values[arg.value].insert(key);
+            } else if (const auto* view = std::get_if<TirSlice>(&value.kind)) all(view->object);
             else if (const auto* index = std::get_if<TirSliceIndex>(&value.kind)) all(index->object);
             else if (const auto* projection = std::get_if<TirEnumField>(&value.kind)) {
                 for (const auto& path : needed) live.values[projection->object.value].insert(prepend(projection->index, path));
@@ -755,9 +814,9 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
                         const auto& demand = slot.value ? after.values : after.places;
                         const bool needed = demand[slot.index].contains(slot.path);
                         const auto type = slot.value ? values[slot.index].type : function.places[slot.index].type;
-                        if (guarded && needed && tir.types.get(type).kind == TypeKind::Slice)
+                        if (guarded && needed && tir.types.get(shapes.get(type).at(slot.path)).kind == TypeKind::Slice)
                             throw DiagnosticError(DiagnosticKind::Semantic,
-                                "a Slice of a protected Vec cannot escape its with block", value.span);
+                                "cannot return a Slice of a protected Vec or let it escape its with block", value.span);
                         if (!links.contains(index)) continue;
                         if (needed)
                             throw DiagnosticError(DiagnosticKind::Semantic,
@@ -842,6 +901,7 @@ BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
         for (const auto& [path, roots] : flow.values[source.value]) {
             const Carrier slot{value, index, path};
             for (const auto& root : roots) {
+                if (types.get(root.kind).kind == TypeKind::Slice) continue;
                 if (!root.input && dependencies.contains(root.index)) {
                     plan.borrowed.insert(slot);
                     merge(loans[slot], dependencies.at(root.index));
@@ -1058,6 +1118,25 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                     if (!relevant) return;
                     const auto& owners = at(flow.owners[target.value], path);
                     const auto owner = owners.size() == 1 ? std::optional{*owners.begin()} : std::nullopt;
+                    // A dynamic subscript can select any element of one
+                    // binding. Exempt its own slots only when they cannot
+                    // also be aliases of one another.
+                    bool indexed_owner = owners.size() > 1 && std::holds_alternative<TirArrayIndex>(function.values[target.value].kind);
+                    if (indexed_owner) {
+                        for (const auto& slot : owners) {
+                            if (slot.place != owners.begin()->place || !tir.types.is_buffer_array(function.places[slot.place].type)) {
+                                indexed_owner = false;
+                                break;
+                            }
+                            const auto index = alias.ids.at({false, slot.place, slot.path});
+                            for (const auto& other : owners)
+                                if (other != slot && relations[index].contains(alias.ids.at({false, other.place, other.path}))) {
+                                    indexed_owner = false;
+                                    break;
+                                }
+                            if (!indexed_owner) break;
+                        }
+                    }
                     const auto& after = live.after[block.value][i];
                     auto overlaps = [&](bool value, std::size_t index, const Path& other) {
                         const auto id = carrier(alias, value, index, other);
@@ -1066,7 +1145,8 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                     auto conflict = [&] { throw DiagnosticError(DiagnosticKind::Semantic, "resource mutation conflicts with a live aggregate field or read reference", span); };
                     bool overlap = false;
                     for (std::size_t j = 0; j < function.places.size(); ++j) for (const auto& needed : after.places[j])
-                        if ((!owner || *owner != Location{j, needed}) && overlaps(false, j, needed)) overlap = true;
+                        if ((!owner || *owner != Location{j, needed}) && !(indexed_owner && owners.contains({j, needed}))
+                            && overlaps(false, j, needed)) overlap = true;
                     for (std::size_t j = 0; j < function.values.size(); ++j) for (const auto& needed : after.values[j])
                         if (j != target.value || needed != path) {
                             // Values produced by this call observe its result, not
@@ -1081,7 +1161,7 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                     // Primitive read-only/foreign permissions are checked by
                     // their existing passes; this rule handles leaf overlap.
                     if (!permission_rules::writes[false][overlap]) conflict();
-                    if (owner) facts.places[owner->place].mutability = BindingMutability::Mutable;
+                    if (owner || indexed_owner) facts.places[owners.begin()->place].mutability = BindingMutability::Mutable;
                 };
                 const auto& instruction = instructions[i];
                 if (std::holds_alternative<TirAssign>(instruction)) {
@@ -1121,6 +1201,8 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                     for (const auto& root : roots) if (mutable_origin(tir, root)) throw DiagnosticError(DiagnosticKind::Semantic, "managed aggregate pointer return awaits a lifetime dependency contract", function.values[result->value->value].span);
                 }
         }
+        check_slice_reuse(tir, function, flow, live.after,
+            claimed ? certificate->functions[function.id.value].array_backings : facts.array_backings);
         auto transfers = lock_transfers(tir, function, flow, summaries, shapes);
         // Borrowed slots suppress drops. A may-origin overapproximation
         // alone cannot justify this decision, so ground the plan on replay.

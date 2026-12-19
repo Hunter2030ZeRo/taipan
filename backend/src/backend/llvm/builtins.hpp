@@ -75,10 +75,82 @@ inline llvm::Type* vector_storage_type(llvm::IRBuilder<>& builder, const TypeSto
     return value_type;
 }
 
+// Vec records keep their native layout. A snapshot clones the owned leaves
+// only. The same walk emits the inverse operation for replacement and drop.
+template<class Type>
+llvm::Value* record_payload(llvm::IRBuilder<>& builder, llvm::Module& module, const TypeStore& types,
+                            TypeId id, Type& type, llvm::Value* value, bool drop) {
+    if (!types.is_resource(id)) return value;
+    auto* ptr = builder.getPtrTy();
+    auto* size = builder.getInt64Ty();
+    if (id == types.string() || id == types.buffer() || types.is_vec(id) || types.is_box(id)) {
+        const bool pair = id == types.string() || id == types.buffer();
+        auto* data = pair ? builder.CreateExtractValue(value, 0) : value;
+        if (drop) {
+            const auto* name = id == types.string() ? "__taipan_str_free" : id == types.buffer() ?
+                "__taipan_buffer_free" : types.is_vec(id) ? "__taipan_vec_free" : "__taipan_alloc_free";
+            builder.CreateCall(module.getOrInsertFunction(name,
+                llvm::FunctionType::get(builder.getVoidTy(), {ptr}, false)), {data});
+            return value;
+        }
+        if (types.is_vec(id))
+            return builder.CreateCall(module.getOrInsertFunction("__taipan_vec_clone",
+                llvm::FunctionType::get(ptr, {ptr}, false)), {data});
+        auto* length = pair ? builder.CreateExtractValue(value, 1)
+            : builder.getInt64(module.getDataLayout().getTypeAllocSize(type(types.get(id).parameters.front())).getFixedValue());
+        if (id == types.string()) {
+            auto* copy = builder.CreateCall(module.getOrInsertFunction("__taipan_str_alloc",
+                llvm::FunctionType::get(ptr, {size}, false)), {length});
+            builder.CreateMemCpy(copy, llvm::MaybeAlign(1), data, llvm::MaybeAlign(1), length);
+            return builder.CreateInsertValue(builder.CreateInsertValue(value, copy, 0), builder.getTrue(), 2);
+        }
+        auto* copy = builder.CreateCall(module.getOrInsertFunction("__taipan_vec_copy_bytes",
+            llvm::FunctionType::get(ptr, {ptr, size}, false)), {data, length});
+        return pair ? builder.CreateInsertValue(value, copy, 0) : copy;
+    }
+    const auto& shape = types.get(id);
+    const auto count = shape.array_length.value_or(shape.parameters.size());
+    for (unsigned i = 0; i < count; ++i) {
+        const auto child = shape.parameters.at(shape.kind == TypeKind::Array ? 0 : i);
+        if (!types.is_resource(child)) continue;
+        auto* field = record_payload(builder, module, types, child, type, builder.CreateExtractValue(value, i), drop);
+        if (!drop) value = builder.CreateInsertValue(value, field, i);
+    }
+    return value;
+}
+
+template<class Type>
+llvm::Value* create_record_vector(llvm::IRBuilder<>& builder, llvm::Module& module,
+                                  const TypeStore& types, TypeId element, Type& type, uint64_t stride) {
+    auto* ptr = builder.getPtrTy();
+    auto emit = [&](bool drop) {
+        llvm::IRBuilderBase::InsertPointGuard restore(builder);
+        auto* signature = drop ? llvm::FunctionType::get(builder.getVoidTy(), {ptr}, false)
+                               : llvm::FunctionType::get(builder.getVoidTy(), {ptr, ptr}, false);
+        auto* fn = llvm::Function::Create(signature, llvm::Function::InternalLinkage,
+            drop ? "taipan.record.drop" : "taipan.record.clone", module);
+        builder.SetInsertPoint(llvm::BasicBlock::Create(module.getContext(), "entry", fn));
+        auto* record = builder.CreateLoad(type(element), fn->getArg(drop ? 0 : 1));
+        auto* result = record_payload(builder, module, types, element, type, record, drop);
+        if (!drop) builder.CreateStore(result, fn->getArg(0));
+        builder.CreateRetVoid();
+        return fn;
+    };
+    const auto create = module.getOrInsertFunction("__taipan_vec_create_record",
+        llvm::FunctionType::get(ptr, {builder.getInt64Ty(), ptr, ptr}, false));
+    return builder.CreateCall(create, {builder.getInt64(stride), emit(false), emit(true)});
+}
+
 // Managed elements own their storage. Pop detaches the stored
 // value; a read through either a Vec or a Slice yields an independent value.
-inline llvm::Value* load_vector_element(llvm::IRBuilder<>& builder, llvm::Module& module,
-        const TypeStore& types, TypeId element, llvm::Type* result_type, llvm::Value* slot, bool take) {
+template<class Type>
+llvm::Value* load_vector_element(llvm::IRBuilder<>& builder, llvm::Module& module,
+        const TypeStore& types, TypeId element, Type& type, llvm::Value* slot, bool take) {
+    auto* result_type = type(element);
+    if (types.get(element).kind == TypeKind::Struct && types.is_resource(element)) {
+        auto* item = builder.CreateLoad(result_type, slot);
+        return take ? item : record_payload(builder, module, types, element, type, item, false);
+    }
     if (element == types.buffer() || types.is_box(element)) {
         auto* stored = builder.CreateLoad(vector_storage_type(builder, types, element, result_type), slot);
         auto* data = builder.CreateExtractValue(stored, 0);
@@ -171,6 +243,8 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
     if (builtin == BuiltinId::VecCreate) {
         const auto element = types.get(value.type).parameters.front();
         const auto stride = module.getDataLayout().getTypeAllocSize(vector_storage_type(builder, types, element, type(element))).getFixedValue();
+        if (types.get(element).kind == TypeKind::Struct && types.is_resource(element))
+            return create_record_vector(builder, module, types, element, type, stride);
         const auto kind = types.is_vec(element) ? TAIPAN_VEC_NESTED : element == types.string() ? TAIPAN_VEC_TEXT
             : element == types.buffer() || types.is_box(element) ? TAIPAN_VEC_BYTES : TAIPAN_VEC_PLAIN;
         const auto create = module.getOrInsertFunction("__taipan_vec_create",
@@ -220,12 +294,17 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
                 }
                 return builder.CreateCall(store, {slot, builder.CreateExtractValue(item, 0), builder.CreateExtractValue(item, 1)});
             }
+            if (types.get(element).kind == TypeKind::Struct && types.is_resource(element)) {
+                auto* copy = record_payload(builder, module, types, element, type, item, false);
+                if (indexed) record_payload(builder, module, types, element, type, builder.CreateLoad(type(element), slot), true);
+                return builder.CreateStore(copy, slot);
+            }
             if (element != types.string()) return builder.CreateStore(item, slot);
             const auto store = module.getOrInsertFunction("__taipan_vec_store_text", llvm::FunctionType::get(
                 builder.getVoidTy(), {builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()}, false));
             return builder.CreateCall(store, {slot, builder.CreateExtractValue(item, 0), builder.CreateExtractValue(item, 1)});
         }
-        return load_vector_element(builder, module, types, element, type(element), slot, builtin == BuiltinId::VecPop);
+        return load_vector_element(builder, module, types, element, type, slot, builtin == BuiltinId::VecPop);
     }
     auto truth = [&](llvm::Value* operand, TypeId source) -> llvm::Value* {
         if (types.is_integer(source)) return builder.CreateICmpNE(operand, llvm::ConstantInt::get(operand->getType(), 0));

@@ -32,7 +32,7 @@ int main() {
         reject("def f() -> None:\n    a: auto = [1, 2, 3]\n    s: auto = a[1:]\n    print(s[2])\n", "slice index out of bounds");
         reject("def f() -> None:\n    a: auto = [1, 2, 3]\n    s: auto = a[::-1][::2]\n    print(s[len(s)])\n", "slice index out of bounds");
         reject("def f(s: Slice[i32]) -> None:\n    s[0.5:]\n", "expected i64");
-        reject("struct P:\n    view: Slice[i32]\n", "field requires");
+        (void)taipan::analyze_source("struct P:\n    view: Slice[i32]\n");
         reject("enum E:\n    View(value: Slice[i32])\n", "enum payload");
         reject("def f(s: Optional[Slice[i32]]) -> None:\n    return\n", "aggregate lifetime contracts");
         reject("def f(s: Array[Slice[i32], 2]) -> None:\n    return\n", "Array elements");

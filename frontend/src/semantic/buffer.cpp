@@ -8,12 +8,21 @@ namespace taipan {
 void Semantic::buffer_access() {
     // Direct indexed mutations belong to the outer handle. A row read as a
     // standalone value, in contrast, is independent of its source.
-    auto vector_root = [&](AstExprId object) {
-        while (const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(object).kind)) {
+    auto vector_root = [&](AstExprId object, bool detached = false) {
+        while (true) {
+            if (const auto* member = std::get_if<AstMemberExpr>(&ast_.expr(object).kind)) {
+                object = member->object;
+                continue;
+            }
+            const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(object).kind);
+            if (!index) break;
             const auto source = model_.expressions.at(index->object).type;
             if (model_.types.get(source).kind == TypeKind::Slice)
                 throw DiagnosticError(DiagnosticKind::Semantic, "Slice is read-only; cannot mutate a nested element", ast_.expr(object).span);
-            if (!model_.types.is_vec(source)) break;
+            if (detached && model_.types.is_vec(source))
+                throw DiagnosticError(DiagnosticKind::Semantic,
+                    "mutating a detached row argument would discard the change; bind the row and store it back explicitly",
+                    ast_.expr(object).span);
             object = index->object;
         }
         return field_place(object);
@@ -108,13 +117,8 @@ void Semantic::buffer_access() {
                 const bool writes = callee.builtin && writes_storage(*callee.builtin) ? i == 0
                     : callee.function && model_.functions.at(callee.function->value).parameters.at(i).access == AccessMode::InOut;
                 if (!writes) continue;
-                if (callee.function && model_.types.is_owned_storage(model_.expressions.at(arguments[i]).type)
-                    && std::holds_alternative<AstIndexExpr>(ast_.expr(arguments[i]).kind))
-                    throw DiagnosticError(DiagnosticKind::Semantic,
-                        "mutating a detached row argument would discard the change; bind the row and store it back explicitly",
-                        ast_.expr(arguments[i]).span);
-                const auto place = callee.builtin && model_.types.is_owned_storage(model_.expressions.at(arguments[i]).type)
-                    ? vector_root(arguments[i]) : field_place(arguments[i]);
+                const auto place = model_.types.is_resource(model_.expressions.at(arguments[i]).type)
+                    ? vector_root(arguments[i], callee.function.has_value()) : field_place(arguments[i]);
                 changed |= mark_write(function, place, arguments[i]);
             }
         }

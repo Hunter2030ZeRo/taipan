@@ -32,8 +32,11 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     for (std::size_t i = 0; i < tir.types.size(); ++i) {
         const TypeId id{static_cast<std::uint32_t>(i)};
         const auto& type = tir.types.get(id);
-        if (type.kind == TypeKind::Array && !tir.types.is_copy_value(type.parameters.front()))
+        if (type.kind == TypeKind::Array && !tir.types.is_buffer_array(id) && !tir.types.is_copy_value(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Internal, "managed array element in TIR", {});
+        if ((type.kind == TypeKind::Vec || type.kind == TypeKind::Slice) &&
+            (type.parameters.size() != 1 || !tir.types.is_vector_element(type.parameters.front())))
+            throw DiagnosticError(DiagnosticKind::Internal, "unsupported TIR sequence element", {});
         if (tir.types.is_lock(id) && (type.parameters.size() != 1 || !tir.types.is_lock_payload(type.parameters.front())))
             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR lock payload", {});
         if (type.kind == TypeKind::Box && (type.parameters.size() != 1 || !tir.types.is_box_payload(type.parameters.front())))
@@ -680,8 +683,8 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
     check_lock_lifetimes(tir, &result, options.replay);
     analyze_pointers(tir, result, options.replay);
     analyze_array_backings(tir, result, options.replay);
-    analyze_slices(tir, result, options.replay);
     analyze_aggregates(tir, result, options.replay);
+    analyze_slices(tir, result, options.replay);
     bool changed;
     do {
         changed = false;

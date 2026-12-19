@@ -898,7 +898,7 @@ dependencies. These tests run in both compiler and frontend-only configurations.
 
 Managed struct fields and managed return dependencies are described in
 [managed-aggregates.md](managed-aggregates.md). Remaining memory stages include
-borrowed views in containers, more precise path correlations and earlier releases/placement choices.
+vectors of borrowed views, more precise path correlations and earlier releases/placement choices.
 Property access contracts remain future work; generic instance elaboration is implemented.
 
 ## Fixed-length arrays
@@ -911,8 +911,8 @@ commas and implicit continuation across bracket/parenthesis lines. An explicit
 array context supplies the element type (`a: Array[i32, 3] = [1, 2, 3]`), including
 empty arrays. Without context, numeric elements default to i64/f64 and empty
 arrays require an annotation. Nested arrays, bool, numeric and existing value
-struct elements are supported. Resource-bearing elements (str, Buffer), raw
-pointer, enum and Optional elements are not yet supported.
+struct elements are supported. Fixed arrays of Buffer track individual element
+identities. Other managed elements, raw pointers, enums and Optional remain unsupported.
 
 Arrays can be parameters, results, struct fields and generic type arguments.
 `len(a)` returns i64. `a[index]` accepts all integer widths; `-1` selects the last
@@ -942,7 +942,7 @@ at function entry and reads initialize storage at the aggregate definition; loop
 do not allocate a fresh stack slot on each iteration. Constant arrays may use
 private constant storage. Dynamic updates can copy a whole aggregate: this is a
 correct value-preserving baseline, not a completed zero-copy placement optimizer.
-No GC, hidden RC, heap allocation or additional IR layer was introduced for arrays.
+Array storage needs no GC or hidden RC. Buffer elements retain their own heap allocations.
 `--explain-memory` identifies arrays and possible stack materialization.
 
 Read-only `Slice[T]` views are described below. Growable lists are not part of
@@ -977,10 +977,11 @@ backing storage and avoiding such copies are future placement optimizations;
 unconditional zero-copy array-to-slice conversion is not promised.
 
 Slice elements are read-only, including fields of struct elements. A Slice binding
-can itself be rebound. Element types follow the initial Array element restrictions.
-Slice fields in structs/enums, Optional/Array/Slice elements containing views,
-pointers to Slice descriptors and C ABI Slice parameters/results are diagnosed
-until aggregate escape contracts exist. Direct indexed changing receivers and
+can itself be rebound. Element types follow the supported Array and Vec element rules.
+Struct fields can borrow slices. Return and receiver dependencies refer to the
+specific input field, including views forwarded through calls. Direct enum and
+Optional slice payloads, arrays and vectors of borrowed views, pointers to slice
+descriptors and C ABI slice parameters/results remain unsupported. Direct indexed changing receivers and
 element address-taking retain the existing restrictions.
 
 `libmemprove/src/analysis/slice.cpp` extends the existing TIR memory analysis. It

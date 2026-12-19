@@ -251,28 +251,70 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
     std::function<ValueId(AstExprId)> expression;
     // Keep a single managed root and the indices, never an interior pointer
     // across argument evaluation. A row escaping this path is a value read.
-    auto vector_path = [&](AstExprId object) {
+    struct RowUpdate {
+      std::vector<ValueId> path;
+      std::optional<PlaceId> record;
+    };
+    using WriteBack = std::vector<RowUpdate>;
+    std::function<ValueId(AstExprId, WriteBack&)> update_target;
+    auto vector_path = [&](AstExprId object, WriteBack* writes = nullptr) {
       std::vector<AstExprId> indices;
       while (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(object).kind)) {
         if (!tir.types.is_vec(semantics.expressions.at(index->object).type)) break;
         indices.push_back(index->index);
         object = index->object;
       }
-      std::vector<ValueId> path{expression(object)};
+      std::vector<ValueId> path{writes ? update_target(object, *writes) : expression(object)};
       for (auto it = indices.rbegin(); it != indices.rend(); ++it) path.push_back(expression(*it));
       return path;
     };
-    // Buffer and Box elements are owned snapshots. For direct writes keep
-    // the root and evaluated indices, never an address into a growing Vec.
-    auto update_target = [&](AstExprId id, std::vector<ValueId>& path) {
-      const auto* index = std::get_if<AstIndexExpr>(&ast.expr(id).kind);
+    // An indexed record is a snapshot. Keep it in a temporary binding so
+    // field mutations can commit each containing row, innermost first.
+    update_target = [&](AstExprId id, WriteBack& writes) {
+      auto base = id;
+      std::vector<AstExprId> projections;
+      while (true) {
+        if (const auto* field = std::get_if<AstMemberExpr>(&ast.expr(base).kind);
+            field && semantics.expressions.at(base).field) {
+          projections.push_back(base);
+          base = field->object;
+        } else if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(base).kind);
+                   index && tir.types.is_buffer_array(semantics.expressions.at(index->object).type)) {
+          projections.push_back(base);
+          base = index->object;
+        } else break;
+      }
+      const auto* index = std::get_if<AstIndexExpr>(&ast.expr(base).kind);
       if (!index || !tir.types.is_vec(semantics.expressions.at(index->object).type)) return expression(id);
-      path = vector_path(id);
-      return emit_value(TirBuiltinCall{BuiltinId::VecRead, path}, semantics.expressions.at(id).type, ast.expr(id).span);
+      auto path = vector_path(base, &writes);
+      const auto type = semantics.expressions.at(base).type;
+      const auto span = ast.expr(base).span;
+      auto row = emit_value(TirBuiltinCall{BuiltinId::VecRead, path}, type, span);
+      writes.push_back({std::move(path), {}});
+      if (projections.empty()) return row;
+      auto place = local_place({SymbolId{next_symbol++}, type, {}, span}, false);
+      writes.back().record = place;
+      function.blocks.at(current->value).instructions.push_back(TirAssign{place, row, span});
+      row = emit_value(TirRead{place}, type, span);
+      for (auto it = projections.rbegin(); it != projections.rend(); ++it) {
+        const auto& info = semantics.expressions.at(*it);
+        const auto& expr = ast.expr(*it);
+        if (const auto* subscript = std::get_if<AstIndexExpr>(&expr.kind))
+          row = emit_value(TirArrayIndex{row, expression(subscript->index)}, info.type, expr.span);
+        else row = emit_value(TirField{row, *info.field}, info.type, expr.span);
+      }
+      return row;
     };
     auto store_element = [&](std::vector<ValueId> path, ValueId item, Span span) {
       path.push_back(item);
       return emit_value(TirBuiltinCall{BuiltinId::VecWrite, std::move(path)}, tir.types.void_type(), span);
+    };
+    auto commit_element = [&](WriteBack writes, ValueId item, Span span) {
+      for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
+        if (it->record)
+          item = emit_value(TirRead{*it->record}, function.places.at(it->record->value).type, span);
+        store_element(std::move(it->path), item, span);
+      }
     };
     expression = [&](AstExprId id) {
       const auto &expr = ast.expr(id);
@@ -397,7 +439,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           const auto stop = value->stop ? std::optional{expression(*value->stop)} : std::nullopt;
           const auto step = value->step ? std::optional{expression(*value->step)} : std::nullopt;
           const auto source_type = function.values.at(object.value).type;
-          if (tir.types.is_vec(source_type)) {
+          if (tir.types.is_vec(source_type) || tir.types.is_buffer_array(source_type)) {
             // A view can survive rebinding or a temporary owner's cleanup.
             // Retain the handle only after evaluating all bounds: in a loop a
             // bound can still read the previous view backed by this slot.
@@ -477,11 +519,11 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
       } else if (const auto *value = std::get_if<AstCallExpr>(&expr.kind)) {
         const auto &callee = semantics.expressions.at(value->callee);
         std::vector<ValueId> arguments;
-        std::vector<ValueId> write_back;
+        WriteBack write_back;
         if (callee.receiver_call) {
           const auto object = std::get<AstMemberExpr>(ast.expr(value->callee).kind).object;
           if (callee.builtin == BuiltinId::VecAppend || callee.builtin == BuiltinId::VecPop)
-            arguments = vector_path(object);
+            arguments = vector_path(object, &write_back);
           else if (callee.builtin == BuiltinId::BufferWrite)
             arguments.push_back(update_target(object, write_back));
           else arguments.push_back(expression(object));
@@ -533,9 +575,10 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
         if (callee.builtin == BuiltinId::StringReplace && arguments.size() == 2)
           arguments.push_back(emit_value(TirStringLiteral{""}, tir.types.string(), expr.span));
         if (!write_back.empty()) {
-          const auto buffer = arguments.front();
-          emit_value(TirBuiltinCall{BuiltinId::BufferWrite, std::move(arguments)}, resolved.type, expr.span);
-          return store_element(std::move(write_back), buffer, expr.span);
+          const auto item = arguments.front();
+          const auto result = emit_value(TirBuiltinCall{*callee.builtin, std::move(arguments)}, resolved.type, expr.span);
+          commit_element(std::move(write_back), item, expr.span);
+          return finish(result);
         }
         if (callee.constructor)
           kind = TirConstruct{std::move(arguments), semantics.constructors.at(id).fields};
@@ -603,13 +646,13 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           }
           statements(guard->body);
         } else if (const auto* store = std::get_if<AstPointerAssignStmt>(&stmt.kind)) {
-          std::vector<ValueId> write_back;
+          WriteBack write_back;
           const auto pointer = tir.types.is_box(semantics.expressions.at(store->pointer).type)
               ? update_target(store->pointer, write_back) : expression(store->pointer);
           const auto value = expression(store->value);
           if (tir.types.is_box(function.values.at(pointer.value).type)) {
             emit_value(TirBuiltinCall{BuiltinId::BoxSet, {pointer, value}}, tir.types.void_type(), stmt.span);
-            if (!write_back.empty()) store_element(std::move(write_back), pointer, stmt.span);
+            if (!write_back.empty()) commit_element(std::move(write_back), pointer, stmt.span);
           } else
             function.blocks.at(current->value).instructions.push_back(TirStore{pointer, value, stmt.span});
         } else if (const auto *variable = std::get_if<AstVariableStmt>(&stmt.kind)) {
@@ -628,13 +671,17 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           auto value = expression(assign->value);
           if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(assign->target).kind);
               index && tir.types.is_vec(semantics.expressions.at(index->object).type)) {
-            store_element(vector_path(assign->target), value, stmt.span);
+            WriteBack writes;
+            auto path = vector_path(assign->target, &writes);
+            store_element(std::move(path), value, stmt.span);
+            commit_element(std::move(writes), value, stmt.span);
             end_scope();
             continue;
           }
           if (const auto indexed = semantics.array_assignments.find(id); indexed != semantics.array_assignments.end()) {
             const auto& path = indexed->second;
-            const auto root = expression(path.root);
+            WriteBack write;
+            const auto root = update_target(path.root, write);
             std::function<ValueId(ValueId, std::size_t)> update = [&](ValueId object, std::size_t depth) {
               const auto& projection = path.projections[depth];
               const auto index = projection.index ? std::optional{expression(*projection.index)} : std::nullopt;
@@ -649,6 +696,11 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
                   : emit_value(TirUpdateField{object, child, projection.field}, object_type, projection.span);
             };
             value = update(root, 0);
+            if (!write.empty()) {
+              commit_element(std::move(write), value, stmt.span);
+              end_scope();
+              continue;
+            }
           }
           write_place(semantics.field_assignments.at(id), value, stmt.span);
         } else if (const auto *expr = std::get_if<AstExprStmt>(&stmt.kind)) {

@@ -1,0 +1,167 @@
+from alloc import Box
+
+def get(a: Array[Buffer, 2], i: i64) -> Buffer:
+    return a[i]
+
+def init(n: i64) -> Array[Buffer, 2]:
+    return [Buffer(n), Buffer(3)]
+
+def arrays() -> None:
+    data: auto = init(2)
+    data[0].write(1, 44)
+    old: auto = get(data, 0)
+    data[0] = Buffer(4)
+    print(old.read(1))
+    print(data[0].length())
+    print(data[-1].length())
+    for b in data:
+        print(b.length())
+    snapshot: auto = data[:]
+    data[1] = Buffer(5)
+    print(snapshot[1].length())
+    print(data[1].length())
+
+struct Part:
+    name: str
+    data: Buffer
+
+struct Row:
+    part: Part
+    cell: Box[i32]
+    items: Vec[str]
+
+def build() -> Vec[Row]:
+    xs: auto = Vec[Row]()
+    b: auto = Buffer(5)
+    b.write(0, 17)
+    items: auto = Vec[str]()
+    items.append("hello")
+    row: auto = Row(Part("x".upper(), b), Box[i32](42), items)
+    xs.append(row)
+    xs.append(row)
+    b.write(0, 21)
+    return xs
+
+def vector() -> None:
+    xs: auto = build()
+    one: auto = xs[0]
+    xs[0] = xs[1]
+    more: auto = Vec[Vec[Row]]()
+    more.append(xs)
+    last: auto = xs.pop()
+    view: Slice[Row] = more[0][:]
+    print(one.part.data.read(0))
+    print(last.part.name)
+    print(*last.cell)
+    print(view[0].items[0])
+    print(more[0][1].part.data.length())
+
+struct View:
+    data: Slice[i32]
+    def tail(self) -> Slice[i32]:
+        return self.data[1:]
+
+struct Nested:
+    view: View
+
+def wrap(data: Slice[i32]) -> Nested:
+    return Nested(View(data))
+
+def read(x: Nested) -> Slice[i32]:
+    return x.view.tail()
+
+def views() -> None:
+    xs: Array[i32, 3] = [10, 20, 30]
+    v: auto = wrap(xs[:])
+    print(read(v)[0])
+    ys: auto = Vec[i32]()
+    ys.append(41)
+    ys.append(42)
+    nested: auto = wrap(ys[:])
+    ys = Vec[i32]()
+    print(read(nested)[0])
+
+def work(i: i64) -> None:
+    a: Array[Buffer, 2] = [Buffer(2), Buffer(4)]
+    a[i].write(0, 8)
+    print(a[i].read(0))
+
+def dynamic() -> None:
+    work(1)
+
+struct Cell:
+    id: i64
+    data: Buffer
+    cell: Box[i32]
+    values: Vec[i32]
+
+def write_back() -> None:
+    rows: auto = Vec[Cell]()
+    rows.append(Cell(1, Buffer(3), Box[i32](42), Vec[i32]()))
+    rows[0].id = 11
+    rows[0].data.write(0, 33)
+    *rows[0].cell = 66
+    rows[0].values.append(75)
+    rows[0].values[0] = 77
+    print(rows[0].id)
+    print(rows[0].data.read(0))
+    print(*rows[0].cell)
+    print(rows[0].values.pop())
+
+struct Pair:
+    data: Array[Buffer, 2]
+    text: str
+
+def second(a: Array[Buffer, 2]) -> Buffer:
+    return a[1]
+
+def mixed() -> None:
+    p: auto = Pair([Buffer(4), Buffer(8)], "hello")
+    x: auto = second(p.data)
+    p.data[1] = Buffer(6)
+    rows: auto = Vec[Pair]()
+    rows.append(p)
+    print(x.length())
+    print(rows[0].data[1].length())
+
+def stress() -> None:
+    rows: auto = Vec[Row]()
+    for i in range(100):
+        values: auto = Vec[str]()
+        values.append("test".upper())
+        rows.append(Row(Part("test", Buffer(1)), Box[i32](i32(i)), values))
+    for row in rows:
+        assert(row.items[0] == "TEST")
+    for i in range(100):
+        row: auto = rows.pop()
+        assert(*row.cell == 99 - i32(i))
+
+struct Windows:
+    a: Slice[i32]
+    b: Slice[i32]
+def choose_second(v: Windows) -> Slice[i32]:
+    return v.b
+
+def local_then_input(s: Slice[i32]) -> Slice[i32]:
+    xs: Array[i32, 2] = [5, 6]
+    return choose_second(Windows(xs[:], s))
+
+def independent() -> None:
+    xs: auto = Vec[i32]()
+    xs.append(1)
+    ys: auto = Vec[i32]()
+    ys.append(2)
+    v: auto = Windows(xs[:], ys[:])
+    xs.append(7)
+    print(choose_second(v)[0])
+    print(local_then_input(ys[:])[0])
+
+def main() -> None:
+    independent()
+    arrays()
+    vector()
+    views()
+    dynamic()
+    write_back()
+    mixed()
+    stress()

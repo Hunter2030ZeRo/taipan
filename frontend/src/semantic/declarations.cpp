@@ -102,8 +102,6 @@ void Semantic::declarations() {
             const auto type = resolve_type(field.type);
             if (const auto nested = struct_types_.find(type); nested != struct_types_.end()) layout(nested->second);
             enum_layout(type, enum_layout_state, layout, field.type.span);
-            if (model_.types.get(type).kind == TypeKind::Slice)
-                throw DiagnosticError(DiagnosticKind::Semantic, "Slice field requires aggregate lifetime contracts", field.type.span);
             const bool resource = model_.types.get(*self_type_).resource;
             const bool resource_field = model_.types.is_numeric(type) || type == model_.types.boolean() || type == model_.types.character() || model_.types.get(type).kind == TypeKind::Pointer;
             if (resource ? !resource_field : ((!model_.types.is_copy_value(type) && !model_.types.is_resource(type)) || model_.types.get(type).kind == TypeKind::Pointer))
@@ -134,9 +132,9 @@ void Semantic::declarations() {
         if (type.kind == TypeKind::Struct || type.kind == TypeKind::Enum || !validated.insert(id).second) return;
         if (types.is_box(id) && !types.is_box_payload(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element or supported owned storage", span);
-        if (types.is_vec(id)) {
+        if (types.is_vec(id) || type.kind == TypeKind::Slice) {
             const auto element = type.parameters.front();
-            if (types.owns_children(element) || (element != types.string() && !types.is_owned_storage(element) && !types.is_copy_value(element)))
+            if (!types.is_vector_element(element))
                 throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", span);
         }
         if (type.kind == TypeKind::Array) array_element_type(type.parameters.front(), span);

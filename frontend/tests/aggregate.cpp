@@ -51,7 +51,7 @@ def use() -> None:
         (void)taipan::analyze_source(record + "def f(value: Optional[Record]) -> None:\n    return\n");
         (void)taipan::analyze_source(record + "enum Entry:\n    Value(record: Record)\n");
         reject("struct Bad:\n    pointer: i32*\n", "scalar-only value struct");
-        reject("struct Bad:\n    view: Slice[i32]\n", "aggregate lifetime");
+        (void)analyze_source("struct View:\n    view: Slice[i32]\n");
         reject("struct A:\n    b: B\nstruct B:\n    a: A\n    name: str\n", "recursive value struct");
         std::cout << "LLVM-free managed aggregate frontend checks passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

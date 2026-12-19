@@ -341,6 +341,29 @@ not prove that physical allocation identities are correctly recovered, that
 all allocations are eventually released, or that LLVM implements all of the
 abstract lifetime semantics.
 
+## Managed arrays, vector records and borrowed fields
+
+The [container example](../examples/managed-containers.tp) illustrates three
+different contracts. Each Buffer array index is a field path. Constant indices
+use the same negative-index normalization as code generation. A variable index
+can select any element. An update conservatively joins the old and new origins
+at every possible destination. The guarded RAII path retains aliases through
+element replacement, slice backing storage and return.
+
+A vector owns independent snapshots of its records. LLVM emits typed clone
+and drop callbacks only for records with managed fields. A nested vector clone
+uses the same callbacks. Indexed reads clone, replacement clones before dropping
+the old contents, and pop detaches the stored record. Borrowed fields, foreign
+handles without a clone contract, locks and boxes with owned children cannot
+enter this representation.
+
+A Slice field carries its input field path or a local construction site in the
+managed identity analysis. The slice pass checks ordinary and receiver returns
+against these origins. Backwards field demand prevents reuse of a local backing
+slot across an outstanding loan. The same alias edges constrain mutation and
+unlock. The new checks and generated clone/drop code are C++ implementation
+rules outside the scope of the existing Lean proofs.
+
 ## Array logical value identity and shared backing
 
 `Identity.lean` models reaching logical origin sets for bindings. Its

@@ -6,11 +6,12 @@
 
 namespace taipan {
 void Semantic::array_element_type(TypeId element, Span span) const {
+    if (element == model_.types.buffer()) return;
     const auto kind = model_.types.get(element).kind;
     if (!model_.types.is_numeric(element) && element != model_.types.boolean() && element != model_.types.character()
         && kind != TypeKind::Struct && kind != TypeKind::Array)
         throw DiagnosticError(DiagnosticKind::Semantic, "Array elements currently require numbers, bool, char, value structs or nested arrays", span);
-    if (!model_.types.is_copy_value(element))
+    if (!model_.types.is_copy_value(element) || model_.types.contains_slice(element))
         throw DiagnosticError(DiagnosticKind::Semantic, "Array elements containing managed fields are not supported", span);
 }
 
@@ -94,6 +95,11 @@ void Semantic::indexed_assignment(AstStmtId id, AstExprId target) {
         } else if (const auto* index = std::get_if<AstIndexExpr>(&expression.kind)) {
             if (model_.types.get(model_.expressions.at(index->object).type).kind == TypeKind::Slice)
                 throw DiagnosticError(DiagnosticKind::Semantic, "Slice is read-only; its elements cannot be reassigned", expression.span);
+            if (model_.types.is_vec(model_.expressions.at(index->object).type)
+                && model_.types.get(type.type).kind == TypeKind::Struct) {
+                info.root = value;
+                return;
+            }
             if (model_.types.get(model_.expressions.at(index->object).type).kind != TypeKind::Array)
                 throw DiagnosticError(DiagnosticKind::Semantic, "only Array elements can be reassigned; strings are immutable", expression.span);
             project(index->object);
@@ -101,7 +107,13 @@ void Semantic::indexed_assignment(AstStmtId id, AstExprId target) {
         } else throw DiagnosticError(DiagnosticKind::Semantic, "array assignment requires a local or parameter root", expression.span);
     };
     project(target);
-    const auto root = field_place(info.root);
+    auto owner = info.root;
+    while (const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(owner).kind)) {
+        if (!model_.types.is_vec(model_.expressions.at(index->object).type))
+            throw DiagnosticError(DiagnosticKind::Semantic, "Slice is read-only; cannot mutate a nested element", ast_.expr(owner).span);
+        owner = index->object;
+    }
+    const auto root = field_place(owner);
     if (!root) throw DiagnosticError(DiagnosticKind::Semantic, "array assignment requires stable storage", ast_.expr(target).span);
     if (read_guards_.contains(root->root))
         throw DiagnosticError(DiagnosticKind::Semantic, "RwLock read binding is read-only", ast_.expr(target).span);

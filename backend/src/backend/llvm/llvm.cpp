@@ -367,6 +367,11 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 builder.CreateBr(resume);
                 builder.SetInsertPoint(resume);
             } else {
+                if (tir.types.is_buffer_array(id)) {
+                    for (unsigned i = 0; i < *tir.types.get(id).array_length; ++i)
+                        self(self, tir.types.buffer(), builder.CreateExtractValue(value, {i}));
+                    return;
+                }
                 const auto& fields = tir.types.get(id).parameters;
                 for (unsigned i = 0; i < fields.size(); ++i) if (tir.types.is_resource(fields[i]))
                     self(self, fields[i], builder.CreateExtractValue(value, {i + unsigned(tir.types.is_sum(id))}));
@@ -503,6 +508,11 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 output.push_back({value, active, builder.getTrue(), false, id});
                 return;
             }
+            if (tir.types.is_buffer_array(id)) {
+                for (unsigned i = 0; i < *source.array_length; ++i)
+                    leaves(tir.types.buffer(), builder.CreateExtractValue(value, {i}), active, output);
+                return;
+            }
             if (source.kind == TypeKind::Struct) {
                 for (std::size_t i = 0; i < source.parameters.size(); ++i)
                     leaves(source.parameters[i], builder.CreateExtractValue(value, {static_cast<unsigned>(i)}), active, output);
@@ -524,6 +534,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             if (!tir.types.is_resource(id)) return 0;
             const auto& source = tir.types.get(id);
             if (tir.types.is_storage(id) || id == tir.types.string() || source.resource) return 1;
+            if (tir.types.is_buffer_array(id)) return *source.array_length;
             std::size_t count = 0;
             for (const auto field : source.parameters) count += self(self, field);
             return count;
@@ -620,7 +631,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             std::vector<unsigned> indices;
             for (auto field : path) {
                 indices.push_back(field + unsigned(tir.types.is_sum(id)));
-                id = tir.types.get(id).parameters.at(field);
+                id = tir.types.get(id).parameters.at(tir.types.is_buffer_array(id) ? 0 : field);
             }
             return indices;
         };
@@ -756,7 +767,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             const auto type = function.values[arg.value].type;
             for (const auto& [path, candidates] : boxes.moves.at(site.value)) {
                 auto kind = type;
-                for (auto field : path) kind = tir.types.get(kind).parameters.at(field);
+                for (auto field : path) kind = tir.types.get(kind).parameters.at(tir.types.is_buffer_array(kind) ? 0 : field);
                 auto* child = path.empty() ? payload : builder.CreateExtractValue(payload, field_path(type, path));
                 relinquish(kind, child, candidates);
             }
@@ -1049,7 +1060,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     auto* offset = builder.CreateMul(position, builder.CreateExtractValue(source, {2}));
                     auto* storage_type = vector_storage_type(builder, tir.types, value.type, type(value.type));
                     auto* pointer = builder.CreateInBoundsGEP(storage_type, builder.CreateExtractValue(source, {0}), offset);
-                    emitted = load_vector_element(builder, module, tir.types, value.type, type(value.type), pointer, false);
+                    emitted = load_vector_element(builder, module, tir.types, value.type, type, pointer, false);
                 } else if (const auto* integer = std::get_if<TirInteger>(&value.kind)) {
                     if (tir.types.is_float(value.type)) {
                         llvm::APFloat number(value.type == tir.types.f32() ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble());

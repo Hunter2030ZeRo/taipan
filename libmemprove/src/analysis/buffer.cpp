@@ -148,7 +148,8 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     borrowed = call->builtin == BuiltinId::SyncRead;
                 }
                 else if (std::holds_alternative<TirCall>(value.kind)) origin.insert(id.value);
-                else if (std::holds_alternative<TirField>(value.kind) || std::holds_alternative<TirEnumField>(value.kind)) origin.insert(id.value);
+                else if (std::holds_alternative<TirField>(value.kind) || std::holds_alternative<TirEnumField>(value.kind)
+                         || std::holds_alternative<TirArrayIndex>(value.kind)) origin.insert(id.value);
                 else throw DiagnosticError(DiagnosticKind::Internal, "invalid Buffer value producer", value.span);
                 changed |= values[id.value] != origin || readonly[id.value] != borrowed;
                 values[id.value] = std::move(origin);

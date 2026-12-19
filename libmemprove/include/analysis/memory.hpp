@@ -196,6 +196,9 @@ void infer_resource_carriers(const Tir& tir, MemoryPlan& plan, OwnershipReplay r
 void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis);
 void analyze_resources(const Tir& tir, const TirFunction& function, FunctionAnalysis& analysis);
 void analyze_aggregates(const Tir& tir, Analysis& analysis, OwnershipReplay replay = {});
+void check_slice_reuse(const Tir& tir, const TirFunction& function, const managed::Flow& flow,
+                       const std::vector<std::vector<managed::Live>>& after,
+                       const std::vector<std::optional<std::size_t>>& backings);
 void analyze_slices(const Tir& tir, Analysis& analysis, OwnershipReplay replay = {});
 void analyze_array_backings(const Tir& tir, Analysis& analysis, OwnershipReplay replay = {});
 

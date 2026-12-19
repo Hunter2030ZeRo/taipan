@@ -32,8 +32,8 @@ int main() {
         reject("def f() -> Array[i32, 2]:\n    return [1]\n", "length");
         reject("def f() -> Array[i32, 1]:\n    return [True]\n", "expected i32");
         reject("def f() -> Array[str, 1]:\n    return [\"x\"]\n", "Array elements");
-        reject("def f() -> Array[Buffer, 1]:\n    return [Buffer(1)]\n", "Array elements");
-        reject("def f() -> Slice[Buffer]:\n    return [Buffer(1)]\n", "Array elements");
+        (void)analyze_source("def f() -> Array[Buffer, 1]:\n    return [Buffer(1)]\n");
+        reject("def f() -> Slice[Buffer]:\n    return [Buffer(1)]\n", "expected Slice");
         (void)analyze_source("def f() -> None:\n    a: auto = [1, 2]\n    a[0:1]\n");
         reject("def f() -> Array[i32, -1]:\n    return []\n", "length");
         reject("def f() -> Array[i32, 1+1]:\n    return [1]\n", "length");
