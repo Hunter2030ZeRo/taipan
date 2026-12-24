@@ -86,6 +86,10 @@ if(BUILD_TESTING AND TAIPAN_BUILD_COMPILER)
             $<TARGET_FILE:taipanc> $<TARGET_FILE:taipan-tools> ${CMAKE_CURRENT_BINARY_DIR}/hiss/hiss
             ${TAIPAN_INTEROP_CLANG} $<TARGET_FILE:taipan_runtime>
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+        add_test(NAME native_collections_pipeline COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-collections.py
+            $<TARGET_FILE:taipanc> ${TAIPAN_INTEROP_CLANG} $<TARGET_FILE:taipan_runtime>
+            ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${TAIPAN_NATIVE_ELF_LINK})
         add_test(NAME native_loans_pipeline COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/native-loans.py
             $<TARGET_FILE:taipanc> ${TAIPAN_INTEROP_CLANG} $<TARGET_FILE:taipan_runtime>

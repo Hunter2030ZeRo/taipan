@@ -132,6 +132,8 @@ void Semantic::declarations() {
         if (type.kind == TypeKind::Struct || type.kind == TypeKind::Enum || !validated.insert(id).second) return;
         if (types.is_box(id) && !types.is_box_payload(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element or supported owned storage", span);
+        if (type.kind == TypeKind::HashMap && !types.is_map_value(type.parameters.back()))
+            throw DiagnosticError(DiagnosticKind::Semantic, "HashMap values require plain data, a copyable enum or str", span);
         if (types.is_vec(id) || type.kind == TypeKind::Slice) {
             const auto element = type.parameters.front();
             if (!types.is_vector_element(element))

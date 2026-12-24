@@ -16,6 +16,10 @@ int32_t __taipan_io_write_line(const char *text, int64_t bytes);
 int32_t __taipan_io_write_error(const char *text, int64_t bytes);
 int32_t __taipan_io_flush(void);
 
+typedef struct { char *data; int64_t size; } TaipanFileBytes;
+int32_t __taipan_fs_read_bytes(const char *path, int64_t size, TaipanFileBytes *out);
+int32_t __taipan_fs_write_bytes(const char *path, int64_t size, const char *data, int64_t bytes);
+int32_t __taipan_fs_append_bytes(const char *path, int64_t size, const char *data, int64_t bytes);
 int32_t __taipan_fs_read_text(const char *path, int64_t size, char **out);
 int32_t __taipan_fs_write_text(const char *path, int64_t size, const char *text, int64_t bytes);
 int32_t __taipan_fs_append_text(const char *path, int64_t size, const char *text, int64_t bytes);

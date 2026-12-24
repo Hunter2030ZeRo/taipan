@@ -1,0 +1,85 @@
+import std.fs as fs
+
+# Emit a single exported (i32) -> i32 function called inc.
+enum Op:
+    Add(value: i32)
+    Sub(value: i32)
+    Ret
+
+def unsigned_leb(out: Vec[u8], value: i64) -> None:
+    assert(value >= 0)
+    while value >= 128:
+        out.append(u8((value & 127) | 128))
+        value = value >> 7
+    out.append(u8(value))
+
+def signed_leb(out: Vec[u8], value: i32) -> None:
+    while value < -64 or value > 63:
+        out.append(u8((value & 127) | 128))
+        value = value >> 7
+    out.append(u8(value & 127))
+
+def extend(out: Vec[u8], data: Vec[u8]) -> None:
+    for byte in data:
+        out.append(byte)
+
+def lower(code: Vec[Op]) -> Vec[u8]:
+    body: auto = Vec[u8]()
+    body.append(0)  # no locals
+    body.append(32)  # local.get 0
+    body.append(0)
+    done: bool = False
+    for op in code:
+        assert(not done)
+        match op:
+            case Op.Add(n):
+                body.append(65)  # i32.const
+                signed_leb(body, n)
+                body.append(106)  # i32.add
+            case Op.Sub(n):
+                body.append(65)
+                signed_leb(body, n)
+                body.append(107)  # i32.sub
+            case Op.Ret:
+                body.append(11)  # end with the result on the stack
+                done = True
+    assert(done)
+    return body
+
+def emit(code: Vec[Op]) -> Buffer:
+    module: auto = Vec[u8]()
+    magic: Array[u8, 8] = [0, 97, 115, 109, 1, 0, 0, 0]
+    types: Array[u8, 8] = [1, 6, 1, 96, 1, 127, 1, 127]  # (i32) -> i32
+    functions: Array[u8, 4] = [3, 2, 1, 0]  # function 0 uses type 0
+    exports: Array[u8, 9] = [7, 7, 1, 3, 105, 110, 99, 0, 0]  # "inc" = function 0
+    for byte in magic:
+        module.append(byte)
+    for byte in types:
+        module.append(byte)
+    for byte in functions:
+        module.append(byte)
+    for byte in exports:
+        module.append(byte)
+    module.append(10)  # code section
+    body: auto = lower(code)
+    section: auto = Vec[u8]()
+    section.append(1)
+    unsigned_leb(section, len(body))
+    extend(section, body)
+    unsigned_leb(module, len(section))
+    extend(module, section)
+    data: auto = Buffer(len(module))
+    for i in range(len(module)):
+        data.write(i, u32(module[i]))
+    return data
+
+def main() -> None:
+    code: auto = Vec[Op]()
+    code.append(Op.Add(-128))
+    code.append(Op.Sub(-129))
+    code.append(Op.Ret)
+    match fs.write_bytes("inc.wasm", emit(code)):
+        case Result.Ok(_):
+            print("inc.wasm")
+        case Result.Err(error):
+            print(error)

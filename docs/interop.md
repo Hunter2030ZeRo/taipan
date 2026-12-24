@@ -62,8 +62,12 @@ shared across aliases/imports. Native struct field access is not implemented.
 
 A string literal can be passed to an imported `const char*` parameter. It becomes
 static, NUL-terminated bytes; embedded NUL bytes remain and have normal C string
-semantics. This conversion does not expose managed `str` storage. Returning or
-manipulating C strings through Taipan string methods is not implemented.
+semantics. A dynamic `str` argument in an `unsafe:` block is copied into a
+temporary NUL-terminated UTF-8 string. An embedded NUL in a dynamic argument
+causes a runtime error. The compiler frees the temporary immediately after
+the call. Only use this conversion if the callee neither retains the pointer
+nor returns a view into it. Writable `char*` and conversion of returned C
+strings into `str` require explicit handling.
 
 Enum constants and object macros containing an integer literal (optionally
 parenthesized/signed and with an integer suffix) become integer literals, using
@@ -115,3 +119,39 @@ next build. `-L/-l` lookup and linker scripts are not fully tracked, so those bu
 explicitly bypass reuse; they still run through the parallel build worker pool.
 Native object files must be rebuilt by their producer when their own C/C++ sources
 change. Hiss does not yet build arbitrary native source dependencies.
+
+## Writing a backend in Taipan
+
+Both examples lower a small instruction list stored in `Vec[Op]`. Run them
+from a scratch directory with the checkout and its build directory available.
+The commands below assume the shell starts in the repository root.
+
+```sh
+root=$PWD
+cd "$(mktemp -d)"
+"$root/build/compiler/taipanc" "$root/examples/wasm-backend.tp" -o emit-wasm
+./emit-wasm
+wasmtime run --invoke inc inc.wasm 41
+```
+
+[The WebAssembly example](../examples/wasm-backend.tp) encodes a single
+function, signed immediates and section lengths directly in Taipan. The
+module exports `inc` and the call above returns 42.
+
+[The LLVM example](../examples/llvm-backend.tp) uses LLVM C headers and the
+shared LLVM library on Linux x86-64. It creates the function and its basic
+block, lowers each operation with an IR builder and writes a relocatable
+object using a target machine. Use the matching LLVM installation.
+
+```sh
+"$root/build/compiler/taipanc" "$root/examples/llvm-backend.tp" $(llvm-config --link-shared --libs core native) -o emit-native
+./emit-native
+printf '%s\n' 'extern int inc(int);' 'int main(void) { return inc(41) != 42; }' > check.c
+cc check.c inc.o -o check
+./check
+```
+
+The examples supply their own input. Stage 0 still passes its internal C++
+TIR and memory plan to its C++ backend. Reusing those inputs in a Taipan
+backend would require an interface for the verified instructions, layouts
+and cleanup decisions.

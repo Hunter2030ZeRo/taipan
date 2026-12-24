@@ -481,6 +481,10 @@ def main() -> None:
 - 원소는 수, `bool`, `char`, `str`, 관리 자원이 없는 값 구조체와 고정 배열,
   `Buffer`, `Box[T]`, 다른 `Vec`를 지원한다.
   `Vec[Vec[i32]]`의 각 행은 길이가 달라도 된다.
+- `Vec[Op]`에 서로 다른 payload를 가진 enum을 직접 저장할 수 있다. 예를 들어
+  `Op.Add(42)`와 `Op.Ret`을 같은 벡터에 넣고 순회하면서 `match`로 구분한다.
+  문자열과 Buffer 같은 관리 필드는 활성 variant에서만 복제하고 해제한다.
+  외부 자원이나 빌린 슬라이스가 포함된 enum은 벡터 원소로 사용할 수 없다.
 - `Vec[Packet]`처럼 구조체에 `str`, `Buffer`, `Array[Buffer, N]`, `Vec`, 순수 데이터를 담은 `Box`와 이를 포함하는 구조체를 넣을 수 있다. 삽입·교체·인덱스 읽기·순회에서는 관리 필드를 독립적으로 복제하고, `pop()`은 해당 원소의 소유권을 넘긴다. `rows[i].bytes.write(0, 7)`은 변경한 원소를 다시 저장한다. 잠금과 관리 자원을 담은 `Box`는 원소에 넣을 수 없다.
 - `@resource` 자체나 이를 포함한 구조체를 저장할 때는 외부 핸들마다 소유권을 이전한다.
   삽입과 교체는 원본과 그 별칭의 마지막 사용이어야 한다. 같은 핸들을 두 필드에 넘기거나,
@@ -543,6 +547,33 @@ def main() -> None:
   다음 뷰 생성 이후에도 필요하면 진단한다.
 
 <a id="errors"></a>
+
+### 해시 맵과 집합
+
+**구현** · `std.collections`의 `HashMap[K, V]`와 `Set[K]`은 빈 상태로 생성한다.
+
+```taipan
+from std.collections import HashMap, Set
+
+def main() -> None:
+    symbols: auto = HashMap[str, i32]()
+    seen: auto = Set[str]()
+    symbols["entry"] = 42
+    seen.add("entry")
+    value: auto = symbols.get("entry")
+    if value is not None:
+        print(value)
+    print(seen.contains("entry"))
+```
+
+- 키는 정수, `bool`, `char`, `str`을 지원한다. 문자열 키는 NUL도 포함해 바이트 전체를 비교한다.
+  값은 수, 논리값, 문자, 순수 데이터 구조체와 배열, 복사 가능한 enum, `str`을 지원한다.
+- 두 컬렉션 모두 `len`, `contains(key)`, `remove(key)`를 제공한다. 삭제하면 `True`,
+  키가 없으면 `False`를 반환한다. 집합에 같은 키를 다시 추가해도 크기는 변하지 않는다.
+- `m[key] = value`는 삽입하거나 교체한다. `m.get(key)`는 `Optional[V]`를 반환하고
+  `m[key]`는 키가 없으면 실행 중 오류로 종료한다. 읽은 문자열은 교체·삭제 후에도 유효하다.
+- 컬렉션의 별칭은 같은 저장소를 읽는다. 이후에도 읽는 별칭과 충돌하는 변경은 컴파일 오류다.
+  현재 컬렉션의 직접 순회는 지원하지 않는다.
 
 ## 4.0.5 오류와 예외 처리
 
@@ -1085,6 +1116,8 @@ def show(folder: str, name: str) -> Result[None, i32]:
 | `io.write_error(text)`, `io.flush()` | `None` | 각각 표준 오류에 그대로 쓰거나 표준 출력의 버퍼를 비운다. |
 | `fs.current_dir()`, `fs.read_text(path)` | `str` | 현재 작업 디렉터리 또는 파일 전체를 읽는다. |
 | `fs.write_text(path, text)`, `fs.append_text(path, text)` | `None` | 파일을 덮어쓰거나 끝에 덧붙인다. 파일이 없으면 생성한다. |
+| `fs.read_bytes(path)` | `Buffer` | UTF-8 검사 없이 모든 바이트를 읽는다. 빈 파일은 길이가 0이다. |
+| `fs.write_bytes(path, data)`, `fs.append_bytes(path, data)` | `None` | `Buffer` 전체를 덮어쓰거나 끝에 덧붙인다. |
 | `fs.file_size(path)` | `i64` | 바이트 단위 크기를 얻는다. |
 | `fs.make_dir(path)`, `fs.remove_dir(path)` | `None` | 디렉터리 한 단계만 생성하거나 빈 디렉터리를 삭제한다. |
 | `fs.rename(src, dst)`, `fs.remove_file(path)` | `None` | POSIX 규칙에 따라 경로를 변경하거나 파일을 삭제한다. |
@@ -1421,6 +1454,13 @@ C의 `char`는 Taipan의 32비트 `char`와 다르다. 헤더에서 정수 리�
 C++은 오버로드되지 않은 자유 함수와 네임스페이스를 우선 지원한다. 이름 장식과
 C++ 호출 규약은 Clang이 처리한다. 생성된 브리지의 예외 경계는 4.0.5절을 따른다.
 구조체 값 ABI, C++ 생성자·멤버·템플릿·STL 값과 함수 포인터는 미지원이다.
+가져온 `const char*` 매개변수에는 `unsafe:` 안에서 동적 `str`을 전달할 수 있다.
+컴파일러가 UTF-8 데이터 뒤에 NUL을 붙인 임시 복사본을 만들고 호출 직후 해제한다.
+동적 문자열에 NUL이 들어 있으면 호출 전에 실행 중 오류로 종료한다. 직접 전달한
+문자열 리터럴은 기존처럼 정적 저장소를 쓰며 C에서는 첫 NUL까지만 보인다.
+포인터를 보관하거나 인자 내부를 가리키는 주소를 돌려주는 함수에는 임시 변환을 사용하지 않는다.
+쓰기 가능한 `char*`에는 이 변환을 제공하지 않는다.
+
 자세한 헤더·링커 사용법은 [interop.md](interop.md)에 있다.
 
 ## 외부 자원 계약

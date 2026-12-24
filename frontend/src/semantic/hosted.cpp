@@ -39,7 +39,8 @@ std::optional<BuiltinId> find_hosted_builtin(std::string_view symbol) {
     return {};
 }
 
-TypeId HostedFunction::input_type(const TypeStore& types) const {
+TypeId HostedFunction::input_type(const TypeStore& types, std::size_t index) const {
+    if (index == 1 && (builtin == BuiltinId::FsWriteBytes || builtin == BuiltinId::FsAppendBytes)) return types.buffer();
     switch (input) {
     case HostedInput::Text: return types.string();
     case HostedInput::Integer: return types.i64();
@@ -51,6 +52,7 @@ TypeId HostedFunction::input_type(const TypeStore& types) const {
 
 TypeId HostedFunction::value_type(const TypeStore& types) const {
     switch (result) {
+    case HostedResult::ResultBuffer: return types.buffer();
     case HostedResult::Void: return types.void_type();
     case HostedResult::Bool: return types.boolean();
     case HostedResult::I64: case HostedResult::ResultSize: return types.i64();
@@ -63,7 +65,8 @@ TypeId HostedFunction::value_type(const TypeStore& types) const {
 
 TypeId Semantic::hosted_type(const HostedFunction& fn, Span span) {
     if (!fn.checked_result()) return fn.value_type(model_.types);
-    const auto payload = fn.result == HostedResult::ResultText ? "str" :
+    const auto payload = fn.result == HostedResult::ResultBuffer ? "Buffer" :
+                         fn.result == HostedResult::ResultText ? "str" :
                          fn.result == HostedResult::ResultSize ? "i64" : "None";
     const auto type = resolve_type({"Result", span, {{payload, span}, {"i32", span}}});
     if (!is_result(type))
@@ -82,6 +85,9 @@ std::vector<TypeId> Semantic::hosted_arguments(const HostedFunction& fn, const A
         if (fn.builtin == BuiltinId::TimeSleepMs) {
             expression(arg, model_.types.i64());
             parameters.push_back(model_.types.i64());
+        } else if (fn.input_type(model_.types, parameters.size()) == model_.types.buffer()) {
+            expression(arg, model_.types.buffer());
+            parameters.push_back(model_.types.buffer());
         } else if (fn.input == HostedInput::Text) {
             const auto known = known_type(arg).value_or(literal_context(arg));
             if (known != model_.types.string() && known != model_.types.string_literal()) fail("expected str");

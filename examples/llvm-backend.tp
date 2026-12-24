@@ -1,0 +1,63 @@
+import c "llvm-c/Target.h" as target
+import c "llvm-c/TargetMachine.h" as tm
+import c "llvm-c/Core.h" as llvm
+
+import core.ptr as ptr
+from std.collections import HashMap
+
+enum Op:
+    Add(value: u64)
+    Sub(value: u64)
+    Ret
+
+# Linux x86-64. A single basic block ends in exactly one Ret.
+def emit(name: str, code: Vec[Op]) -> None:
+    unsafe:
+        assert(len(code) > 0)
+        ctx: auto = llvm.LLVMContextCreate()
+        mod: auto = llvm.LLVMModuleCreateWithNameInContext("demo", ctx)
+        ty: auto = llvm.LLVMInt32TypeInContext(ctx)
+        fn_type: auto = llvm.LLVMFunctionType(ty, &ty, 1, 0)
+        fn: auto = llvm.LLVMAddFunction(mod, name, fn_type)
+        entry: auto = llvm.LLVMAppendBasicBlockInContext(ctx, fn, "entry")
+        builder: auto = llvm.LLVMCreateBuilderInContext(ctx)
+        llvm.LLVMPositionBuilderAtEnd(builder, entry)
+        arg: auto = llvm.LLVMGetParam(fn, 0)
+        result: auto = arg
+        terminated: bool = False
+        for op in code:
+            assert(not terminated)
+            match op:
+                case Op.Add(value):
+                    result = llvm.LLVMBuildAdd(builder, result, llvm.LLVMConstInt(ty, value, 0), "sum")
+                case Op.Sub(value):
+                    result = llvm.LLVMBuildSub(builder, result, llvm.LLVMConstInt(ty, value, 0), "diff")
+                case Op.Ret:
+                    llvm.LLVMBuildRet(builder, result)
+                    terminated = True
+        assert(terminated)
+        assert(target.LLVMInitializeNativeTarget() == 0)
+        assert(target.LLVMInitializeNativeAsmPrinter() == 0)
+        arch: auto = tm.LLVMGetTargetFromName("x86-64")
+        assert(not ptr.is_null(arch))
+        machine: auto = tm.LLVMCreateTargetMachine(arch, "x86_64-unknown-linux-gnu", "generic", "", tm.LLVMCodeGenLevelDefault, tm.LLVMRelocPIC, tm.LLVMCodeModelDefault)
+        assert(not ptr.is_null(machine))
+        error: auto = ptr.null[i8]()
+        status: auto = tm.LLVMTargetMachineEmitToFile(machine, mod, name + ".o", tm.LLVMObjectFile, &error)
+        if status != 0:
+            if not ptr.is_null(error):
+                llvm.LLVMDisposeMessage(error)
+        tm.LLVMDisposeTargetMachine(machine)
+        llvm.LLVMDisposeBuilder(builder)
+        llvm.LLVMDisposeModule(mod)
+        llvm.LLVMContextDispose(ctx)
+        assert(status == 0)
+
+def main() -> None:
+    symbols: auto = HashMap[i32, str]()
+    symbols[0] = "in" + "c"
+    code: auto = Vec[Op]()
+    code.append(Op.Add(3))
+    code.append(Op.Sub(2))
+    code.append(Op.Ret)
+    emit(symbols[0], code)

@@ -3,6 +3,7 @@
 #include "taipan/semantic/comptime.hpp"
 #include "alloc.hpp"
 #include "sync.hpp"
+#include "collections.hpp"
 #include "taipan/support/diagnostic.hpp"
 #include <functional>
 
@@ -19,6 +20,11 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
         return {value.kind == TypeKind::Mutex ? sync::mutex.symbol : sync::rwlock.symbol, span,
                 {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Box) return {alloc::box.symbol, span, {type_argument(value.parameters.front(), span)}};
+    if (model_.types.is_collection(type)) {
+        AstNamedType result{value.kind == TypeKind::HashMap ? collections::map.symbol : collections::set.symbol, span};
+        for (auto field : value.parameters) result.arguments.push_back(type_argument(field, span));
+        return result;
+    }
     if (value.kind == TypeKind::Vec) return {"Vec", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Slice) return {"Slice", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Array) return {"Array", span, {type_argument(value.parameters.front(), span)}, 0, value.array_length};
@@ -131,7 +137,7 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     if (applied && layout_query(callee_id)) return;
     if (applied && name && !locals_.contains(name->name)
         && (name->name == "Vec" || name->name == alloc::box.symbol
-            || sync::is_lock(name->name) || name->name == alloc::allocate.symbol || name->name == "core.ptr::null")) return;
+            || collections::is_collection(name->name) || sync::is_lock(name->name) || name->name == alloc::allocate.symbol || name->name == "core.ptr::null")) return;
     if (!function && applied) { specialize(callee_id); return; }
     const AstEnum* enumeration = nullptr;
     std::vector<AstField> fields;

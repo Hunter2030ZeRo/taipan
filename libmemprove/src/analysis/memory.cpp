@@ -37,6 +37,10 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         if ((type.kind == TypeKind::Vec || type.kind == TypeKind::Slice) &&
             (type.parameters.size() != 1 || !tir.types.is_vector_element(type.parameters.front())))
             throw DiagnosticError(DiagnosticKind::Internal, "unsupported TIR sequence element", {});
+        if (tir.types.is_collection(id) && (type.parameters.size() != (type.kind == TypeKind::Set ? 1u : 2u)
+            || !tir.types.is_hash_key(type.parameters.front())
+            || (type.kind == TypeKind::HashMap && !tir.types.is_map_value(type.parameters.back()))))
+            throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR collection type", {});
         if (tir.types.is_lock(id) && (type.parameters.size() != 1 || !tir.types.is_lock_payload(type.parameters.front())))
             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR lock payload", {});
         if (type.kind == TypeKind::Box && (type.parameters.size() != 1 || !tir.types.is_box_payload(type.parameters.front())))
@@ -448,6 +452,12 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                                 throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR memory operands", value.span);
                             break;
                         }
+                        case BuiltinId::CString:
+                            if (call->arguments.size() != 1 || use(call->arguments.front(), value.span).type != tir.types.string()
+                                || tir.types.get(value.type).kind != TypeKind::Pointer)
+                                throw DiagnosticError(DiagnosticKind::Internal, "invalid temporary C string", value.span);
+                            analysis.effects.may_allocate = true;
+                            break;
                         case BuiltinId::TaskYield:
                         case BuiltinId::TaskWaitReadable:
                         case BuiltinId::TaskWaitWritable:
@@ -458,6 +468,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::Print:
                         case BuiltinId::SyncCreate:
                         case BuiltinId::BoxCreate:
+                        case BuiltinId::CollectionCreate:
+                        case BuiltinId::MapWrite:
+                        case BuiltinId::SetAdd:
                         case BuiltinId::VecCreate:
                         case BuiltinId::VecAppend:
                         case BuiltinId::BufferCreate:
@@ -494,6 +507,10 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                                 analysis.effects.may_allocate |= source == tir.types.string() || source == tir.types.string_literal();
                             }
                             break;
+                        case BuiltinId::MapGet:
+                        case BuiltinId::MapRead:
+                            analysis.effects.may_allocate |= tir.types.is_resource(value.type);
+                            break;
                         case BuiltinId::VecRead:
                         case BuiltinId::VecWrite:
                         case BuiltinId::VecPop: {
@@ -502,6 +519,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             element_effects(element, call->builtin);
                             break;
                         }
+                        case BuiltinId::CollectionLength:
+                        case BuiltinId::CollectionContains:
+                        case BuiltinId::CollectionRemove:
                         case BuiltinId::VecLength:
                         case BuiltinId::SyncRead:
                         case BuiltinId::SyncWrite:
@@ -552,8 +572,8 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             if (const auto* fn = hosted_function(call->builtin)) {
                                 if (call->arguments.size() != fn->arity)
                                     throw DiagnosticError(DiagnosticKind::Internal, "invalid standard call arity", value.span);
-                                for (const auto arg : call->arguments)
-                                    if (function.values.at(arg.value).type != fn->input_type(tir.types))
+                                for (std::size_t i = 0; i < call->arguments.size(); ++i)
+                                    if (function.values.at(call->arguments[i].value).type != fn->input_type(tir.types, i))
                                         throw DiagnosticError(DiagnosticKind::Internal, "invalid standard call operand", value.span);
                                 const auto payload = fn->value_type(tir.types);
                                 if (fn->checked_result()) {

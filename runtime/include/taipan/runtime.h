@@ -62,6 +62,15 @@ void __taipan_check_shift(int64_t count, uint32_t width, uint64_t source_offset)
 enum TaipanVecKind { TAIPAN_VEC_PLAIN, TAIPAN_VEC_TEXT, TAIPAN_VEC_NESTED, TAIPAN_VEC_BYTES, TAIPAN_VEC_RECORD };
 typedef void (*TaipanVecClone)(void *destination, const void *source);
 typedef void (*TaipanVecDrop)(void *element);
+char *__taipan_c_string(const char *data, int64_t bytes);
+void *__taipan_collection_create(uint64_t width, int32_t text);
+void __taipan_collection_free(void *handle);
+int64_t __taipan_collection_length(const void *handle);
+void *__taipan_collection_insert(void *handle, const void *key, uint64_t size);
+void *__taipan_collection_find(void *handle, const void *key, uint64_t size);
+void *__taipan_collection_require(void *handle, const void *key, uint64_t size);
+int32_t __taipan_collection_remove(void *handle, const void *key, uint64_t size);
+
 void *__taipan_vec_create_record(uint64_t stride, TaipanVecClone clone, TaipanVecDrop drop);
 void *__taipan_vec_create(uint64_t stride, int32_t kind);
 void *__taipan_vec_clone(const void *handle);

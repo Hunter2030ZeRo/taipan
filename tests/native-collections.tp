@@ -1,0 +1,116 @@
+from std.collections import HashMap, Set
+import std.fs as fs
+
+enum Op:
+    Add(a: i32, b: i32)
+    Ret
+    Label(name: str)
+    Bytes(data: Buffer)
+
+def put(table: HashMap[str, i32]) -> None:
+    table["answer"] = 42
+
+def tables() -> None:
+    m: auto = HashMap[str, i32]()
+    s: auto = Set[str]()
+    put(m)
+    for i in range(512):
+        key: auto = str(i)
+        m[key] = i32(i)
+        s.add(key)
+        s.add(key)
+    assert(len(m) == 513)
+    assert(len(s) == 512)
+    for i in range(512):
+        key: auto = str(i)
+        assert(m[key] == i32(i))
+        assert(s.contains(key))
+        assert(s.remove(key))
+        assert(not s.remove(key))
+        assert(m.remove(key))
+    assert(len(s) == 0)
+    assert(len(m) == 1)
+    assert(m.get("missing") is None)
+    assert(m.contains("answer"))
+    value: auto = m.get("answer")
+    assert(value is not None)
+    if value is not None:
+        assert(value == 42)
+    m[""] = 9
+    m["\0"] = 10
+    m["한글"] = 11
+    assert(m[""] + m["\0"] + m["한글"] == 30)
+
+def strings() -> None:
+    names: auto = HashMap[i32, str]()
+    names[-1] = "item" + str(1)
+    old: auto = names[-1]
+    saved: auto = names.get(-1)
+    names[-1] = "new"
+    assert(names[-1] == "new")
+    assert(names.remove(-1))
+    assert(old == "item1")
+    if saved is not None:
+        assert(saved == old)
+    assert(names.get(-1) is None)
+    flags: auto = Set[bool]()
+    flags.add(False)
+    assert(not flags.contains(True))
+    assert(flags.contains(False))
+
+def instructions() -> None:
+    code: auto = Vec[Op]()
+    code.append(Op.Add(20, 22))
+    code.append(Op.Label("L" + str(1)))
+    code.append(Op.Bytes(Buffer(5)))
+    code.append(Op.Ret)
+    total: i32 = 0
+    for op in code:
+        match op:
+            case Op.Add(x, y):
+                total = total + x + y
+            case Op.Label(text):
+                assert(text == "L1")
+            case Op.Bytes(data):
+                assert(len(data) == 5)
+            case Op.Ret:
+                assert(total == 42)
+    code[1] = Op.Ret
+    code[3] = Op.Label("end")
+    match code.pop():
+        case Op.Label(text):
+            assert(text == "end")
+        case _:
+            assert(False)
+
+def binary(path: str) -> Result[Buffer, i32]:
+    data: auto = Buffer(4097)
+    data.write(0, 255)
+    data.write(4096, 128)
+    try fs.write_bytes(path, data)
+    try fs.append_bytes(path, data)
+    return fs.read_bytes(path)
+
+def main() -> None:
+    tables()
+    strings()
+    instructions()
+    match binary("data.bin"):
+        case Result.Ok(data):
+            assert(data.length() == 8194)
+            assert(data.read(0) == 255)
+            assert(data.read(1) == 0)
+            assert(data.read(4096) == 128)
+            assert(data.read(4097) == 255)
+        case Result.Err(_):
+            assert(False)
+    match fs.read_bytes("empty.bin"):
+        case Result.Ok(data):
+            assert(len(data) == 0)
+        case Result.Err(_):
+            assert(False)
+    match fs.read_bytes("missing.bin"):
+        case Result.Ok(_):
+            assert(False)
+        case Result.Err(error):
+            assert(error != 0)

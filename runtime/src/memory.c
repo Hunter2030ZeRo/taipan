@@ -9,6 +9,16 @@ static void buffer_error(const char *message) {
     _Exit(1);
 }
 
+char *__taipan_c_string(const char *data, int64_t bytes) {
+    if (bytes < 0 || (uint64_t)bytes >= SIZE_MAX || (bytes && memchr(data, 0, (size_t)bytes)))
+        buffer_error("Taipan runtime error: invalid C string (embedded NUL or invalid length)\n");
+    char *copy = malloc((size_t)bytes + 1);
+    if (!copy) buffer_error("Taipan runtime error: C string allocation failed\n");
+    if (bytes) memcpy(copy, data, (size_t)bytes);
+    copy[bytes] = 0;
+    return copy;
+}
+
 void *__taipan_buffer_alloc(int64_t size) {
     if (size < 0 || (uint64_t)size > SIZE_MAX)
         buffer_error("Taipan runtime error: invalid Buffer size\n");

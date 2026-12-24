@@ -46,6 +46,8 @@ enum class TypeKind {
   Task,
   Proto,
   Void,
+  HashMap,
+  Set,
 
   // 이후 추가
   // Generic,
@@ -195,11 +197,26 @@ public:
     return add(value);
   }
   bool is_float(TypeId id) const { return id == f32_ || id == f64_; }
+  bool is_collection(TypeId id) const { return get(id).kind == TypeKind::HashMap || get(id).kind == TypeKind::Set; }
+  bool is_hash_key(TypeId id) const { return is_integer(id) || id == boolean() || id == character() || id == string_; }
+  bool is_map_value(TypeId id) const {
+    return id == string_ || is_plain_data(id) || (get(id).kind == TypeKind::Enum && is_copy_value(id) && !contains_slice(id));
+  }
+  TypeId collection_type(TypeId key, std::optional<TypeId> element) {
+    Type value{element ? TypeKind::HashMap : TypeKind::Set, {key}, {}, std::string(element ? "HashMap[" : "Set[") + std::string(name(key))};
+    if (element) {
+      value.parameters.push_back(*element);
+      value.nominal_name += ", " + std::string(name(*element));
+    }
+    value.nominal_name += "]";
+    for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
+    return add(value);
+  }
   bool is_vec(TypeId id) const { return get(id).kind == TypeKind::Vec; }
   bool is_box(TypeId id) const { return get(id).kind == TypeKind::Box; }
   bool is_lock(TypeId id) const { return get(id).kind == TypeKind::Mutex || get(id).kind == TypeKind::RwLock; }
   bool is_owned_storage(TypeId id) const { return id == buffer_ || is_vec(id) || is_box(id); }
-  bool is_storage(TypeId id) const { return is_owned_storage(id) || is_lock(id); }
+  bool is_storage(TypeId id) const { return is_owned_storage(id) || is_lock(id) || is_collection(id); }
   bool owns_children(TypeId id) const {
     return is_box(id) && is_resource(get(id).parameters.front());
   }
@@ -264,6 +281,12 @@ public:
     if (is_vec(id)) return true;
     if (id == string_ || id == buffer_) return true;
     if (is_box(id)) return !owns_children(id);
+    if (is_sum(id)) {
+      if (contains_slice(id) || has_native(id)) return false;
+      for (auto field : t.parameters)
+        if (restricted_vector(field) || (field != none_ && !is_vector_element(field))) return false;
+      return true;
+    }
     if (t.kind != TypeKind::Struct) return is_plain_data(id);
     if (t.resource) return true;
     for (auto field : t.parameters) {
@@ -386,6 +409,8 @@ public:
     case TypeKind::Opaque:
     case TypeKind::Array:
     case TypeKind::Slice:
+    case TypeKind::HashMap:
+    case TypeKind::Set:
     case TypeKind::Vec:
     case TypeKind::Box:
     case TypeKind::Mutex:

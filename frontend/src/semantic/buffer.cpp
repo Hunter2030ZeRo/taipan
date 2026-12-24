@@ -84,7 +84,8 @@ void Semantic::buffer_access() {
                     expression(assign->target);
                     expression(assign->value);
                     const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(assign->target).kind);
-                    if (index && model_.types.is_vec(model_.expressions.at(index->object).type))
+                    if (index && (model_.types.is_vec(model_.expressions.at(index->object).type)
+                                  || model_.types.is_collection(model_.expressions.at(index->object).type)))
                         mark_write(function, vector_root(index->object), assign->target);
                 }
                 else if (const auto* stmt = std::get_if<AstExprStmt>(&kind)) expression(stmt->value);

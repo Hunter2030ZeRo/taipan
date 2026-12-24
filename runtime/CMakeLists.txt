@@ -19,6 +19,7 @@ add_library(taipan_runtime STATIC
     src/memory.c
     src/alloc.c
     src/vector.c
+    src/collections.c
     src/test.c
     src/strings.c
     src/format_float.c

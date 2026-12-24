@@ -6,6 +6,7 @@
 #include "concurrent.hpp"
 #include "time.hpp"
 #include "sync.hpp"
+#include "collections.hpp"
 #include "math.hpp"
 #include "mem.hpp"
 #include "statistics.hpp"
@@ -232,6 +233,7 @@ struct Composer {
         if (item.module == bits::module) exports = bits::exports;
         if (item.module == concurrent::module) exports = concurrent::exports;
         if (item.module == sync::module) exports = sync::exports;
+        if (item.module == collections::module) exports = collections::exports;
         if (item.module == "std.timer")
             throw DiagnosticError(DiagnosticKind::Semantic, "use std.time instead of std.timer", item.span);
         if (item.module == mem::module) exports = mem::exports;

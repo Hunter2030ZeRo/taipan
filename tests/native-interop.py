@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix="foreign space ", dir=work) as temporary
         "escape": ('import c "values.h" as c\ndef f() -> i32*:\n    value: i32 = 1\n    unsafe:\n        return c.identity(&value)\n', "function-local storage"),
         "indirect": ('import c "values.h" as c\ndef f(p: i32**) -> None:\n    value: i32 = 1\n    unsafe:\n        c.remember(p, &value)\n', "indirect store or pointer call"),
         "opaque": ('import c "values.h" as c\ndef main() -> None:\n    unsafe:\n        handle: auto = c.create()\n        value: auto = *handle\n', "cannot be dereferenced"),
-        "managed_string": ('import c "stdio.h" as c\ndef main() -> None:\n    text: str = "hello"\n    unsafe:\n        c.puts(text)\n', "got str"),
+        "writable_string": ('import c "string.h" as c\ndef main() -> None:\n    text: str = "hello"\n    unsafe:\n        c.strcpy(text, "a")\n', "got str"),
         "no_alloc": ('@extern("C")\ndef f() -> None\n@no_alloc\ndef main() -> None:\n    unsafe:\n        f()\n', "may allocate"),
         "missing": ('import c "does-not-exist.h" as c\n', "cannot import"),
     }
@@ -73,6 +73,11 @@ with tempfile.TemporaryDirectory(prefix="foreign space ", dir=work) as temporary
         path = directory / (name + ".tp")
         path.write_text(content)
         run(compiler, "--check", path, success=False, text=message)
+
+    nul = directory / "nul.tp"
+    nul.write_text('import c "stdio.h" as c\ndef main() -> None:\n    text: str = "a\\0b"\n    unsafe:\n        c.puts(text)\n')
+    run(compiler, nul, "-o", output)
+    run(output, success=False, text="embedded NUL")
 
     throws = directory / "throws.tp"
     throws.write_text('import cpp "values.hpp" as cpp\ndef main() -> None:\n    unsafe:\n        cpp.native.throws()\n')

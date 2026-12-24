@@ -34,7 +34,23 @@ int32_t __taipan_fs_read_text(const char *path, int64_t size, char **out) {
     return status;
 }
 
-static int save_text(const char *path, int64_t size, const char *text, int64_t bytes, const char *mode) {
+int32_t __taipan_fs_read_bytes(const char *path, int64_t size, TaipanFileBytes *out) {
+    *out = (TaipanFileBytes){0};
+    char name[PATH_MAX];
+    int status = native_path(path, size, name);
+    if (status) return status;
+    FILE *file = fopen(name, "rb");
+    if (!file) return errno;
+    status = read_bytes(file, &out->data, &out->size);
+    if (fclose(file) && !status) {
+        status = errno ? errno : EIO;
+        free(out->data);
+        *out = (TaipanFileBytes){0};
+    }
+    return status;
+}
+
+static int save_bytes(const char *path, int64_t size, const char *text, int64_t bytes, const char *mode) {
     char name[PATH_MAX];
     int status = native_path(path, size, name);
     if (status) return status;
@@ -47,11 +63,19 @@ static int save_text(const char *path, int64_t size, const char *text, int64_t b
 }
 
 int32_t __taipan_fs_write_text(const char *path, int64_t size, const char *text, int64_t bytes) {
-    return save_text(path, size, text, bytes, "wb");
+    return save_bytes(path, size, text, bytes, "wb");
 }
 
 int32_t __taipan_fs_append_text(const char *path, int64_t size, const char *text, int64_t bytes) {
-    return save_text(path, size, text, bytes, "ab");
+    return save_bytes(path, size, text, bytes, "ab");
+}
+
+int32_t __taipan_fs_write_bytes(const char *path, int64_t size, const char *data, int64_t bytes) {
+    return save_bytes(path, size, data, bytes, "wb");
+}
+
+int32_t __taipan_fs_append_bytes(const char *path, int64_t size, const char *data, int64_t bytes) {
+    return save_bytes(path, size, data, bytes, "ab");
 }
 
 int32_t __taipan_fs_current_dir(char **out) {

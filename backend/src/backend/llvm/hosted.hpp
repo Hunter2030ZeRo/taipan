@@ -38,6 +38,7 @@ llvm::Value* lower_hosted(llvm::IRBuilder<>& builder, llvm::Module& module, cons
     if (fn.call == HostedCall::Offset) args.push_back(builder.getInt64(span.start));
 
     auto* output_type = fn.result == HostedResult::ResultText ? static_cast<llvm::Type*>(builder.getPtrTy())
+                      : fn.result == HostedResult::ResultBuffer ? result_type->getStructElementType(1)
                       : fn.result == HostedResult::ResultSize ? builder.getInt64Ty() : nullptr;
     llvm::AllocaInst* output = nullptr;
     if (output_type) {

@@ -176,6 +176,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         case TypeKind::Mutex:
         case TypeKind::RwLock:
         case TypeKind::Box:
+        case TypeKind::HashMap:
+        case TypeKind::Set:
         case TypeKind::Vec: return builder.getPtrTy();
         case TypeKind::Buffer: return buffer_type;
         case TypeKind::Pointer:
@@ -489,11 +491,15 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             TypeId source_type;
             std::size_t leaf_count;
         };
-        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; std::optional<TypeId> box{}; std::optional<TypeId> lock{}; };
+        struct ResourceLeaf { llvm::Value* data; llvm::Value* active; llvm::Value* heap; bool string; std::optional<TypeId> native{}; bool vec{}; std::optional<TypeId> box{}; std::optional<TypeId> lock{}; bool collection{}; };
         // Guards describe the active variant; inactive fields are initialized to zero.
         std::function<void(TypeId, llvm::Value*, llvm::Value*, std::vector<ResourceLeaf>&)> leaves;
         leaves = [&](TypeId id, llvm::Value* value, llvm::Value* active, std::vector<ResourceLeaf>& output) {
             if (!tir.types.is_resource(id)) return;
+            if (tir.types.is_collection(id)) {
+                output.push_back({value, active, builder.getTrue(), false, {}, false, {}, {}, true});
+                return;
+            }
             if (tir.types.is_vec(id) || tir.types.is_box(id) || tir.types.is_lock(id)) {
                 output.push_back({value, active, builder.getTrue(), false, {}, tir.types.is_vec(id), tir.types.is_box(id) ? std::optional{id} : std::nullopt, tir.types.is_lock(id) ? std::optional{id} : std::nullopt});
                 return;
@@ -539,25 +545,22 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
             for (const auto field : source.parameters) count += self(self, field);
             return count;
         };
-        auto add_slot = [&](TypeId id, llvm::Value* storage = nullptr) {
+        auto add_slot = [&](TypeId id, llvm::Value* storage = nullptr, llvm::Value* initial = nullptr) {
             const auto index = buffer_slots.size();
             BufferSlot slot{storage ? storage : builder.CreateAlloca(type(id), nullptr, "resource.handle"),
                             builder.CreateAlloca(builder.getInt1Ty(), nullptr, "resource.active"), type(id), id,
                             memory.buffer_lifetime ? leaf_count(leaf_count, id) : 0};
-            builder.CreateStore(llvm::Constant::getNullValue(slot.type), slot.value);
-            builder.CreateStore(builder.getFalse(), slot.active);
+            // Initialize once. ASan can hoist parameter spills before a
+            // preceding zero store when instrumenting unoptimized LLVM IR.
+            builder.CreateStore(initial ? initial : llvm::Constant::getNullValue(slot.type), slot.value);
+            builder.CreateStore(builder.getInt1(initial != nullptr), slot.active);
             buffer_slots.push_back(slot);
             return index;
         };
         for (std::size_t j = 0; j < function.places.size(); ++j)
             if (tir.types.is_resource(function.places[j].type)) {
-                place_slots[j] = add_slot(function.places[j].type);
-                if (parameters[j]) {
-                    const auto& slot = buffer_slots[*place_slots[j]];
-                    builder.CreateStore(parameters[j], slot.value);
-                    builder.CreateStore(builder.getTrue(), slot.active);
-                    leaves(slot.source_type, parameters[j], builder.getTrue(), borrowed_inputs);
-                }
+                place_slots[j] = add_slot(function.places[j].type, nullptr, parameters[j]);
+                if (parameters[j]) leaves(function.places[j].type, parameters[j], builder.getTrue(), borrowed_inputs);
             }
         for (std::size_t j = 0; j < function.values.size(); ++j)
             if (tir.types.is_resource(function.values[j].type)) value_slots[j] = add_slot(function.values[j].type);
@@ -617,6 +620,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 }
                 const auto runtime = module.getOrInsertFunction(leaf.lock ? "__taipan_sync_free" :
                     leaf.box ? "__taipan_alloc_free" :
+                    leaf.collection ? "__taipan_collection_free" :
                     leaf.vec ? "__taipan_vec_free" :
                     leaf.string ? "__taipan_str_free" : "__taipan_buffer_free",
                     llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
@@ -773,7 +777,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         && !leaf.string && !leaf.lock && !leaf.native)
                     release = conjunction(release, builder.CreateIsNotNull(leaf.data));
                 auto retain = [&](const ResourceLeaf& other) {
-                    if (leaf.native != other.native || leaf.vec != other.vec || leaf.box != other.box || leaf.lock != other.lock) return;
+                    if (leaf.native != other.native || leaf.vec != other.vec || leaf.collection != other.collection || leaf.box != other.box || leaf.lock != other.lock) return;
                     auto* same = leaf.native ? same_native(*leaf.native, leaf.data, other.data)
                                              : builder.CreateICmpEQ(leaf.data, other.data);
                     release = taipan::release::exclude_alias(release, other.active, same, conjunction, negation);
@@ -1274,6 +1278,8 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                     default: throw DiagnosticError(DiagnosticKind::Internal, "unknown binary operation", value.span);
                     }
                 } else if (const auto* builtin = std::get_if<TirBuiltinCall>(&value.kind)) {
+                    if (cross && builtin->builtin == BuiltinId::CollectionCreate)
+                        require_cross_runtime("__taipan_collection_create", value.span);
                     if (cross && builtin->builtin == BuiltinId::VecCreate)
                         require_cross_runtime("__taipan_vec_create", value.span);
                     if ((builtin->builtin == BuiltinId::VecAppend || builtin->builtin == BuiltinId::VecWrite)
@@ -1652,13 +1658,19 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         llvm::IRBuilder<> allocation(&target->getEntryBlock(), target->getEntryBlock().begin());
                         auto* array_type = llvm::ArrayType::get(builder.getPtrTy(), std::max<std::size_t>(1, arguments.size()));
                         auto* cells = allocation.CreateAlloca(array_type, nullptr, "ffi.arguments");
+                        std::vector<llvm::Value*> temporary_strings;
                         for (std::size_t j = 0; j < arguments.size(); ++j) {
+                            const auto* conversion = std::get_if<TirBuiltinCall>(&function.values.at(call.arguments[j].value).kind);
+                            if (conversion && conversion->builtin == BuiltinId::CString) temporary_strings.push_back(arguments[j]);
                             auto* cell = allocation.CreateAlloca(arguments[j]->getType(), nullptr, "ffi.argument");
                             builder.CreateStore(arguments[j], cell);
                             builder.CreateStore(cell, builder.CreateInBoundsGEP(array_type, cells, {builder.getInt32(0), builder.getInt32(j)}));
                         }
                         auto* result = value.type == tir.types.void_type() ? nullptr : allocation.CreateAlloca(type(value.type), nullptr, "ffi.result");
                         emitted = builder.CreateCall(functions.at(call.function.value), {result ? static_cast<llvm::Value*>(result) : llvm::ConstantPointerNull::get(builder.getPtrTy()), cells});
+                        for (auto* temporary : temporary_strings)
+                            builder.CreateCall(module.getOrInsertFunction("__taipan_buffer_free",
+                                llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false)), {temporary});
                         if (result) emitted = builder.CreateLoad(type(value.type), result);
                     } else {
                         auto* invocation = builder.CreateCall(functions.at(call.function.value), arguments);

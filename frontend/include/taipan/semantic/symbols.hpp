@@ -46,7 +46,9 @@ enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, Buffe
   FsReadText, FsWriteText, FsAppendText, FsCurrentDir, FsFileSize, FsMakeDir, FsRemoveDir, FsRemoveFile, FsRename, FsExists, FsIsFile, FsIsDir,
   PathJoin, PathBaseName, PathDirName, PathStem, PathExtension, PathNormalize, PathIsAbsolute,
   RandomSeed, RandomRandom, RandomRandint, RandomRandrange, RandomUniform,
-  TimeTime, TimeTimeNs, TimeMonotonic, TimeMonotonicNs, TimePerfCounter, TimePerfCounterNs, TimeProcessTime, TimeProcessTimeNs, TimeSleep, TimeSleepMs };
+  TimeTime, TimeTimeNs, TimeMonotonic, TimeMonotonicNs, TimePerfCounter, TimePerfCounterNs, TimeProcessTime, TimeProcessTimeNs, TimeSleep, TimeSleepMs,
+  FsReadBytes, FsWriteBytes, FsAppendBytes,
+  CollectionCreate, CollectionLength, CollectionContains, CollectionRemove, MapRead, MapGet, MapWrite, SetAdd, CString };
 
 std::optional<BuiltinId> find_hosted_builtin(std::string_view symbol);
 std::optional<BuiltinId> find_math_builtin(std::string_view symbol);
@@ -64,7 +66,8 @@ inline constexpr bool is_statistic(BuiltinId op) {
 }
 
 inline bool writes_storage(BuiltinId op) {
-  return op == BuiltinId::BufferWrite || op == BuiltinId::VecAppend
+  return op == BuiltinId::MapWrite || op == BuiltinId::SetAdd || op == BuiltinId::CollectionRemove
+      || op == BuiltinId::BufferWrite || op == BuiltinId::VecAppend
       || op == BuiltinId::VecWrite || op == BuiltinId::VecPop || op == BuiltinId::BoxSet;
 }
 

@@ -26,7 +26,7 @@ static inline int import_text(const char *data, size_t bytes, char **out) {
 
 /* Read to EOF without seeking: stdin, pipes and pseudo-files need not have
  * a known size. Validate once at the end so buffer boundaries can split UTF-8. */
-static inline int read_stream(FILE *input, char **out) {
+static inline int read_bytes(FILE *input, char **out, int64_t *size) {
     size_t used = 0, capacity = 0;
     char *data = NULL;
     int status = 0;
@@ -51,10 +51,25 @@ static inline int read_stream(FILE *input, char **out) {
             break;
         }
         if (feof(input)) {
-            status = import_text(data, used, out);
-            break;
+            if (used > INT64_MAX) {
+                status = EOVERFLOW;
+                break;
+            }
+            *out = data;
+            *size = (int64_t)used;
+            return 0;
         }
     }
+    free(data);
+    return status;
+}
+
+static inline int read_stream(FILE *input, char **out) {
+    char *data;
+    int64_t bytes;
+    int status = read_bytes(input, &data, &bytes);
+    if (status) return status;
+    status = import_text(data, (size_t)bytes, out);
     free(data);
     return status;
 }

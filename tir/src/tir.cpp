@@ -440,7 +440,8 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
         if (tir.types.is_vec(source_type)) kind = TirBuiltinCall{BuiltinId::VecRead, vector_path(id)};
         else {
           const auto object = expression(value->object), index = expression(value->index);
-          if (tir.types.get(source_type).kind == TypeKind::Slice) kind = TirSliceIndex{object, index};
+          if (tir.types.is_collection(source_type)) kind = TirBuiltinCall{BuiltinId::MapRead, {object, index}};
+          else if (tir.types.get(source_type).kind == TypeKind::Slice) kind = TirSliceIndex{object, index};
           else if (tir.types.get(source_type).kind == TypeKind::Array) kind = TirArrayIndex{object, index};
           else kind = TirBuiltinCall{BuiltinId::StringIndex, {object, index}};
         }
@@ -551,7 +552,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           // Normalize each operand before evaluating the next one. In particular,
           // an out-of-range u64 must fail before a later argument's side effects.
           if (hosted) {
-            const auto target = hosted->input_type(tir.types);
+            const auto target = hosted->input_type(tir.types, arguments.size());
             if (function.values.at(input.value).type != target) {
               const auto conversion = target == tir.types.i64() ? BuiltinId::IntConvert : BuiltinId::FloatConvert;
               input = emit_value(TirBuiltinCall{conversion, {input}}, target, ast.expr(argument).span);
@@ -600,8 +601,19 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           kind = TirConstruct{std::move(arguments), semantics.constructors.at(id).fields};
         else if (callee.builtin)
           kind = TirBuiltinCall{*callee.builtin, std::move(arguments), callee.type_argument};
-        else
-          kind = TirCall{callee.function.value(), std::move(arguments)};
+        else {
+          // Convert only after all arguments have evaluated. A later argument
+          // may return early via try, before any temporary has been allocated.
+          const auto target = callee.function.value();
+          const auto& foreign = ast.function(target).foreign;
+          if (foreign && foreign->bridge) {
+            for (std::size_t i = 0; i < arguments.size(); ++i)
+              if (foreign->c_strings.at(i) && function.values.at(arguments[i].value).type == tir.types.string())
+                arguments[i] = emit_value(TirBuiltinCall{BuiltinId::CString, {arguments[i]}},
+                    semantics.functions.at(target.value).parameters.at(i).type, expr.span);
+          }
+          kind = TirCall{target, std::move(arguments)};
+        }
         if (const auto target = semantics.receiver_writes.find(id); target != semantics.receiver_writes.end()) {
           const auto result = emit_value(std::move(kind), resolved.type, expr.span);
           const auto receiver_type = semantics.functions.at(callee.function->value).parameters.front().type;
@@ -685,6 +697,13 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           assign_place(places.at(local.symbol), value, stmt.span);
         } else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&stmt.kind)) {
           auto value = expression(assign->value);
+          if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(assign->target).kind);
+              index && tir.types.is_collection(semantics.expressions.at(index->object).type)) {
+            emit_value(TirBuiltinCall{BuiltinId::MapWrite, {expression(index->object), expression(index->index), value}},
+                       tir.types.void_type(), stmt.span);
+            end_scope();
+            continue;
+          }
           if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(assign->target).kind);
               index && tir.types.is_vec(semantics.expressions.at(index->object).type)) {
             WriteBack writes;

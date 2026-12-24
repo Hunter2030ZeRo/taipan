@@ -1,6 +1,7 @@
 #include "taipan/semantic/semantic.hpp"
 #include "alloc.hpp"
 #include "sync.hpp"
+#include "collections.hpp"
 #include "concurrent.hpp"
 #include "time.hpp"
 
@@ -58,6 +59,21 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
   }
   if (generics_)
     if (const auto instance = generics_->type(type)) return resolve_type(AstNamedType{*instance, type.span});
+  if (collections::is_collection(type.name)) {
+    const bool map = type.name == collections::map.symbol;
+    if (type.arguments.size() != (map ? 2u : 1u))
+      throw DiagnosticError(DiagnosticKind::Semantic, map ? "expected HashMap[K, V]" : "expected Set[K]", type.span);
+    const auto key = resolve_type(type.arguments.front());
+    if (!model_.types.is_hash_key(key))
+      throw DiagnosticError(DiagnosticKind::Semantic, "hash keys require an integer, bool, char or str", type.span);
+    std::optional<TypeId> element;
+    if (map) {
+      element = resolve_type(type.arguments.back());
+      if (!model_.types.is_map_value(*element))
+        throw DiagnosticError(DiagnosticKind::Semantic, "HashMap values require plain data, a copyable enum or str", type.span);
+    }
+    return model_.types.collection_type(key, element);
+  }
   if (sync::is_lock(type.name)) {
     if (type.arguments.size() != 1)
       throw DiagnosticError(DiagnosticKind::Semantic, "lock requires exactly one element type", type.span);
@@ -81,7 +97,7 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
     if (element != model_.types.string() && !model_.types.is_owned_storage(element)) {
       const auto kind = model_.types.get(element).kind;
       if (!model_.types.is_numeric(element) && element != model_.types.boolean() && element != model_.types.character()
-          && kind != TypeKind::Array && kind != TypeKind::Struct)
+          && kind != TypeKind::Array && kind != TypeKind::Struct && !model_.types.is_sum(element))
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements require numbers, bool, char, str, Buffer, Box, Vec or plain values", type.span);
       if (!model_.types.is_vector_element(element))
         throw DiagnosticError(DiagnosticKind::Semantic, "Vec elements containing managed fields are not supported", type.span);
@@ -257,7 +273,7 @@ std::optional<TypeId> Semantic::storage_constructor(AstExprId callee) {
   const auto* applied = std::get_if<AstTypeApplyExpr>(&ast_.expr(callee).kind);
   if (!applied) return {};
   const auto* name = std::get_if<AstNameExpr>(&ast_.expr(applied->object).kind);
-  if (!name || (name->name != "Vec" && name->name != alloc::box.symbol && !sync::is_lock(name->name)) || locals_.contains(name->name)) return {};
+  if (!name || (name->name != "Vec" && name->name != alloc::box.symbol && !sync::is_lock(name->name) && !collections::is_collection(name->name)) || locals_.contains(name->name)) return {};
   return resolve_type({name->name, ast_.expr(callee).span, applied->arguments});
 }
 
@@ -297,6 +313,7 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
   }
   if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind)) {
     const auto owner = known_type(index->object);
+    if (owner && model_.types.get(*owner).kind == TypeKind::HashMap) return model_.types.get(*owner).parameters.back();
     if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice || model_.types.is_vec(*owner))) return model_.types.get(*owner).parameters.front();
     return model_.types.string();
   }
@@ -330,6 +347,13 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
         return model_.types.get(*owner).result;
       if (owner == model_.types.string() || owner == model_.types.string_literal()) {
         if (const auto method = string_method(member->name, model_.types)) return method->result;
+      }
+      if (owner && model_.types.is_collection(*owner)) {
+        if (member->name == "get" && model_.types.get(*owner).kind == TypeKind::HashMap)
+          return model_.types.optional_type(model_.types.get(*owner).parameters.back());
+        if (member->name == "contains" || member->name == "remove") return model_.types.boolean();
+        if (member->name == "add") return model_.types.void_type();
+        return {};
       }
       if (owner && model_.types.is_vec(*owner)) {
         if (member->name == "append") return model_.types.void_type();
@@ -496,6 +520,15 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     if (*shape.array_length != array->elements.size()) throw DiagnosticError(DiagnosticKind::Semantic, "array literal length does not match Array type", expr.span);
     const auto element = shape.parameters.front();
     for (const auto value : array->elements) expression(value, element);
+  } else if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind);
+             index && known_type(index->object) && model_.types.is_collection(*known_type(index->object))) {
+    const auto owner = *known_type(index->object);
+    if (model_.types.get(owner).kind != TypeKind::HashMap)
+      throw DiagnosticError(DiagnosticKind::Semantic, "Set does not support indexing; use contains(key)", expr.span);
+    expression(index->object, owner);
+    expression(index->index, model_.types.get(owner).parameters.front());
+    type = model_.types.get(owner).parameters.back();
+    check_runtime_symbols(expr.span);
   } else if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind);
              index && known_type(index->object) && (model_.types.get(*known_type(index->object)).kind == TypeKind::Array || model_.types.get(*known_type(index->object)).kind == TypeKind::Slice || model_.types.is_vec(*known_type(index->object)))) {
     array_index(index->object, index->index);
@@ -695,7 +728,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     }
     if (const auto storage = storage_constructor(call.callee)) {
       std::vector<TypeId> parameters;
-      auto builtin = BuiltinId::VecCreate;
+      auto builtin = model_.types.is_collection(*storage) ? BuiltinId::CollectionCreate : BuiltinId::VecCreate;
       if (model_.types.is_box(*storage) || model_.types.is_lock(*storage)) {
         const bool box = model_.types.is_box(*storage);
         if (call.arguments.size() != 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
@@ -705,7 +738,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         parameters.push_back(model_.types.get(*storage).parameters.front());
         expression(call.arguments.front(), parameters.front());
       } else if (!call.arguments.empty())
-        throw DiagnosticError(DiagnosticKind::Semantic, "Vec[T]() takes no arguments", expr.span);
+        throw DiagnosticError(DiagnosticKind::Semantic, model_.types.is_collection(*storage) ? "collection constructor takes no arguments" : "Vec[T]() takes no arguments", expr.span);
       check_runtime_symbols(expr.span);
       if (expected) require_type(*storage, *expected, expr.span);
       model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type(parameters, *storage), {}, {}, builtin});
@@ -736,7 +769,20 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         if (model_.types.is_box(*owner))
           throw DiagnosticError(DiagnosticKind::Semantic, "unknown Box method: " + member->name
               + "; use *box to read or *box = value to write", expr.span);
-        if (vec) {
+        if (model_.types.is_collection(*owner)) {
+          const auto& shape = model_.types.get(*owner);
+          parameters.push_back(shape.parameters.front());
+          type = model_.types.boolean();
+          if (member->name == "contains") builtin = BuiltinId::CollectionContains;
+          else if (member->name == "remove") builtin = BuiltinId::CollectionRemove;
+          else if (shape.kind == TypeKind::Set && member->name == "add") {
+            builtin = BuiltinId::SetAdd;
+            type = model_.types.void_type();
+          } else if (shape.kind == TypeKind::HashMap && member->name == "get") {
+            builtin = BuiltinId::MapGet;
+            type = model_.types.optional_type(shape.parameters.back());
+          } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown collection method: " + member->name, expr.span);
+        } else if (vec) {
           const auto element = model_.types.get(*owner).parameters.front();
           if (member->name == "append") {
             builtin = BuiltinId::VecAppend;
@@ -753,7 +799,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         } else if (member->name == "length") {
           builtin = BuiltinId::BufferLength; type = model_.types.i64();
         } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Buffer method: " + member->name, expr.span);
-        const std::string storage = vec ? "Vec" : "Buffer";
+        const std::string storage = model_.types.is_collection(*owner) ? "collection" : vec ? "Vec" : "Buffer";
         if (call.arguments.size() + 1 != parameters.size())
           throw DiagnosticError(DiagnosticKind::Semantic, "incorrect " + storage + " method argument count", expr.span);
         for (const auto& name : call.argument_names)
@@ -978,6 +1024,9 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         if (foreign && foreign->bridge && foreign->c_strings.at(i)
             && std::holds_alternative<AstStringExpr>(ast_.expr(argument).kind)) {
           model_.expressions.emplace(argument, ExpressionInfo{function.parameters[i], {}, {}});
+        } else if (foreign && foreign->bridge && foreign->c_strings.at(i) && known_type(argument) == model_.types.string()) {
+          check_runtime_symbols(expr.span);
+          expression(argument, model_.types.string());
         } else expression(argument, function.parameters[i]);
       }
       type = function.return_type;
@@ -1146,7 +1195,7 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
       }
       const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(assign->target).kind);
       const bool vec = index && model_.types.is_vec(model_.expressions.at(index->object).type);
-      if (!place && !vec) indexed_assignment(id, assign->target);
+      if (!place && !vec && !(index && model_.types.is_collection(model_.expressions.at(index->object).type))) indexed_assignment(id, assign->target);
       if (!known) expression(assign->value, type);
       if (place) model_.field_assignments.emplace(id, *place);
     } else if (const auto *expr = std::get_if<AstExprStmt>(&stmt.kind)) {

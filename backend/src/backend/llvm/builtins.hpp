@@ -115,6 +115,37 @@ llvm::Value* record_payload(llvm::IRBuilder<>& builder, llvm::Module& module, co
         return pair ? builder.CreateInsertValue(value, copy, 0) : copy;
     }
     const auto& shape = types.get(id);
+    if (types.is_sum(id)) {
+        // A sum stores its tag before the flattened fields. Only the active
+        // variant contains initialized handles; inactive slots stay zero.
+        auto* tag = builder.CreateExtractValue(value, 0);
+        unsigned index = 1;
+        for (unsigned variant = 0; variant < shape.variant_sizes.size(); ++variant) {
+            const auto end = index + shape.variant_sizes[variant];
+            for (; index < end; ++index) {
+                const auto child = shape.parameters.at(index - 1);
+                if (!types.is_resource(child)) continue;
+                auto* before = builder.GetInsertBlock();
+                auto* active = llvm::BasicBlock::Create(module.getContext(), "variant.active", before->getParent());
+                auto* done = llvm::BasicBlock::Create(module.getContext(), "variant.done", before->getParent());
+                builder.CreateCondBr(builder.CreateICmpEQ(tag, builder.getInt32(variant)), active, done);
+                builder.SetInsertPoint(active);
+                auto* field = record_payload(builder, module, types, child, type,
+                                             builder.CreateExtractValue(value, index), drop, functions);
+                auto* updated = drop ? value : builder.CreateInsertValue(value, field, index);
+                auto* tail = builder.GetInsertBlock();
+                builder.CreateBr(done);
+                builder.SetInsertPoint(done);
+                if (!drop) {
+                    auto* merged = builder.CreatePHI(value->getType(), 2);
+                    merged->addIncoming(value, before);
+                    merged->addIncoming(updated, tail);
+                    value = merged;
+                }
+            }
+        }
+        return value;
+    }
     const auto count = shape.array_length.value_or(shape.parameters.size());
     for (unsigned i = 0; i < count; ++i) {
         const auto child = shape.parameters.at(shape.kind == TypeKind::Array ? 0 : i);
@@ -156,7 +187,7 @@ template<class Type>
 llvm::Value* load_vector_element(llvm::IRBuilder<>& builder, llvm::Module& module,
         const TypeStore& types, TypeId element, Type& type, llvm::Value* slot, bool take) {
     auto* result_type = type(element);
-    if (types.get(element).kind == TypeKind::Struct && types.is_resource(element)) {
+    if ((types.get(element).kind == TypeKind::Struct || types.is_sum(element)) && types.is_resource(element)) {
         auto* item = builder.CreateLoad(result_type, slot);
         return take ? item : record_payload(builder, module, types, element, type, item, false);
     }
@@ -250,10 +281,81 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
             llvm::FunctionType::get(builder.getInt64Ty(), {builder.getPtrTy()}, false));
         return builder.CreateCall(callee, {handle});
     };
+    if (builtin == BuiltinId::CString) {
+        const auto convert = module.getOrInsertFunction("__taipan_c_string",
+            llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy(), builder.getInt64Ty()}, false));
+        return builder.CreateCall(convert, {builder.CreateExtractValue(argument(0), 0), builder.CreateExtractValue(argument(0), 1)});
+    }
+    if (builtin >= BuiltinId::CollectionCreate && builtin <= BuiltinId::SetAdd) {
+        auto* ptr = builder.getPtrTy();
+        auto* size = builder.getInt64Ty();
+        const auto& shape = types.get(builtin == BuiltinId::CollectionCreate ? value.type : argument_type(0));
+        const auto element = shape.parameters.back();
+        if (builtin == BuiltinId::CollectionCreate) {
+            const bool map = shape.kind == TypeKind::HashMap;
+            const auto bytes = map ? module.getDataLayout().getTypeAllocSize(
+                vector_storage_type(builder, types, element, type(element))).getFixedValue() : 0;
+            const auto create = module.getOrInsertFunction("__taipan_collection_create",
+                llvm::FunctionType::get(ptr, {size, builder.getInt32Ty()}, false));
+            return builder.CreateCall(create, {builder.getInt64(bytes), builder.getInt32(map && element == types.string())});
+        }
+        auto* handle = argument(0);
+        if (builtin == BuiltinId::CollectionLength)
+            return builder.CreateCall(module.getOrInsertFunction("__taipan_collection_length",
+                llvm::FunctionType::get(size, {ptr}, false)), {handle});
+        auto* key = argument(1);
+        llvm::Value* bytes;
+        llvm::Value* length;
+        if (argument_type(1) == types.string()) {
+            bytes = builder.CreateExtractValue(key, 0);
+            length = builder.CreateExtractValue(key, 1);
+        } else {
+            if (key->getType()->isIntegerTy(1)) key = builder.CreateZExt(key, builder.getInt8Ty());
+            auto& entry = builder.GetInsertBlock()->getParent()->getEntryBlock();
+            llvm::IRBuilder<> storage(&entry, entry.getFirstInsertionPt());
+            bytes = storage.CreateAlloca(key->getType(), nullptr, "hash.key");
+            builder.CreateStore(key, bytes);
+            length = builder.getInt64(module.getDataLayout().getTypeStoreSize(key->getType()).getFixedValue());
+        }
+        const bool remove = builtin == BuiltinId::CollectionRemove;
+        const auto* name = remove ? "__taipan_collection_remove" :
+            builtin == BuiltinId::MapRead ? "__taipan_collection_require" :
+            builtin == BuiltinId::MapWrite || builtin == BuiltinId::SetAdd ? "__taipan_collection_insert" :
+            "__taipan_collection_find";
+        auto* result = remove ? static_cast<llvm::Type*>(builder.getInt32Ty()) : ptr;
+        auto* slot = builder.CreateCall(module.getOrInsertFunction(name,
+            llvm::FunctionType::get(result, {ptr, ptr, size}, false)), {handle, bytes, length});
+        if (remove) return builder.CreateICmpNE(slot, builder.getInt32(0));
+        if (builtin == BuiltinId::CollectionContains) return builder.CreateIsNotNull(slot);
+        if (builtin == BuiltinId::SetAdd) return slot;
+        if (builtin == BuiltinId::MapWrite) {
+            auto* item = argument(2);
+            if (element != types.string()) return builder.CreateStore(item, slot);
+            return builder.CreateCall(module.getOrInsertFunction("__taipan_vec_store_text",
+                llvm::FunctionType::get(builder.getVoidTy(), {ptr, ptr, size}, false)),
+                {slot, builder.CreateExtractValue(item, 0), builder.CreateExtractValue(item, 1)});
+        }
+        if (builtin == BuiltinId::MapRead)
+            return load_vector_element(builder, module, types, element, type, slot, false);
+        auto* before = builder.GetInsertBlock();
+        auto* found = llvm::BasicBlock::Create(module.getContext(), "map.found", before->getParent());
+        auto* done = llvm::BasicBlock::Create(module.getContext(), "map.done", before->getParent());
+        builder.CreateCondBr(builder.CreateIsNotNull(slot), found, done);
+        builder.SetInsertPoint(found);
+        auto* empty = llvm::Constant::getNullValue(type(value.type));
+        auto* some = builder.CreateInsertValue(empty, builder.getInt32(1), 0);
+        some = builder.CreateInsertValue(some, load_vector_element(builder, module, types, element, type, slot, false), 1);
+        builder.CreateBr(done);
+        builder.SetInsertPoint(done);
+        auto* merged = builder.CreatePHI(empty->getType(), 2, "map.result");
+        merged->addIncoming(empty, before);
+        merged->addIncoming(some, found);
+        return merged;
+    }
     if (builtin == BuiltinId::VecCreate) {
         const auto element = types.get(value.type).parameters.front();
         const auto stride = module.getDataLayout().getTypeAllocSize(vector_storage_type(builder, types, element, type(element))).getFixedValue();
-        if (types.get(element).kind == TypeKind::Struct && types.is_resource(element))
+        if ((types.get(element).kind == TypeKind::Struct || types.is_sum(element)) && types.is_resource(element))
             return create_record_vector(builder, module, types, element, type, stride, functions);
         const auto kind = types.is_vec(element) ? TAIPAN_VEC_NESTED : element == types.string() ? TAIPAN_VEC_TEXT
             : element == types.buffer() || types.is_box(element) ? TAIPAN_VEC_BYTES : TAIPAN_VEC_PLAIN;
@@ -314,7 +416,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
                 }
                 return builder.CreateCall(store, {slot, builder.CreateExtractValue(item, 0), builder.CreateExtractValue(item, 1)});
             }
-            if (types.get(element).kind == TypeKind::Struct && types.is_resource(element)) {
+            if ((types.get(element).kind == TypeKind::Struct || types.is_sum(element)) && types.is_resource(element)) {
                 auto* copy = record_payload(builder, module, types, element, type, item, false);
                 if (indexed) record_payload(builder, module, types, element, type, builder.CreateLoad(type(element), slot), true, functions);
                 return builder.CreateStore(copy, slot);

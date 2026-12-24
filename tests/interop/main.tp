@@ -53,4 +53,5 @@ def main() -> None:
         assert(c.MACRO_ANSWER == 42)
         assert(cpp.native.calculate(21) == 42)
         assert(cpp.native.real(1.5) == 2.0)
-        io.puts("foreign calls passed")
+        message: str = "foreign " + "calls"
+        io.puts(message + " passed")

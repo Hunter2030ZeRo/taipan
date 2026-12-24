@@ -9,7 +9,7 @@ namespace taipan {
 // Each operation has a fixed runtime signature. The frontend accepts the
 // source overloads and TIR normalizes the arguments before verification.
 enum class HostedInput { None, Text, Integer, Number };
-enum class HostedResult { Void, Bool, I64, F64, Text, ResultNone, ResultText, ResultSize };
+enum class HostedResult { Void, Bool, I64, F64, Text, ResultNone, ResultText, ResultSize, ResultBuffer };
 enum class HostedCall { Plain, Allocate, Offset };
 
 struct HostedFunction {
@@ -28,9 +28,9 @@ struct HostedFunction {
         return count == arity;
     }
     constexpr bool checked_result() const {
-        return result == HostedResult::ResultText || result == HostedResult::ResultSize || result == HostedResult::ResultNone;
+        return result == HostedResult::ResultBuffer || result == HostedResult::ResultText || result == HostedResult::ResultSize || result == HostedResult::ResultNone;
     }
-    TypeId input_type(const TypeStore& types) const;
+    TypeId input_type(const TypeStore& types, std::size_t index) const;
     // For a checked result this is the Ok payload type, not the enclosing enum.
     TypeId value_type(const TypeStore& types) const;
 };

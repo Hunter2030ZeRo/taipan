@@ -270,6 +270,8 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
             const auto* construct = std::get_if<TirConstruct>(&kind);
             const auto* builtin = std::get_if<TirBuiltinCall>(&kind);
             if ((builtin && builtin->builtin == BuiltinId::BufferCreate && value.type == types.buffer())
+                || (builtin && builtin->builtin == BuiltinId::CollectionCreate && types.is_collection(value.type))
+                || (builtin && builtin->builtin == BuiltinId::FsReadBytes)
                 || (builtin && builtin->builtin == BuiltinId::BoxCreate && types.is_box(value.type))
                 || (builtin && builtin->builtin == BuiltinId::SyncCreate && types.is_lock(value.type))
                 // An incoming payload is isolated by the checked move. The

@@ -140,7 +140,7 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     borrowed = state.readonly.at(read->place.value);
                 } else if (acquires_vector_result(tir.types, value)) origin.insert(id.value);
                 else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call
-                    && (call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate || call->builtin == BuiltinId::BoxGet
+                    && (call->builtin == BuiltinId::CollectionCreate || call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate || call->builtin == BuiltinId::BoxGet
                         || call->builtin == BuiltinId::SyncCreate || call->builtin == BuiltinId::SyncReplace
                         || call->builtin == BuiltinId::SyncWrite
                         || call->builtin == BuiltinId::SyncRead)) {
@@ -285,6 +285,35 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                         write ? (arg(1) != element || value.type != tir.types.void_type()) : value.type != element))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box element", value.span);
                     writes[0] = write;
+                    break;
+                }
+                case BuiltinId::CollectionCreate:
+                    if (!arguments.empty() || !tir.types.is_collection(value.type))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR collection constructor", value.span);
+                    break;
+                case BuiltinId::CollectionContains: case BuiltinId::CollectionRemove:
+                case BuiltinId::CollectionLength: case BuiltinId::SetAdd:
+                case BuiltinId::MapWrite: case BuiltinId::MapGet: case BuiltinId::MapRead: {
+                    const auto op = call->builtin;
+                    const auto arg = [&](std::size_t i) { return function.values.at(arguments.at(i).value).type; };
+                    const auto arity = op == BuiltinId::CollectionLength ? 1u : op == BuiltinId::MapWrite ? 3u : 2u;
+                    if (arguments.size() != arity || !tir.types.is_collection(arg(0)))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR collection access", value.span);
+                    const auto& shape = tir.types.get(arg(0));
+                    const auto element = shape.parameters.back();
+                    bool valid = arity == 1 || arg(1) == shape.parameters.front();
+                    if (op == BuiltinId::MapWrite || op == BuiltinId::MapRead || op == BuiltinId::MapGet)
+                        valid &= shape.kind == TypeKind::HashMap;
+                    if (op == BuiltinId::MapWrite) valid &= arg(2) == element;
+                    if (op == BuiltinId::SetAdd) valid &= shape.kind == TypeKind::Set;
+                    if (op == BuiltinId::MapGet) {
+                        const auto& result = tir.types.get(value.type);
+                        valid &= result.kind == TypeKind::Optional && result.parameters == std::vector<TypeId>{element};
+                    } else valid &= value.type == (op == BuiltinId::MapRead ? element :
+                        op == BuiltinId::MapWrite || op == BuiltinId::SetAdd ? tir.types.void_type() :
+                        arity == 1 ? tir.types.i64() : tir.types.boolean());
+                    if (!valid) throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR collection operands", value.span);
+                    writes[0] = writes_storage(op);
                     break;
                 }
                 case BuiltinId::VecCreate:
