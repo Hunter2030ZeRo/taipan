@@ -33,7 +33,11 @@ Directories expand to .tp files for build, check, explain, test, fmt and lint.
   --profile NAME           select a project build profile (default: dev)
   --output-dir DIR         build/run: place executables in DIR
   --summary                explain: summarize decisions and source locations
-  --function NAME          explain: select a function in the summary or JSON
+  --function NAME          explain/test: select a function by name
+  --property               test: run only @property functions
+  --cases N                test: generated inputs per property (default: 100)
+  --seed N                 test: reproduce a generated sequence with this uint64 seed
+  --replay JSON            test: run one input array for --function NAME
   --json                   explain: emit structured memory reports
   -o, --output PATH        build/run output (default: source without extension)
   -j, --jobs N             maximum parallel jobs (default: at most 4)
@@ -59,6 +63,7 @@ Directories expand to .tp files for build, check, explain, test, fmt and lint.
 `
 
 type options struct {
+	property                         propertyOptions
 	command, output, compiler, tools string
 	manifest, profile, outputDir     string
 	summary, json                    bool
@@ -98,7 +103,7 @@ func parse(args []string) (options, error) {
 	args = append([]string(nil), args...)
 	for i := 1; i < len(args); i++ {
 		argument := args[i]
-		if key, value, ok := strings.Cut(argument, "="); ok && (key == "--threads" || key == "--lto" || key == "--target") {
+		if key, value, ok := strings.Cut(argument, "="); ok && (key == "--threads" || key == "--lto" || key == "--target" || key == "--seed" || key == "--cases" || key == "--replay") {
 			argument = key
 			args = append(args[:i+1], append([]string{value}, args[i+1:]...)...)
 		}
@@ -113,6 +118,19 @@ func parse(args []string) (options, error) {
 			o.check = true
 		case "--deny-warnings", "--no-deny-warnings":
 			o.deny, o.denySet = argument == "--deny-warnings", true
+		case "--property":
+			if o.command != "test" {
+				return o, errors.New("--property requires test")
+			}
+			o.property.only = true
+		case "--seed", "--cases", "--replay":
+			if o.command != "test" || i+1 == len(args) || args[i+1] == "" {
+				return o, fmt.Errorf("%s requires test and a value", argument)
+			}
+			i++
+			if err := o.property.option(argument, args[i]); err != nil {
+				return o, err
+			}
 		case "--summary":
 			o.summary = true
 		case "--json":
@@ -227,8 +245,17 @@ func parse(args []string) (options, error) {
 	if o.command == "config" && len(o.files) != 0 {
 		return o, errors.New("config takes no source files; use --manifest-path FILE")
 	}
-	if (o.summary || o.json || o.function != "") && o.command != "explain" {
-		return o, errors.New("--summary, --json and --function require explain")
+	if (o.summary || o.json) && o.command != "explain" {
+		return o, errors.New("--summary and --json require explain")
+	}
+	if o.function != "" && o.command != "explain" && o.command != "test" {
+		return o, errors.New("--function requires explain or test")
+	}
+	if o.property.replay != "" {
+		if o.function == "" || o.property.seed != nil || o.property.cases != 0 {
+			return o, errors.New("--replay requires --function and cannot be combined with --seed or --cases")
+		}
+		o.property.only = true
 	}
 	if o.summary && o.json {
 		return o, errors.New("choose either --summary or --json")
@@ -653,8 +680,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 }
 
 type testCase struct {
-	Name   string `json:"name"`
-	Offset int    `json:"offset"`
+	Parameters []propertyParameter `json:"parameters"`
+	Name       string              `json:"name"`
+	Offset     int                 `json:"offset"`
 }
 type testList struct {
 	Version int        `json:"version"`
@@ -687,13 +715,21 @@ func runTests(ctx context.Context, o options, files []string, compiler, frontend
 			return 1
 		}
 		for _, entry := range list.Tests {
+			property := len(entry.Parameters) > 0
+			if (o.property.only && !property) || (o.function != "" && o.function != entry.Name) {
+				continue
+			}
 			file, entry, output := files[i], entry, filepath.Join(temporary, strconv.Itoa(len(tasks)))
 			tasks = append(tasks, func(ctx context.Context) result {
 				ctx, cancel := context.WithTimeout(ctx, o.timeout)
 				defer cancel()
 				r := capture(ctx, compiler, append([]string{file, "--test", entry.Name, "-o", output}, o.compilerArgs()...)...)
 				if r.code == 0 {
-					r = capture(ctx, output)
+					if property {
+						r = runProperty(ctx, o.property, file, entry, output)
+					} else {
+						r = capture(ctx, output)
+					}
 				}
 				label := "PASS"
 				if r.code != 0 {
@@ -712,8 +748,16 @@ func runTests(ctx context.Context, o options, files []string, compiler, frontend
 			})
 		}
 	}
+	if o.property.replay != "" && len(tasks) != 1 {
+		fmt.Fprintln(stderr, "replay requires exactly one matching @property; select a source file")
+		return 2
+	}
 	if len(tasks) == 0 {
-		fmt.Fprintln(stderr, "no @test functions found")
+		if o.property.only {
+			fmt.Fprintln(stderr, "no matching @property functions found")
+		} else {
+			fmt.Fprintln(stderr, "no @test functions or properties found")
+		}
 		return 1
 	}
 	o = o.budget(len(tasks))

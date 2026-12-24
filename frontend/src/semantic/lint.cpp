@@ -138,7 +138,10 @@ std::vector<TestInfo> discover_tests(std::string_view source, const ForeignResol
         if (!function.test) continue;
         const auto& declaration = frontend.ast.function(function.id);
         if (!frontend.sources.primary(declaration.span)) continue;
-        result.push_back({declaration.name, declaration.span});
+        auto& test = result.emplace_back(TestInfo{declaration.name, declaration.span});
+        for (std::size_t i = 0; i < function.parameters.size(); ++i)
+            test.parameters.push_back({declaration.parameters[i].name,
+                std::string(frontend.semantics.types.name(function.parameters[i].type))});
     }
     return result;
 }

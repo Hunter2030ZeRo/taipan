@@ -56,6 +56,20 @@ int main() {
         const auto tests = taipan::discover_tests("@test\n@no_alloc\ndef works() -> None:\n    assert(True)\n"
             "def helper() -> None:\n    return\n");
         require(tests.size() == 1 && tests[0].name == "works", "test discovery wrong");
+        const auto properties = taipan::discover_tests(
+            "@property\ndef keeps(xs: Vec[i16], n: u64, b: bool) -> None:\n    assert(True)\n");
+        require(properties.size() == 1 && properties[0].parameters.size() == 3 &&
+                properties[0].parameters[0].name == "xs" && properties[0].parameters[0].type == "Vec[i16]" &&
+                properties[0].parameters[1].type == "u64" && properties[0].parameters[2].type == "bool",
+                "property discovery lost parameter order or types");
+        reject("@property\ndef f() -> None:\n    return\n", "with parameters");
+        reject("@property\ndef f(x: i8) -> bool:\n    return True\n", "returning None");
+        reject("@property\ndef f(x: str) -> None:\n    return\n", "inputs");
+        reject("@property\ndef f(x: Vec[Vec[u8]]) -> None:\n    return\n", "inputs");
+        reject("@property\ndef f[T](x: T) -> None:\n    return\n", "concrete");
+        reject("@property\n@test\ndef f(x: i8) -> None:\n    return\n", "conflicting");
+        reject("@property(5)\ndef f(x: i8) -> None:\n    return\n", "does not accept");
+        reject("struct A:\n    @property\n    def f(self, x: i32) -> None:\n        return\n", "top-level");
         reject("@test\ndef f(a: i32) -> None:\n    return\n", "no parameters");
         reject("@test\ndef f() -> bool:\n    return True\n", "returning None");
         reject("struct A:\n    @test\n    def f(self) -> None:\n        return\n", "top-level");

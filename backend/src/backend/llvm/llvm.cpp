@@ -1775,18 +1775,51 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
     llvm::Function* wrapped_entry = nullptr;
     if (auto* source_main = module.getFunction(llvm::StringRef(entrypoint.data(), entrypoint.size()));
             source_main && source_main->getReturnType()->isVoidTy()) {
-        if (!source_main->arg_empty()) {
-            throw DiagnosticError(DiagnosticKind::Internal,
-                "None main with parameters reached LLVM backend", {});
-        }
+        const bool property = !source_main->arg_empty();
+        if (property && entrypoint == "main")
+            throw DiagnosticError(DiagnosticKind::Internal, "None main with parameters reached LLVM backend", {});
+        if (property && cross)
+            throw DiagnosticError(DiagnosticKind::Semantic, "property tests require a hosted native target", {});
         wrapped_entry = source_main;
         source_main->setName(".taipan.main");
         source_main->setLinkage(llvm::Function::InternalLinkage);
-        auto* entry = llvm::Function::Create(
-            llvm::FunctionType::get(builder.getInt32Ty(), false),
-            llvm::Function::ExternalLinkage, "main", module);
+        auto* signature = property
+            ? llvm::FunctionType::get(builder.getInt32Ty(), {builder.getInt32Ty(), builder.getPtrTy()}, false)
+            : llvm::FunctionType::get(builder.getInt32Ty(), false);
+        auto* entry = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, "main", module);
         builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", entry));
-        builder.CreateCall(source_main);
+        std::vector<llvm::Value*> args, vectors;
+        if (property) {
+            // Only a validated @property can be selected as a parameterized test.
+            const auto index = std::find(functions.begin(), functions.end(), source_main) - functions.begin();
+            const auto& parameters = tir.functions.at(index).parameters;
+            auto* run = llvm::BasicBlock::Create(context, "property", entry);
+            auto* invalid = llvm::BasicBlock::Create(context, "invalid", entry);
+            builder.CreateCondBr(builder.CreateICmpEQ(entry->getArg(0), builder.getInt32(parameters.size() + 1)), run, invalid);
+            builder.SetInsertPoint(invalid);
+            builder.CreateRet(builder.getInt32(2));
+            builder.SetInsertPoint(run);
+            for (auto parameter : parameters) {
+                const bool vector = tir.types.is_vec(parameter);
+                const auto element = vector ? tir.types.get(parameter).parameters.front() : parameter;
+                const auto width = element == tir.types.boolean() ? 1 : tir.types.integer_width(element);
+                auto* slot = builder.CreateGEP(builder.getPtrTy(), entry->getArg(1), builder.getInt32(args.size() + 1));
+                auto* text = builder.CreateLoad(builder.getPtrTy(), slot);
+                auto decode = module.getOrInsertFunction(vector ? "__taipan_property_vector" : "__taipan_property_scalar",
+                    llvm::FunctionType::get(vector ? static_cast<llvm::Type*>(builder.getPtrTy()) : builder.getInt64Ty(),
+                                            {builder.getPtrTy(), builder.getInt32Ty()}, false));
+                auto* value = builder.CreateCall(decode, {text, builder.getInt32(width)});
+                if (vector) {
+                    vectors.push_back(value);
+                    args.push_back(value);
+                } else args.push_back(builder.CreateTruncOrBitCast(value, type(element)));
+            }
+        }
+        builder.CreateCall(source_main, args);
+        for (auto* vector : vectors) {
+            auto drop = module.getOrInsertFunction("__taipan_vec_free", builder.getVoidTy(), builder.getPtrTy());
+            builder.CreateCall(drop, {vector});
+        }
         builder.CreateRet(builder.getInt32(0));
     }
     for (const auto& path : bridges) {

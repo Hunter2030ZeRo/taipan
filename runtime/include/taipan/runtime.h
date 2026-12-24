@@ -55,6 +55,8 @@ uint64_t __taipan_int_convert(uint64_t bits, uint32_t from_width, uint32_t from_
 uint64_t __taipan_int_from_float(double value, uint32_t width, uint32_t is_signed, uint64_t source_offset);
 double __taipan_int_ratio(uint64_t lhs, uint64_t rhs, uint32_t width, uint32_t is_signed, uint64_t source_offset);
 void __taipan_check_range_step(int64_t step);
+uint64_t __taipan_property_scalar(const char *text, uint32_t width);
+void *__taipan_property_vector(const char *text, uint32_t width);
 void __taipan_assert(uint32_t condition, uint64_t source_offset);
 double __taipan_int_true_divide(int64_t lhs, int64_t rhs, uint64_t source_offset);
 int64_t __taipan_int_floor(int64_t lhs, int64_t rhs, uint32_t width, uint32_t remainder, uint64_t source_offset);

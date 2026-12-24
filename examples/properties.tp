@@ -1,0 +1,14 @@
+@property
+def midpoint_inside(a: u32, b: u32) -> None:
+    lo: auto = min(a, b)
+    hi: auto = max(a, b)
+    mid: auto = lo + (hi - lo) // 2
+    assert(lo <= mid and mid <= hi)
+
+@property
+def append_pop(xs: Vec[i32], value: i32) -> None:
+    before: auto = len(xs)
+    xs.append(value)
+    assert(len(xs) == before + 1)
+    assert(xs.pop() == value)
+    assert(len(xs) == before)

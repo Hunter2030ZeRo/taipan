@@ -21,6 +21,7 @@ add_library(taipan_runtime STATIC
     src/vector.c
     src/collections.c
     src/test.c
+    src/property.c
     src/strings.c
     src/format_float.c
     src/strings_unicode.c

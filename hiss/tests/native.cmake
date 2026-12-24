@@ -290,3 +290,44 @@ execute_process(COMMAND "${HISS}" run --compiler "${COMPILER}" WORKING_DIRECTORY
 if(NOT status EQUAL 0 OR NOT printed STREQUAL "42\n")
     message(FATAL_ERROR "running initialized project: ${status}: ${printed}: ${errors}")
 endif()
+
+# Unit tests and generated cases share discovery but each property compiles once.
+set(properties "${WORK}/with spaces/properties.tp")
+file(WRITE "${properties}" [=[@test
+def unit() -> None:
+    assert(True)
+
+@property
+def roundtrip(xs: Vec[i16], x: i16, flag: bool) -> None:
+    n: auto = len(xs)
+    xs.append(x)
+    assert(xs.pop() == x)
+    if flag:
+        assert(len(xs) == n)
+
+@property
+def limit(n: i32) -> None:
+    assert(n < 42)
+
+def main() -> None:
+    assert(False)
+]=])
+execute_process(COMMAND "${HISS}" test --compiler "${COMPILER}" --tools "${TOOLS}"
+    "${properties}" --cases 12 --seed 9 --jobs 2
+    RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 30)
+if(NOT status EQUAL 1 OR NOT printed MATCHES "2 passed; 1 failed" OR NOT printed MATCHES "12 cases, seed 9"
+    OR NOT errors MATCHES "counterexample \\[42\\]" OR NOT errors MATCHES "Taipan assertion failed")
+    message(FATAL_ERROR "property generation and reduction: ${status}: ${printed}: ${errors}")
+endif()
+execute_process(COMMAND "${HISS}" test --compiler "${COMPILER}" --tools "${TOOLS}"
+    "${properties}" --function limit --replay "[42]"
+    RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 20)
+if(NOT status EQUAL 1 OR NOT errors MATCHES "Taipan assertion failed" OR NOT printed MATCHES "0 passed; 1 failed")
+    message(FATAL_ERROR "property failure replay: ${status}: ${printed}: ${errors}")
+endif()
+execute_process(COMMAND "${HISS}" test --compiler "${COMPILER}" --tools "${TOOLS}"
+    "${properties}" --property --function roundtrip --replay "[[-32768,0,32767],-2,true]"
+    RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 20)
+if(NOT status EQUAL 0 OR NOT printed MATCHES "1 passed; 0 failed")
+    message(FATAL_ERROR "property vector replay: ${status}: ${printed}: ${errors}")
+endif()

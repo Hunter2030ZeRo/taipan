@@ -120,7 +120,8 @@ GenericContext::GenericContext(Ast& ast) : ast_(ast), source_storage_(std::make_
         if (declaration.foreign && !declaration.generics.empty()) fail("external declarations cannot have type parameters", declaration.span);
         if (!declaration.generics.empty()) {
             if (declaration.owner) fail("method-specific type parameters are not yet supported", declaration.span);
-            for (const auto& attribute : declaration.attributes) if (attribute.name == "test") fail("generic test requires a concrete wrapper test", attribute.span);
+            for (const auto& attribute : declaration.attributes) if (attribute.name == "test" || attribute.name == "property")
+                fail("generic test requires a concrete wrapper test", attribute.span);
             reserve(declaration, 4);
             continue;
         }

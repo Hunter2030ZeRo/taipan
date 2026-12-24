@@ -65,7 +65,17 @@ int main(int argc, char** argv) {
             std::cout << "{\"version\":1,\"tests\":[";
             for (std::size_t i = 0; i < tests.size(); ++i) {
                 if (i) std::cout << ',';
-                std::cout << "{\"name\":\"" << tests[i].name << "\",\"offset\":" << tests[i].span.start << '}';
+                std::cout << "{\"name\":\"" << tests[i].name << "\",\"offset\":" << tests[i].span.start;
+                if (!tests[i].parameters.empty()) {
+                    std::cout << ",\"parameters\":[";
+                    for (std::size_t j = 0; j < tests[i].parameters.size(); ++j) {
+                        if (j) std::cout << ',';
+                        const auto& p = tests[i].parameters[j];
+                        std::cout << "{\"name\":\"" << p.name << "\",\"type\":\"" << p.type << "\"}";
+                    }
+                    std::cout << ']';
+                }
+                std::cout << '}';
             }
             std::cout << "]}\n";
         }

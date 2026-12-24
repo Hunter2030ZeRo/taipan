@@ -1478,7 +1478,7 @@ SemanticModel Semantic::analyze(const BodyReplay& replay) {
           throw DiagnosticError(DiagnosticKind::Semantic, "extern requires exactly one C ABI string: @extern(\"C\")", attribute.span);
         continue;
       }
-      if (attribute.name != "inline" && attribute.name != "no_alloc" && attribute.name != "test") {
+      if (attribute.name != "inline" && attribute.name != "no_alloc" && attribute.name != "test" && attribute.name != "property") {
         throw DiagnosticError(DiagnosticKind::Semantic,
                               "unsupported declaration attribute: " +
                                   attribute.name,
@@ -1490,10 +1490,22 @@ SemanticModel Semantic::analyze(const BodyReplay& replay) {
                                   attribute.name,
                               attribute.span);
       }
-      if (attribute.name == "test") {
+      if (attribute.name == "test" || attribute.name == "property") {
         if (result.test)
-          throw DiagnosticError(DiagnosticKind::Semantic, "duplicate test attribute", attribute.span);
-        if (function.owner || !function.parameters.empty() || result.return_type != model_.types.void_type())
+          throw DiagnosticError(DiagnosticKind::Semantic, "duplicate test attribute or conflicting @test and @property", attribute.span);
+        if (attribute.name == "property") {
+          if (function.owner || function.name == "main" || function.parameters.empty()
+              || result.return_type != model_.types.void_type())
+            throw DiagnosticError(DiagnosticKind::Semantic,
+                "@property requires a top-level function other than main with parameters returning None", attribute.span);
+          for (std::size_t i = 0; i < signature.parameters.size(); ++i) {
+            auto type = signature.parameters[i];
+            if (model_.types.get(type).kind == TypeKind::Vec) type = model_.types.get(type).parameters.front();
+            if (type != model_.types.boolean() && !model_.types.is_integer(type))
+              throw DiagnosticError(DiagnosticKind::Semantic,
+                  "@property inputs must be integers, bool or Vec of these types", function.parameters[i].span);
+          }
+        } else if (function.owner || !function.parameters.empty() || result.return_type != model_.types.void_type())
           throw DiagnosticError(DiagnosticKind::Semantic, "test requires a top-level function with no parameters returning None", attribute.span);
         result.test = true;
       } else if (attribute.name == "inline")
