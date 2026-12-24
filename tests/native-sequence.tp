@@ -1,0 +1,110 @@
+from alloc import Storage
+from std.vec import Vec as Imported, vector
+from std.sequence import Iterable as Traversal
+
+@follows(Sized, Indexable[T], MutableIndexable[T], Traversal[T])
+struct Pair[T]:
+    left: T
+    right: T
+
+    def length(self) -> i64:
+        return 2
+
+    def get(self, index: i64) -> T:
+        assert(index == 0 or index == 1)
+        if index == 0:
+            return self.left
+        return self.right
+
+    def set(self, index: i64, value: T) -> None:
+        assert(index == 0 or index == 1)
+        if index == 0:
+            self.left = value
+        else:
+            self.right = value
+
+@follows(Iterable[i32])
+struct Empty:
+    def length(self) -> i64:
+        return 0
+    def get(self, index: i64) -> i32:
+        assert(False)
+        return 0
+
+@follows(Sized, Indexable[i32], MutableIndexable[i32], Iterable[i32])
+struct Table:
+    slots: Storage[i32]
+    def length(self) -> i64:
+        return len(self.slots)
+    def get(self, i: i64) -> i32:
+        return self.slots[i]
+    def set(self, i: i64, n: i32) -> None:
+        self.slots[i] = n
+
+struct Outer:
+    pair: Pair[i32]
+    def change(self) -> None:
+        self.pair[0] = 40
+
+def make() -> Pair[i32]:
+    print("once")
+    return Pair[i32](1, 2)
+
+def size[S: Sized](items: S) -> i64:
+    return len(items)
+
+def first[S: Indexable[i32]](items: S) -> i32:
+    return items[0]
+
+def update[S: MutableIndexable[i32]](items: S) -> None:
+    items[0] = 40
+
+def total[S: Iterable[i32]](items: S) -> i32:
+    result: i32 = 0
+    for item in items:
+        result = result + item
+    return result
+
+def main() -> None:
+    table: auto = Table(Storage[i32](2))
+    table.slots.initialize(3)
+    table.slots.initialize(4)
+    table[1] = 39
+    assert(total(table) == 42)
+
+    o: auto = Outer(Pair[i32](1, 2))
+    old: auto = o.pair
+    o.change()
+    assert(old[0] == 1)
+    assert(first(o.pair) == 40)
+    assert(size(o.pair) == 2)
+    assert(total(o.pair) == 42)
+    for item in make():
+        if item == 1:
+            continue
+        assert(item == 2)
+        break
+    else:
+        assert(False)
+    for item in Empty():
+        assert(False)
+    else:
+        print("empty")
+
+    v: Imported[i32] = Vec[i32]()
+    v.reserve(3)
+    v.append(1)
+    v.append(2)
+    update(v)
+    assert(first(v) == 40 and size(v) == 2 and total(v) == 42)
+    assert(v.capacity() == 3)
+    v.shrink_to_fit()
+    assert(v.capacity() == 2)
+    v.append(5)
+    assert(v.capacity() == 4)
+    assert(v.pop() == 5)
+    view: auto = v.view()
+    v = vector[i32]()
+    assert(len(v) == 0)
+    assert(view[0] == 40)
+    print("ok")

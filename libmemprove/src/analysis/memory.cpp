@@ -472,7 +472,6 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::SetAdd:
                         case BuiltinId::StorageReallocate:
                         case BuiltinId::VecCreate:
-                        case BuiltinId::VecAppend:
                         case BuiltinId::BufferCreate:
                         case BuiltinId::Bin:
                         case BuiltinId::Oct:

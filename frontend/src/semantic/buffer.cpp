@@ -1,4 +1,5 @@
 #include "taipan/semantic/semantic.hpp"
+#include "taipan/semantic/prelude.hpp"
 #include "taipan/support/diagnostic.hpp"
 
 #include <functional>
@@ -115,7 +116,8 @@ void Semantic::buffer_access() {
             if (callee.receiver_call) arguments.push_back(std::get<AstMemberExpr>(ast_.expr(call.callee).kind).object);
             arguments.insert(arguments.end(), call.arguments.begin(), call.arguments.end());
             for (std::size_t i = 0; i < arguments.size(); ++i) {
-                const bool writes = callee.builtin && writes_storage(*callee.builtin) ? i == 0
+                const bool writes = callee.vector_method ? i == 0 && prelude::vector().writes(*callee.vector_method)
+                    : callee.builtin && writes_storage(*callee.builtin) ? i == 0
                     : callee.function && model_.functions.at(callee.function->value).parameters.at(i).access == AccessMode::InOut;
                 if (!writes) continue;
                 const auto place = model_.types.is_resource(model_.expressions.at(arguments[i]).type)

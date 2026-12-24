@@ -12,6 +12,7 @@ endif()
 add_library(taipan_frontend
     src/diagnostic.cpp
     src/frontend.cpp
+    src/semantic/prelude.cpp
     src/foreign.cpp
     src/modules.cpp
     src/syntax/lexer.cpp
@@ -43,6 +44,14 @@ add_library(taipan_frontend
 # Source modules participate in the normal resolver and dependency trace.
 set_property(SOURCE src/modules.cpp APPEND PROPERTY COMPILE_DEFINITIONS
     TAIPAN_STD_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../std")
+# The prelude travels with the compiler and LLVM-free frontend consumers.
+foreach(module sequence vec)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../std/${module}.tp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(READ "${path}" source)
+    configure_file(src/semantic/prelude.in "${CMAKE_CURRENT_BINARY_DIR}/${module}.inc" @ONLY)
+endforeach()
+target_include_directories(taipan_frontend PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_library(taipan::frontend ALIAS taipan_frontend)
 target_compile_features(taipan_frontend PUBLIC cxx_std_23)
 if(TARGET ICU::uc)

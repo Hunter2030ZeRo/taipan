@@ -982,7 +982,6 @@ bool add_writes(Shapes& shapes, Summary& summary, const TirFunction& function, c
                     switch (builtin->builtin) {
                     case BuiltinId::StorageReallocate: apply(StorageEffect::Reallocate); break;
                     case BuiltinId::StorageRelease: apply(StorageEffect::Release); break;
-                    case BuiltinId::VecAppend: apply(StorageEffect::Reallocate); [[fallthrough]];
                     case BuiltinId::StorageInitialize: apply(StorageEffect::Initialize); break;
                     case BuiltinId::VecWrite: apply(StorageEffect::Replace); break;
                     case BuiltinId::VecPop: apply(StorageEffect::Take); break;

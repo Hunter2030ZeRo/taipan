@@ -1,0 +1,12 @@
+proto Sized:
+    def length(self) -> i64
+
+proto Indexable[T]:
+    def get(self, index: i64) -> T
+
+proto MutableIndexable[T]:
+    def set(self, index: i64, value: T) -> None
+
+proto Iterable[T]:
+    def length(self) -> i64
+    def get(self, index: i64) -> T

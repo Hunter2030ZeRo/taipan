@@ -27,6 +27,9 @@ with tempfile.TemporaryDirectory(prefix="vector space ", dir=work) as d:
     source = root / "tests/native-vector.tp"
     run(compiler, source, "--check")
     run(compiler, source, "--emit-llvm", "-o", ir)
+    llvm = ir.read_text()
+    assert "__taipan_storage_reallocate" in llvm and "__taipan_storage_prepare" in llvm
+    assert "__taipan_vec_prepare_append" not in llvm and "__taipan_vec_append" not in llvm
     if embedded:
         run(compiler, source, "-o", binary)
         assert run(binary) == "ok\n"
@@ -138,12 +141,58 @@ def main() -> None:
     run(clang, "-O3", ir, runtime, "-pthread", "-licuuc", "-licudata", "-lm", "-o", binary)
     assert run(binary) == "16\n9\n42\n78\n0\n"
 
+    sequence = root / "tests/native-sequence.tp"
+    for _ in range(2):
+        run(compiler, sequence, "--incremental", "--emit-llvm", "-o", ir)
+    run(clang, "-O3", ir, runtime, "-pthread", "-licuuc", "-licudata", "-lm", "-o", binary)
+    assert run(binary) == "once\nempty\nok\n"
+
+    lookalike = """struct One:
+    n: i32
+    def length(self) -> i64:
+        return 1
+    def get(self, i: i64) -> i32:
+        return self.n
+    def set(self, i: i64, x: i32) -> None:
+        self.n = x
+
+def main() -> None:
+    a: auto = One(42)
+    """
+    for protocols, code, message in (
+        ("", "print(len(a))", "follows(Sized)"),
+        ("Iterable[i32]", "print(a[0])", "follows(Indexable"),
+        ("Sized, Indexable[i32]", "for x in a:\n        print(x)", "follows(Iterable"),
+        ("Indexable[i32]", "a[0] = 1", "follows(MutableIndexable"),
+        ("Indexable[str]", "print(1)", "signature mismatch"),
+        ("MutableIndexable[i32]", 'a[0] = "bad"', "expected i32"),
+    ):
+        declaration = f"@follows({protocols})\n" if protocols else ""
+        invalid.write_text(declaration + lookalike + code + "\n")
+        run(compiler, invalid, "--check", error=message)
+    invalid.write_text("@follows(Sized)\n" + lookalike.replace("return 1", "self.n = 0\n        return 1") + "print(len(a))\n")
+    run(compiler, invalid, "--check", error="read-only receiver")
+    for conflict in (
+        "s: auto = table.slots[:]\n    table[1] = 9\n    print(s[0])",
+        "alias: auto = table\n    alias[0] = 1\n    print(table[0])",
+        "for n in table:\n        table[0] = 43",
+    ):
+        invalid.write_text(sequence.read_text().replace("table[1] = 39", conflict))
+        run(compiler, invalid, "--check", error="live aggregate")
+    invalid.write_text(sequence.read_text().replace("first(v)", "first(Vec[i64]())"))
+    run(compiler, invalid, "--check", error="does not follow required proto")
+
     source = root / "tests/native-storage.tp"
     report = json.loads(run(compiler, source, "--explain-memory=json"))
     contracts = {f["name"]: f["memory_contract"] for f in report["functions"]}
     assert contracts["grow"]["storage_changes"] == [{"parameter": 0, "fields": [0], "effect": "reallocate"}]
     assert contracts["reset"]["storage_changes"] == [{"parameter": 0, "fields": [1], "effect": "release"}]
-    append = next(c for name, c in contracts.items() if name.endswith("Vec[str].append"))
+    # Also compile the original generic source as a user module. In the
+    # prelude these calls are inlined and their effects belong to the caller.
+    (Path(d) / "implementation.tp").write_bytes((root / "std/vec.tp").read_bytes())
+    invalid.write_text(source.read_text().replace("from std.vec import", "from implementation import"))
+    ordinary = json.loads(run(compiler, invalid, "--explain-memory=json"))
+    append = next(f["memory_contract"] for f in ordinary["functions"] if f["name"].endswith("Vec[str].append"))
     assert {x["effect"] for x in append["storage_changes"]} == {"initialize", "reallocate"}
     if embedded:
         for _ in range(2):

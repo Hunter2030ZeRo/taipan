@@ -352,8 +352,8 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         merged->addIncoming(some, found);
         return merged;
     }
-    auto resize_storage = [&](llvm::Value* handle, llvm::Value* count) {
-        auto operation = module.getOrInsertFunction("__taipan_storage_reallocate",
+    auto resize_storage = [&](llvm::Value* handle, llvm::Value* count, bool initial = false) {
+        auto operation = module.getOrInsertFunction(initial ? "__taipan_storage_init" : "__taipan_storage_reallocate",
             llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy(), builder.getInt64Ty()}, false));
         return builder.CreateCall(operation, {handle, count});
     };
@@ -362,7 +362,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         const auto stride = module.getDataLayout().getTypeAllocSize(vector_storage_type(builder, types, element, type(element))).getFixedValue();
         auto reserve = [&](llvm::Value* handle) {
             if (types.is_element_storage(value.type))
-                resize_storage(handle, call.arguments.empty() ? builder.getInt64(0) : argument(0));
+                resize_storage(handle, call.arguments.empty() ? builder.getInt64(0) : argument(0), true);
             return handle;
         };
         if ((types.get(element).kind == TypeKind::Struct || types.is_sum(element)) && types.is_resource(element))
@@ -373,7 +373,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
             llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty(), builder.getInt32Ty()}, false));
         return reserve(builder.CreateCall(create, {builder.getInt64(stride), builder.getInt32(kind)}));
     }
-    if (builtin == BuiltinId::VecLength || builtin == BuiltinId::VecAppend || builtin == BuiltinId::VecPop
+    if (builtin == BuiltinId::VecLength || builtin == BuiltinId::VecPop
         || builtin == BuiltinId::VecRead || builtin == BuiltinId::VecWrite || builtin == BuiltinId::StorageInitialize
         || builtin == BuiltinId::StorageCapacity || builtin == BuiltinId::StorageReallocate || builtin == BuiltinId::StorageRelease) {
         // All operands have already been evaluated. No element address is
@@ -403,8 +403,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         if (indexed) slot = at(position);
         else {
             const auto operation = module.getOrInsertFunction(
-                builtin == BuiltinId::StorageInitialize ? "__taipan_storage_prepare" :
-                builtin == BuiltinId::VecAppend ? "__taipan_vec_prepare_append" : "__taipan_vec_pop",
+                builtin == BuiltinId::StorageInitialize ? "__taipan_storage_prepare" : "__taipan_vec_pop",
                 llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));
             slot = builder.CreateCall(operation, {handle});
         }

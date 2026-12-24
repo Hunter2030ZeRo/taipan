@@ -456,7 +456,9 @@ def bad() -> None:
         xs.append(View(vec[:]))
     print(xs[0].data[0])""", "protected Vec"),
         (stored + "    print(old.read())", "transfer conflicts"),
-        (stored + "    rows.append(rows[0])", "transfer a borrowed"),
+        # The inlined grow path would invalidate the borrow before insertion.
+        (stored + "    rows.append(rows[0])", "borrowed resource is still live"),
+        (stored + "    other: auto = Vec[Row]()\n    other.append(rows[0])", "transfer a borrowed"),
         (stored + "    r: auto = rows[0]\n    r.item.add(1)", "borrowed"),
         (stored + """    r: auto = rows[0]
     rows[0] = Row(create(7))

@@ -121,7 +121,6 @@ Array decisions(const SourceMap& sources, const TypeStore& types, const TirFunct
             case BuiltinId::StorageRelease: event("storage_release"); break;
             case BuiltinId::StorageReallocate: event("storage_reallocate"); break;
             case BuiltinId::StorageInitialize: event("storage_initialize"); [[fallthrough]];
-            case BuiltinId::VecAppend:
             case BuiltinId::VecWrite:
                 if (memory.managed_identity && memory.managed_identity->boxes.moves.contains(id))
                     event("vec_adopt");

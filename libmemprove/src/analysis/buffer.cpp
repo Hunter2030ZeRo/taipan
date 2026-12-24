@@ -402,7 +402,6 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 case BuiltinId::StorageReallocate:
                 case BuiltinId::StorageInitialize:
                 case BuiltinId::StorageRelease:
-                case BuiltinId::VecAppend:
                 case BuiltinId::VecPop:
                 case BuiltinId::VecRead:
                 case BuiltinId::VecWrite:
@@ -426,17 +425,14 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                         owner = element;
                         element = tir.types.get(owner).parameters.front();
                     }
-                    const bool storage = tir.types.is_element_storage(owner);
-                    if ((op == BuiltinId::VecAppend && storage)
-                        || ((resize || op == BuiltinId::StorageInitialize || op == BuiltinId::StorageCapacity
-                             || op == BuiltinId::StorageRelease) && !storage)
-                        || (resize && arg(end) != tir.types.i64()))
+                    // Vec is transparent over Storage in TIR, including nested rows.
+                    if (resize && arg(end) != tir.types.i64())
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR storage contract", value.span);
                     const auto result = input || resize || op == BuiltinId::StorageRelease ? tir.types.void_type()
                         : op == BuiltinId::VecLength || op == BuiltinId::StorageCapacity ? tir.types.i64() : element;
                     // A folded Vec[str] initializer appends static UTF-8 bytes.
                     // Only a literal may use the non-owning representation.
-                    const bool literal = op == BuiltinId::VecAppend && element == tir.types.string()
+                    const bool literal = op == BuiltinId::StorageInitialize && element == tir.types.string()
                         && arg(end) == tir.types.string_literal()
                         && std::holds_alternative<TirStringLiteral>(function.values.at(arguments[end].value).kind);
                     if (value.type != result || (input && arg(end) != element && !literal))

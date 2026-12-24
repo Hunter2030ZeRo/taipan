@@ -1,5 +1,6 @@
 from alloc import Storage
 
+@follows(Sized, Indexable[T], MutableIndexable[T], Iterable[T])
 struct Vec[T]:
     items: Storage[T]
 

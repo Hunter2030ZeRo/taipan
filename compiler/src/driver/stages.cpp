@@ -167,7 +167,7 @@ bool StageCache::replay(const Ast& ast, const FunctionInfo& info, const Function
     key(environment_, fn, info);
     Inputs inputs{ast, model.types, functions, key, body.expressions, body.variables, body.assignments};
     if (!inputs.statements(fn.body)) return false;
-    body.key = digest("body-v1", key.bytes);
+    body.key = digest("body-v2", key.bytes);
     const auto data = store_.read(body.key);
     if (data.empty()) return false;
     // Decode the entire record before publishing any facts into the model.

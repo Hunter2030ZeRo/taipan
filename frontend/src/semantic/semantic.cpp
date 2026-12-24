@@ -316,6 +316,7 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
   }
   if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind)) {
     const auto owner = known_type(index->object);
+    if (owner && follows(*owner, "Indexable")) return sequence_method(*owner, "get").return_type;
     if (owner && model_.types.get(*owner).kind == TypeKind::HashMap) return model_.types.get(*owner).parameters.back();
     if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice || model_.types.is_vec(*owner))) return model_.types.get(*owner).parameters.front();
     return model_.types.string();
@@ -362,8 +363,7 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
           if (member->name == "take") return model_.types.get(*owner).parameters.front();
           return model_.types.void_type();
         }
-        if (member->name == "append") return model_.types.void_type();
-        if (member->name == "pop") return model_.types.get(*owner).parameters.front();
+        return vector_method(*owner, member->name, expr.span).return_type;
       }
       if (owner == model_.types.buffer()) {
         if (member->name == "read") return model_.types.u32();
@@ -526,6 +526,11 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     if (*shape.array_length != array->elements.size()) throw DiagnosticError(DiagnosticKind::Semantic, "array literal length does not match Array type", expr.span);
     const auto element = shape.parameters.front();
     for (const auto value : array->elements) expression(value, element);
+  } else if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind);
+             index && known_type(index->object) && struct_types_.contains(*known_type(index->object))) {
+    if (!follows(*known_type(index->object), "Indexable"))
+      throw DiagnosticError(DiagnosticKind::Semantic, "indexed read requires @follows(Indexable[T])", expr.span);
+    return expression(generics_->sequence_call(id, index->object, "get", {index->index}), expected);
   } else if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind);
              index && known_type(index->object) && model_.types.is_collection(*known_type(index->object))) {
     const auto owner = *known_type(index->object);
@@ -775,7 +780,8 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
       if (owner && model_.types.is_lock(*owner))
         throw DiagnosticError(DiagnosticKind::Semantic, "use lock operations only in a with block", expr.span);
       if (owner && model_.types.is_storage(*owner)) {
-        BuiltinId builtin;
+        std::optional<BuiltinId> builtin;
+        std::optional<AstFunctionId> vector_id;
         std::vector<TypeId> parameters{*owner};
         const bool vec = model_.types.is_vec(*owner);
         if (model_.types.is_box(*owner))
@@ -812,15 +818,10 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
           } else if (member->name == "release") builtin = BuiltinId::StorageRelease;
           else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Storage method: " + member->name, expr.span);
         } else if (vec) {
-          const auto element = model_.types.get(*owner).parameters.front();
-          if (member->name == "append") {
-            builtin = BuiltinId::VecAppend;
-            parameters.push_back(element);
-            type = model_.types.void_type();
-          } else if (member->name == "pop") {
-            builtin = BuiltinId::VecPop;
-            type = element;
-          } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Vec method: " + member->name, expr.span);
+          const auto signature = vector_method(*owner, member->name, expr.span);
+          vector_id = signature.id;
+          parameters = signature.parameters;
+          type = signature.return_type;
         } else if (member->name == "read") {
           builtin = BuiltinId::BufferRead; parameters.push_back(model_.types.i64()); type = model_.types.u32();
         } else if (member->name == "write") {
@@ -839,7 +840,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         if (builtin == BuiltinId::BufferWrite)
           if (std::holds_alternative<AstIntegerExpr>(ast_.expr(call.arguments[1]).kind) && model_.integer_literals.at(call.arguments[1]) > 255)
             throw DiagnosticError(DiagnosticKind::Semantic, "Buffer byte value must be between 0 and 255", ast_.expr(call.arguments[1]).span);
-        model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type(parameters, type), {}, {}, builtin, {}, {}, true});
+        model_.expressions.emplace(call.callee, ExpressionInfo{model_.types.function_type(parameters, type), {}, {}, builtin, {}, {}, true, {}, vector_id});
         if (expected) require_type(type, *expected, expr.span);
         model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
         return type;
@@ -1208,6 +1209,16 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
       narrowed_.erase(local.id);
       model_.assignments.emplace(id, VariableInfo{local.id, local.type});
     } else if (const auto* assign = std::get_if<AstFieldAssignStmt>(&stmt.kind)) {
+      if (const auto* index = std::get_if<AstIndexExpr>(&ast_.expr(assign->target).kind)) {
+        const auto owner = known_type(index->object);
+        if (owner && struct_types_.contains(*owner)) {
+          if (!follows(*owner, "MutableIndexable"))
+            throw DiagnosticError(DiagnosticKind::Semantic, "indexed assignment requires @follows(MutableIndexable[T])", stmt.span);
+          const auto call = generics_->sequence_call(assign->target, index->object, "set", {index->index, assign->value}, id);
+          (void)expression(call);
+          continue;
+        }
+      }
       const auto known = known_type(assign->target);
       if (known) expression(assign->value, known);
       const auto type = expression(assign->target);
@@ -1275,6 +1286,12 @@ unsigned Semantic::statements(const std::vector<AstStmtId> &body,
           expression(for_loop.iterable, iterable_type);
           model_.array_iterations.emplace(for_loop.iterable, *iterable_type);
           type = model_.types.get(*iterable_type).parameters.front();
+        } else if (iterable_type && struct_types_.contains(*iterable_type)) {
+          if (!follows(*iterable_type, "Iterable"))
+            throw DiagnosticError(DiagnosticKind::Semantic, "iteration requires @follows(Iterable[T])", stmt.span);
+          expression(for_loop.iterable, iterable_type);
+          model_.array_iterations.emplace(for_loop.iterable, *iterable_type);
+          type = sequence_method(*iterable_type, "get").return_type;
         } else type = range(for_loop.iterable);
         if (const auto found = locals_.find(for_loop.name); found != locals_.end()) {
           check_guard_rebind(found->second.id, stmt.span);
@@ -1500,6 +1517,17 @@ SemanticModel Semantic::analyze(const BodyReplay& replay) {
   pointer_access();
   receiver_effects();
   buffer_access();
+  for (const auto& structure : model_.structures) {
+    for (const auto& [name, method] : structure.methods) {
+      if ((name == "length" && follows(structure.type, "Sized"))
+          || (name == "get" && follows(structure.type, "Indexable"))
+          || ((name == "length" || name == "get") && follows(structure.type, "Iterable"))) {
+        if (model_.functions.at(method.value).parameters.front().access == AccessMode::InOut)
+          throw DiagnosticError(DiagnosticKind::Semantic, "sequence query requires a read-only receiver: " + name,
+                                ast_.function(method).span);
+      }
+    }
+  }
   task_access();
   return std::move(model_);
 }

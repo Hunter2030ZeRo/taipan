@@ -587,20 +587,58 @@ def main() -> None:
 컴파일 오류다. 단일 기본 블록 안에서 새로 만든 저장소의 길이와 용량을 확정할 수 있으면
 잘못된 접근도 컴파일할 때 진단한다. 호출·분기 등으로 수치를 모를 때는 실행 중 검사한다.
 
-### Taipan으로 구현한 `std.vec`
+### 시퀀스 프로토콜과 표준 벡터
 
-[소스](../std/vec.tp)의 `Vec[T]`는 `Storage[T]`를 필드로 갖는 일반 제네릭 구조체다.
-[실행 예제](../examples/storage-vector.tp)처럼 `from std.vec import vector`와
-`v: auto = vector[i32]()`를 쓴다. 타입을 직접 적을 때는 `from std.vec import Vec, vector`로
-가져와 `v: Vec[i32] = vector[i32]()`로 선언한다. `append`의 초기 용량 4와 두 배 성장,
-`reserve`, `shrink_to_fit`, `pop`, `get`, `set`, `view`, `release` 정책을 Taipan 코드에서 확인할 수 있다.
+**구현** · [표준 프로토콜](../std/sequence.tp)은 기본으로 사용할 수 있다. 구조체가
+`@follows(...)`로 명시한 기능만 활성화한다. 메서드 이름만 같으면 일반 메서드로 남는다.
 
-기존 내장 `Vec[T]()`은 계속 지원한다. 일반 구조체에서 길이는 `v.length()`, 인덱스 접근은
-`v.get(i)`와 `v.set(i, x)`, 순회는 `v.view()`를 쓴다. 이 모듈은 Stage 0의 hosted 환경에서
-일반 소스 모듈로 읽힌다. 기본 파일 리졸버는 프로젝트와 지정한 모듈 경로에서 찾은 뒤 빌드 시
-등록한 표준 라이브러리 소스 경로를 확인한다. 컴파일러를 옮길 때는 `std/vec.tp`가 있는
-트리의 루트를 `--module-path`로 지정할 수 있다. 사용자 정의 벡터의 `comptime` 평가와
-빌린 외부 핸들을 함수 경계 너머로 소비하는 호출은 아직 지원 범위 밖이다.
+| 프로토콜 | 필수 메서드 | 사용 |
+|---|---|---|
+| `Sized` | `length(self) -> i64` | `len(x)` |
+| `Indexable[T]` | `get(self, index: i64) -> T` | `x[i]` |
+| `MutableIndexable[T]` | `set(self, index: i64, value: T) -> None` | `x[i] = value` |
+| `Iterable[T]` | 위의 `length`와 `get` | `for item in x:` |
+
+```taipan
+@follows(Sized, Indexable[i32], MutableIndexable[i32], Iterable[i32])
+struct Scores:
+    data: Array[i32, 2]
+
+    def length(self) -> i64:
+        return 2
+
+    def get(self, index: i64) -> i32:
+        return self.data[index]
+
+    def set(self, index: i64, value: i32) -> None:
+        self.data[index] = value
+
+def main() -> None:
+    scores: auto = Scores([10, 20])
+    scores[0] = 22
+    values: auto = Vec[i32]()
+    for score in scores:
+        values.append(score)
+    assert(len(scores) == 2 and values[0] == 22)
+```
+
+`length`와 `get`은 수신자를 읽기 전용으로 사용한다. 순회 대상과 길이는 루프 진입 때
+각각 한 번 평가한다. 인덱스는 0부터 길이 직전까지 증가하며, `break`, `continue`,
+`else`는 배열과 같은 규칙을 따른다. 일반 구조체에서 음수 인덱스 해석과 경계 검사는
+`get`과 `set`이 담당한다. 위 예제는 배열의 검사를 그대로 이용한다.
+[제네릭 예제](../tests/native-sequence.tp)처럼 `def total[S: Iterable[i32]](items: S) -> i32`에
+직접 만든 타입과 `Vec[i32]`를 모두 넘길 수 있다.
+
+[표준 Vec](../std/vec.tp)는 `Storage[T]` 한 필드를 감싼 Taipan 제네릭 구조체다.
+`Vec[T]()`는 import 없이 쓴다. `from std.vec import Vec, vector`로 가져온 이름과 기존
+`vector[T]()`도 같은 타입을 만든다. `append`는 빈 저장소에 4칸을 마련하고 가득 차면
+용량을 두 배로 늘린다. `reserve(n)`은 최소 n칸을 확보하고 `shrink_to_fit()`은 길이에 맞춘다.
+`view()`는 전체 읽기 전용 슬라이스를 반환하고 `release()`는 원소와 저장 공간을 비운다.
+
+Stage 0는 두 표준 소스를 빌드에 포함하고 실행 코드의 벡터 메서드를 호출 위치의 TIR로
+펼친다. 벡터의 타입 식별과 생성, 슬라이스, 중첩 경로, 원소별 복제·이전·해제는 컴파일러가
+계속 담당한다. `comptime` 평가기는 기존 벡터 연산 범위를 유지한다. 사용자 시퀀스 문법과
+새 용량 메서드는 현재 실행 코드에서 지원한다.
 
 <a id="errors"></a>
 

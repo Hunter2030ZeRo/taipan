@@ -20,7 +20,7 @@ enum class SymbolKind {
 };
 
 enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, BufferRead, BufferWrite, BufferLength,
-  VecCreate, VecAppend, VecPop, VecRead, VecWrite, VecLength,
+  VecCreate, VecPop, VecRead, VecWrite, VecLength,
   BoxCreate, BoxGet, BoxSet, AllocAllocate, AllocDeallocate,
   SyncCreate, SyncRead, SyncWrite, SyncReplace, SyncUnlock,
   Float32, Float64, IntegerConvert, CharConvert, StringFromChar, Length, StringConcat, StringRepeat, StringIndex, StringSlice,
@@ -88,7 +88,7 @@ inline constexpr StorageAction storage_action(BuiltinId op) {
   case BuiltinId::StorageReallocate: return StorageAction::Reallocate;
   case BuiltinId::StorageRelease: return StorageAction::Release;
   case BuiltinId::StorageInitialize:
-  case BuiltinId::VecAppend: case BuiltinId::VecWrite: return StorageAction::StoreElement;
+  case BuiltinId::VecWrite: return StorageAction::StoreElement;
   case BuiltinId::VecPop: return StorageAction::TakeElement;
   default: return StorageAction::None;
   }

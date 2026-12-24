@@ -329,6 +329,10 @@ void Semantic::generic_bounds() {
             if (found == proto_names_.end()) throw DiagnosticError(DiagnosticKind::Semantic, "generic bound must be a proto", parameter.span);
             const auto protocol = model_.protocols.at(found->second.value).self_type;
             bool conforms = false;
+            if (model_.types.get(argument).kind == TypeKind::Vec && generics_->standard_protocol(bound.name)) {
+                const auto element = model_.types.get(argument).parameters.front();
+                conforms = bound.name == "Sized" || (bound.arguments.size() == 1 && resolve_type(bound.arguments.front()) == element);
+            }
             for (const auto& item : model_.conformances)
                 conforms |= item.type == argument && model_.protocols.at(item.proto.value).self_type == protocol;
             if (!conforms) throw DiagnosticError(DiagnosticKind::Semantic, "type argument does not follow required proto: " + std::string(model_.types.name(protocol)), instance.span);

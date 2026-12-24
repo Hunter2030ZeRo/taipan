@@ -6,6 +6,7 @@
 #include "alloc.hpp"
 #include "sync.hpp"
 #include "result.hpp"
+#include "taipan/semantic/prelude.hpp"
 #include <set>
 
 namespace taipan {
@@ -131,6 +132,28 @@ GenericContext::GenericContext(Ast& ast) : ast_(ast), source_storage_(std::make_
         functions.push_back(std::move(declaration));
     }
     for (auto& structure : structures) for (auto& method : structure.methods) method = methods.at(method);
+    for (const auto& protocol : prelude::protocols()) {
+        if (kinds_.contains(protocol.name)) continue;
+        reserve(protocol, 3);
+        standard_protocols_.insert(protocol.name);
+        source_storage_->add_proto(protocol);
+        if (protocol.generics.empty()) {
+            // Do not add unused prelude declarations to a consumer's AST.
+            const auto mentions = [&](const auto& declaration) {
+                for (const auto& p : declaration.generics)
+                    if (p.bound && p.bound->name == protocol.name) return true;
+                return false;
+            };
+            bool used = false;
+            for (const auto& d : source_.functions()) used |= mentions(d);
+            for (const auto& d : source_.structures()) used |= mentions(d);
+            for (const auto& d : source_.enums()) used |= mentions(d);
+            for (const auto& d : source_.protocols()) used |= mentions(d);
+            for (const auto& expr : source_.expressions())
+                if (const auto* name = std::get_if<AstNameExpr>(&expr.kind)) used |= name->name == protocol.name;
+            if (used) protocols.push_back(protocol);
+        }
+    }
     // An existing user type named Result retains its own nominal identity.
     if (!kinds_.contains("Result")) {
         auto result = standard_result();
@@ -365,6 +388,11 @@ void GenericContext::validate_contracts() const {
             }
             locals.emplace(parameter.name, token(type));
         }
+        auto sequence_bound = [&](const std::string& owner, const std::string& name) -> const AstNamedType* {
+            if (!parameters.contains(owner) || !standard_protocol(name)) return nullptr;
+            const auto& bound = parameters.at(owner)->bound;
+            return bound && bound->name == name ? &*bound : nullptr;
+        };
         std::function<std::string(AstExprId)> expression = [&](AstExprId id) -> std::string {
             const auto& value = source_.expr(id);
             if (const auto* name = std::get_if<AstNameExpr>(&value.kind)) {
@@ -470,7 +498,8 @@ void GenericContext::validate_contracts() const {
                             || std::holds_alternative<AstBoolExpr>(argument_kind) || std::holds_alternative<AstFloatExpr>(argument_kind)))
                             fail("concrete method argument cannot satisfy an arbitrary type parameter", source_.expr(argument).span);
                     }
-                    if (name && parameters.contains(type) && find_builtin(name->name)) fail("builtin on a type parameter requires a concrete type or proto operation", value.span);
+                    if (name && parameters.contains(type) && find_builtin(name->name)
+                        && !(name->name == "len" && sequence_bound(type, "Sized"))) fail("builtin on a type parameter requires a concrete type or proto operation", value.span);
                     if (target && index < target->parameters.size() && symbolic_types.contains(type)) {
                         const auto& formal = target->parameters[index].type;
                         bool generic = false;
@@ -514,6 +543,7 @@ void GenericContext::validate_contracts() const {
             } else if (const auto* index = std::get_if<AstIndexExpr>(&value.kind)) {
                 const auto owner = expression(index->object);
                 (void)expression(index->index);
+                if (const auto* bound = sequence_bound(owner, "Indexable")) return token(bound->arguments.at(0));
                 if (parameters.contains(owner)) fail("generic indexing requires a declared proto operation", value.span);
                 if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice" || symbolic_types.at(owner).name == "Vec" || symbolic_types.at(owner).name == alloc::storage.symbol)) return token(symbolic_types.at(owner).arguments.front());
             } else if (const auto* array = std::get_if<AstArrayExpr>(&value.kind)) {
@@ -562,7 +592,20 @@ void GenericContext::validate_contracts() const {
                         if (values.contains(node.name)) fail("cannot reassign a comptime parameter", source_.stmt(id).span);
                     (void)expression(node.value);
                 }
-                else if constexpr (std::is_same_v<T, AstFieldAssignStmt>) { (void)expression(node.target); (void)expression(node.value); }
+                else if constexpr (std::is_same_v<T, AstFieldAssignStmt>) {
+                    if (const auto* index = std::get_if<AstIndexExpr>(&source_.expr(node.target).kind)) {
+                        const auto owner = expression(index->object);
+                        if (parameters.contains(owner)) {
+                            if (!sequence_bound(owner, "MutableIndexable"))
+                                fail("generic indexed assignment requires MutableIndexable[T]", source_.stmt(id).span);
+                            (void)expression(index->index);
+                            (void)expression(node.value);
+                            return;
+                        }
+                    }
+                    (void)expression(node.target);
+                    (void)expression(node.value);
+                }
                 else if constexpr (std::is_same_v<T, AstPointerAssignStmt>) { (void)expression(node.pointer); (void)expression(node.value); }
                 else if constexpr (std::is_same_v<T, AstIfStmt>) {
                     if (parameters.contains(expression(node.condition))) fail("generic condition requires bool", source_.expr(node.condition).span);
@@ -576,7 +619,11 @@ void GenericContext::validate_contracts() const {
                     check_shadow(node.name, "loop binding", source_.stmt(id).span);
                     const auto iterable = expression(node.iterable);
                     const auto before = locals;
-                    if (!locals.contains(node.name)) locals[node.name] = symbolic_types.contains(iterable) && (symbolic_types.at(iterable).name == "Array" || symbolic_types.at(iterable).name == "Slice" || symbolic_types.at(iterable).name == "Vec" || symbolic_types.at(iterable).name == alloc::storage.symbol)
+                    const auto* bound = sequence_bound(iterable, "Iterable");
+                    if (!bound && parameters.contains(iterable))
+                        fail("generic iteration requires Iterable[T]", source_.stmt(id).span);
+                    if (!locals.contains(node.name)) locals[node.name] = bound ? token(bound->arguments.at(0))
+                        : symbolic_types.contains(iterable) && (symbolic_types.at(iterable).name == "Array" || symbolic_types.at(iterable).name == "Slice" || symbolic_types.at(iterable).name == "Vec" || symbolic_types.at(iterable).name == alloc::storage.symbol)
                         ? token(symbolic_types.at(iterable).arguments.front()) : token({"i64", source_.stmt(id).span});
                     body(node.body);
                     locals = before;

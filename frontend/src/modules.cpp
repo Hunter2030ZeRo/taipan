@@ -179,7 +179,8 @@ std::string qualified(const Unit& unit, std::string_view name) {
     if (!unit.prefix.empty()) return unit.prefix + "." + std::string(name);
     // A declaration in the entry module can shadow the prelude locally, but
     // must not change what Result or Vec means inside an imported module.
-    if ((name == "Result" || name == "Vec") && !unit.ast.module_imports.empty())
+    if ((name == "Result" || name == "Vec" || name == "Sized" || name == "Indexable"
+         || name == "MutableIndexable" || name == "Iterable") && !unit.ast.module_imports.empty())
         return "__taipan_module_0." + std::string(name);
     return std::string(name);
 }
@@ -234,7 +235,15 @@ struct Composer {
             }
             return space;
         }
+        // An explicit import (including an alias) and the prelude must
+        // denote the same type across module boundaries.
+        static constexpr ModuleExport vec_exports[]{{"Vec", "Vec"}, {"vector", "Vec"}};
+        static constexpr ModuleExport sequence_exports[]{
+            {"Sized", "Sized"}, {"Indexable", "Indexable"},
+            {"MutableIndexable", "MutableIndexable"}, {"Iterable", "Iterable"}};
         std::span<const ModuleExport> exports;
+        if (item.module == "std.vec") exports = vec_exports;
+        if (item.module == "std.sequence") exports = sequence_exports;
         if (item.module == alloc::module) exports = alloc::exports;
         if (item.module == ptr::module) exports = ptr::exports;
         if (item.module == bits::module) exports = bits::exports;

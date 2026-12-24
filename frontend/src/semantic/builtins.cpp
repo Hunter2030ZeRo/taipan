@@ -1,4 +1,5 @@
 #include "taipan/semantic/semantic.hpp"
+#include "taipan/semantic/generic.hpp"
 #include "taipan/semantic/math.hpp"
 #include "taipan/semantic/hosted.hpp"
 #include "statistics.hpp"
@@ -361,8 +362,9 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         const auto argument = call.arguments.front();
         const auto type = sequence_type(argument, model_.types.i64());
         const auto kind = model_.types.get(type).kind;
+        if (follows(type, "Sized")) return expression(generics_->sequence_call(id, argument, "length", {}), expected);
         if (kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer && kind != TypeKind::Vec && kind != TypeKind::Storage
-            && !model_.types.is_collection(type) && type != model_.types.string() && type != model_.types.string_literal()) fail("len requires str, Array, Slice, Buffer, Vec, HashMap or Set");
+            && !model_.types.is_collection(type) && type != model_.types.string() && type != model_.types.string_literal()) fail("len requires str, Array, Slice, Buffer, Vec, HashMap or Set, or @follows(Sized)");
         const auto source = type == model_.types.string_literal() ? model_.types.string() : type;
         expression(argument, source);
         check_runtime_symbols(expr.span);

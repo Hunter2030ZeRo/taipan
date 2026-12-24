@@ -106,8 +106,12 @@ void __taipan_storage_reallocate(void *handle, int64_t capacity) {
     Vec *v = handle;
     if (capacity < 0 || (uint64_t)capacity > SIZE_MAX)
         vec_error("Taipan runtime error: invalid storage capacity\n");
-    v->exact_capacity = 1;
     resize(v, (size_t)capacity);
+}
+
+void __taipan_storage_init(void *handle, int64_t capacity) {
+    ((Vec *)handle)->exact_capacity = 1;
+    __taipan_storage_reallocate(handle, capacity);
 }
 
 // Only generated code sees this address. Initialize an empty destination
@@ -177,9 +181,9 @@ void *__taipan_vec_clone(const void *handle) {
     Vec *copy = v->kind == TAIPAN_VEC_RECORD
         ? __taipan_vec_create_record(v->stride, records->clone, records->drop)
         : __taipan_vec_create(v->stride, v->kind);
-    // Capacity is observable for Storage, including an empty allocation.
+    // Capacity is observable for both Vec and Storage, even when empty.
     copy->exact_capacity = v->exact_capacity;
-    resize(copy, v->exact_capacity ? v->capacity : v->length);
+    resize(copy, v->capacity);
     if (!v->length) return copy;
     const size_t bytes = v->length * v->stride;
     copy->length = v->length;

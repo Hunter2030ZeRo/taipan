@@ -31,6 +31,7 @@ struct ExpressionInfo {
     std::optional<std::uint32_t> field{};
     bool receiver_call{};
     std::optional<TypeId> type_argument{};
+    std::optional<AstFunctionId> vector_method{};
 };
 
 struct VariableInfo {

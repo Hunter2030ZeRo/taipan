@@ -1,4 +1,5 @@
 #include "ir/tir.hpp"
+#include "vector.hpp"
 #include "taipan/semantic/hosted.hpp"
 
 #include "taipan/support/diagnostic.hpp"
@@ -322,6 +323,31 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
       }
       return row;
     };
+    auto pin_view = [&](ValueId object, Span span) {
+      const auto source_type = function.values.at(object.value).type;
+      if (tir.types.is_view_storage(source_type) || tir.types.is_buffer_array(source_type)) {
+        // A view can survive rebinding or a temporary owner's cleanup.
+        // Retain the handle only after evaluating all bounds: in a loop a
+        // bound can still read the previous view backed by this slot.
+        const auto* read = std::get_if<TirRead>(&function.values.at(object.value).kind);
+        if (auto* guard = read ? guard_for(read->place) : nullptr) {
+          // Pin this version through the guard, even if the binding is
+          // replaced. Evaluating bounds cannot rebind the local handle.
+          object = emit_value(*read, source_type, span, &guard->values);
+        } else {
+          const PlaceId slot{static_cast<std::uint32_t>(function.places.size())};
+          function.places.push_back({SymbolId{next_symbol++}, source_type, {}, span});
+          scopes.front().places.push_back(slot);
+          function.blocks.at(current->value).instructions.push_back(TirAssign{slot, object, span});
+        }
+      }
+      return object;
+    };
+    auto vector_call = [&](AstFunctionId method, const std::vector<ValueId>& path, const std::vector<ValueId>& args,
+                           TypeId owner, Span span) {
+      return inline_vector_method(method, path, args, tir.types.get(owner).parameters.front(), span,
+                                  function, tir.types, current, next_symbol, new_block, emit_value, pin_view);
+    };
     auto store_element = [&](std::vector<ValueId> path, ValueId item, Span span) {
       path.push_back(item);
       return emit_value(TirBuiltinCall{BuiltinId::VecWrite, std::move(path)}, tir.types.void_type(), span);
@@ -428,7 +454,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
             const auto field = text && semantics.expressions.at(item).type == tir.types.string()
                 ? emit_value(TirStringLiteral{text->value}, tir.types.string_literal(), expr.span)
                 : expression(item);
-            emit_value(TirBuiltinCall{BuiltinId::VecAppend, {vec, field}}, tir.types.void_type(), expr.span);
+            vector_call(prelude::vector().methods.at("append"), {vec}, {field}, resolved.type, expr.span);
           }
           return finish(vec);
         }
@@ -437,7 +463,12 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
         kind = TirArray{std::move(elements)};
       } else if (const auto* value = std::get_if<AstIndexExpr>(&expr.kind)) {
         const auto source_type = semantics.expressions.at(value->object).type;
-        if (tir.types.is_vec(source_type)) kind = TirBuiltinCall{BuiltinId::VecRead, vector_path(id)};
+        if (tir.types.get(source_type).kind == TypeKind::Vec) {
+          const auto path = vector_path(value->object);
+          return finish(vector_call(prelude::vector().methods.at("get"), path,
+                                    {expression(value->index)}, source_type, expr.span));
+        }
+        if (tir.types.is_element_storage(source_type)) kind = TirBuiltinCall{BuiltinId::VecRead, vector_path(id)};
         else {
           const auto object = expression(value->object), index = expression(value->index);
           if (tir.types.is_collection(source_type)) kind = TirBuiltinCall{BuiltinId::MapRead, {object, index}};
@@ -455,23 +486,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           const auto start = value->start ? std::optional{expression(*value->start)} : std::nullopt;
           const auto stop = value->stop ? std::optional{expression(*value->stop)} : std::nullopt;
           const auto step = value->step ? std::optional{expression(*value->step)} : std::nullopt;
-          const auto source_type = function.values.at(object.value).type;
-          if (tir.types.is_view_storage(source_type) || tir.types.is_buffer_array(source_type)) {
-            // A view can survive rebinding or a temporary owner's cleanup.
-            // Retain the handle only after evaluating all bounds: in a loop a
-            // bound can still read the previous view backed by this slot.
-            const auto* read = std::get_if<TirRead>(&function.values.at(object.value).kind);
-            if (auto* guard = read ? guard_for(read->place) : nullptr) {
-              // Pin this version through the guard, even if the binding is
-              // replaced. Evaluating bounds cannot rebind the local handle.
-              object = emit_value(*read, source_type, expr.span, &guard->values);
-            } else {
-              const PlaceId slot{static_cast<std::uint32_t>(function.places.size())};
-              function.places.push_back({SymbolId{next_symbol++}, source_type, {}, expr.span});
-              scopes.front().places.push_back(slot);
-              function.blocks.at(current->value).instructions.push_back(TirAssign{slot, object, expr.span});
-            }
-          }
+          object = pin_view(object, expr.span);
           kind = TirSlice{object, start, stop, step, std::move(path)};
         } else {
           std::vector<ValueId> arguments{expression(value->object)};
@@ -539,7 +554,15 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
         WriteBack write_back;
         if (callee.receiver_call) {
           const auto object = std::get<AstMemberExpr>(ast.expr(value->callee).kind).object;
-          if (callee.builtin == BuiltinId::VecAppend || callee.builtin == BuiltinId::VecPop
+          if (callee.vector_method) {
+            const auto method = *callee.vector_method;
+            const auto path = vector_path(object, prelude::vector().writes(method) ? &write_back : nullptr);
+            for (const auto argument : value->arguments) arguments.push_back(expression(argument));
+            const auto result = vector_call(method, path, arguments, semantics.expressions.at(object).type, expr.span);
+            commit_element(std::move(write_back), path.front(), expr.span);
+            return finish(result);
+          }
+          if (callee.builtin == BuiltinId::VecPop
               || callee.builtin == BuiltinId::StorageInitialize || callee.builtin == BuiltinId::StorageReallocate
               || callee.builtin == BuiltinId::StorageRelease)
             arguments = vector_path(object, &write_back);
@@ -550,7 +573,13 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           else arguments.push_back(expression(object));
         }
         const auto* hosted = callee.builtin ? hosted_function(*callee.builtin) : nullptr;
-        if (callee.builtin == BuiltinId::VecLength) arguments = vector_path(value->arguments.at(0));
+        if (callee.builtin == BuiltinId::VecLength) {
+          const auto object = value->arguments.at(0);
+          const auto owner = semantics.expressions.at(object).type;
+          arguments = vector_path(object);
+          if (tir.types.get(owner).kind == TypeKind::Vec)
+            return finish(vector_call(prelude::vector().methods.at("length"), arguments, {}, owner, expr.span));
+        }
         else for (const auto argument : value->arguments) {
           auto input = expression(argument);
           // Normalize each operand before evaluating the next one. In particular,
@@ -712,7 +741,12 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
               index && tir.types.is_vec(semantics.expressions.at(index->object).type)) {
             WriteBack writes;
             auto path = vector_path(assign->target, &writes);
-            store_element(std::move(path), value, stmt.span);
+            const auto owner = semantics.expressions.at(index->object).type;
+            if (tir.types.get(owner).kind == TypeKind::Vec) {
+              const auto subscript = path.back();
+              path.pop_back();
+              vector_call(prelude::vector().methods.at("set"), path, {subscript, value}, owner, stmt.span);
+            } else store_element(std::move(path), value, stmt.span);
             commit_element(std::move(writes), value, stmt.span);
             end_scope();
             continue;
@@ -833,12 +867,20 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
         } else if (const auto *loop = std::get_if<AstForStmt>(&stmt.kind)) {
           if (const auto array = semantics.array_iterations.find(loop->iterable); array != semantics.array_iterations.end()) {
             const auto saved = expression(loop->iterable);
-            const auto element = tir.types.get(array->second).parameters.front();
+            const StructInfo* sequence = nullptr;
+            if (tir.types.get(array->second).kind == TypeKind::Struct)
+              for (const auto& structure : semantics.structures)
+                if (structure.type == array->second) sequence = &structure;
+            const auto element = sequence ? semantics.functions.at(sequence->methods.at("get").value).return_type
+                                          : tir.types.get(array->second).parameters.front();
             const auto span = ast.expr(loop->iterable).span;
             const auto zero = emit_value(TirInteger{0}, tir.types.i64(), span);
             const bool slice = tir.types.get(array->second).kind == TypeKind::Slice;
             const bool vec = tir.types.is_vec(array->second);
-            const auto length = (slice || vec) ? emit_value(TirBuiltinCall{vec ? BuiltinId::VecLength : BuiltinId::Length, {saved}}, tir.types.i64(), span)
+            const bool standard = tir.types.get(array->second).kind == TypeKind::Vec;
+            const auto length = standard ? vector_call(prelude::vector().methods.at("length"), {saved}, {}, array->second, span)
+                : sequence ? emit_value(TirCall{sequence->methods.at("length"), {saved}}, tir.types.i64(), span)
+                : (slice || vec) ? emit_value(TirBuiltinCall{vec ? BuiltinId::VecLength : BuiltinId::Length, {saved}}, tir.types.i64(), span)
                 : emit_value(TirInteger{*tir.types.get(array->second).array_length}, tir.types.i64(), span);
             const PlaceId counter{static_cast<std::uint32_t>(function.places.size())};
             function.places.push_back({SymbolId{next_symbol++}, tir.types.i64(), {}, span});
@@ -858,7 +900,9 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
             auto advance_to = [&] { if (!advance) advance = new_block(); return *advance; };
             loops.push_back({advance_to, [&] { if (!broken) broken = new_block(); return *broken; }, scopes.size()});
             current = body_entry;
-            assign_place(target, vec ? emit_value(TirBuiltinCall{BuiltinId::VecRead, {saved, index}}, element, span)
+            assign_place(target, standard ? vector_call(prelude::vector().methods.at("get"), {saved}, {index}, array->second, span)
+                : sequence ? emit_value(TirCall{sequence->methods.at("get"), {saved, index}}, element, span)
+                : vec ? emit_value(TirBuiltinCall{BuiltinId::VecRead, {saved, index}}, element, span)
                 : slice ? emit_value(TirSliceIndex{saved, index}, element, span)
                 : emit_value(TirArrayIndex{saved, index}, element, span), stmt.span);
             statements(loop->body);

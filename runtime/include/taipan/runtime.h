@@ -81,6 +81,7 @@ void *__taipan_vec_data(void *handle);
 void __taipan_vec_free(void *handle);
 int64_t __taipan_vec_length(const void *handle);
 int64_t __taipan_storage_capacity(const void *handle);
+void __taipan_storage_init(void *handle, int64_t capacity);
 void __taipan_storage_reallocate(void *handle, int64_t capacity);
 void *__taipan_storage_prepare(void *handle);
 void __taipan_storage_commit(void *handle);

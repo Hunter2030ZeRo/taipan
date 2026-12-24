@@ -45,6 +45,9 @@ private:
     void declarations();
     FunctionSymbol signature(const AstFunction& function, AstFunctionId id);
     std::string function_name(const AstFunction& function) const;
+    bool follows(TypeId type, const std::string& protocol) const;
+    const FunctionSymbol& sequence_method(TypeId type, const std::string& method) const;
+    FunctionSymbol vector_method(TypeId owner, const std::string& name, Span span);
     const FunctionSymbol* member_function(const AstMemberExpr& member);
     std::optional<TypeId> member_owner(AstExprId id);
     TypeId resolve_type(const AstNamedType& type);
