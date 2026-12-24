@@ -1,6 +1,7 @@
 #include "driver/driver.hpp"
 #include "driver/stages.hpp"
 #include "driver/memory_report.hpp"
+#include "driver/verify.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -160,17 +161,28 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
     }
   }
   if (uses_cpp) *uses_cpp = imports.uses_cpp();
-  if (!test.empty()) {
+  const bool verifying = output == OutputKind::Verify;
+  std::vector<AstFunctionId> contracts;
+  if (verifying || !test.empty()) {
+    for (const auto& [id, symbol] : frontend.semantics.contract_results) {
+      const auto& fn = frontend.ast.function(id);
+      if (frontend.sources.primary(fn.span) && (test.empty() || fn.name == test)) contracts.push_back(id);
+    }
+  }
+  if (!verifying && !test.empty()) {
     bool found = false;
     for (const auto& function : frontend.semantics.functions)
       if (function.test && frontend.ast.function(function.id).name == test) found = true;
     if (!found) throw DiagnosticError(DiagnosticKind::Semantic, "unknown test: " + std::string(test), {});
   }
-  const auto tir = stages.lower(frontend);
+  // Adapters have no source body or persistent cache entry.
+  const auto tir = contracts.empty() ? stages.lower(frontend)
+      : lower_tir(frontend.ast, frontend.semantics, {}, contracts);
   stats.tir = elapsed(clock);
   const auto analysis = stages.analyze(tir, {stats.limit, &stats.analysis_threads});
   stats.analysis = elapsed(clock);
-  const auto plan = stages.plan(tir, analysis);
+  const auto plan = contracts.empty() ? stages.plan(tir, analysis) : plan_memory(tir, analysis);
+  if (verifying) return verify_contracts(tir, contracts.size());
   stats.plan = elapsed(clock);
   for (const auto span : plan.automatic_task_joins) {
     const auto location = frontend.sources.locate(span);
@@ -181,7 +193,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
   const auto bridges = output == OutputKind::Object || output == OutputKind::Llvm ? imports.compile_bridges() : std::vector<std::string>{};
   // Group current definitions by source, including specializations.
   IncrementalCodegen* incremental = nullptr;
-  if (partitions && options.incremental.value_or(tir.functions.size() > 1)) {
+  if (contracts.empty() && partitions && options.incremental.value_or(tir.functions.size() > 1)) {
     if (options.thin_lto) stats.incremental.status = "thin-lto";
     else if (!bridges.empty()) stats.incremental.status = "foreign-bridge";
     else {
@@ -194,7 +206,9 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
       }
     }
   }
-  const auto llvm = emit_llvm(tir, plan, output == OutputKind::Object, test.empty() ? "main" : test, bridges,
+  const auto entry = contracts.empty() ? (test.empty() ? std::string_view("main") : test)
+                                       : std::string_view(tir.functions.back().name);
+  const auto llvm = emit_llvm(tir, plan, output == OutputKind::Object, entry, bridges,
       {options.thin_lto, stats.limit, &stats.codegen_units, target.triple, incremental}, partitions);
   stats.backend = elapsed(clock);
   if (!statistics) report(stats, options);

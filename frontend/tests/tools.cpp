@@ -68,6 +68,13 @@ int main() {
         reject("@property\ndef f(x: Vec[Vec[u8]]) -> None:\n    return\n", "inputs");
         reject("@property\ndef f[T](x: T) -> None:\n    return\n", "concrete");
         reject("@property\n@test\ndef f(x: i8) -> None:\n    return\n", "conflicting");
+        reject("@requires(x)\ndef f(x: i32) -> i32:\n    return x\n", "expected bool");
+        reject("@requires\ndef f(x: i32) -> None:\n    return\n", "one boolean expression");
+        reject("@ensures(True, False)\ndef f(x: i32) -> None:\n    return\n", "one boolean expression");
+        reject("@requires(result > 0)\ndef f(x: i32) -> i32:\n    return x\n", "pure expression");
+        reject("@ensures(result)\ndef f(x: bool) -> None:\n    return\n", "pure expression");
+        reject("@requires(True)\ndef f(result: bool) -> bool:\n    return result\n", "reserved");
+        reject("@ensures(print(x))\ndef f(x: i32) -> None:\n    return\n", "pure expression");
         reject("@property(5)\ndef f(x: i8) -> None:\n    return\n", "does not accept");
         reject("struct A:\n    @property\n    def f(self, x: i32) -> None:\n        return\n", "top-level");
         reject("@test\ndef f(a: i32) -> None:\n    return\n", "no parameters");

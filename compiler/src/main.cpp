@@ -15,13 +15,15 @@ int main(int argc, char** argv) {
     taipan::OutputKind output = taipan::OutputKind::Executable;
     std::string input_path;
     std::string output_path;
-    std::string test;
+    std::string test, verify_function;
     taipan::CompileOptions options;
     bool build_inputs = false;
+    bool verify_requested = false;
+    unsigned output_modes = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--help") {
-            std::cout << "usage: taipanc [--check | --emit-llvm | --emit-object | --emit-executable | --explain-memory] source.tp [-o output] [--test name]\n";
+            std::cout << "usage: taipanc [--verify[=name] | --check | --emit-llvm | --emit-object | --emit-executable | --explain-memory] source.tp [-o output] [--test name]\n";
             std::cout << "default: executable output beside source, using its name without the extension\n";
             std::cout << "--build-inputs: report native link and compiler library inputs as JSON\n";
             std::cout << "--explain-memory=json: emit a versioned libmemprove report with source locations\n";
@@ -62,13 +64,22 @@ int main(int argc, char** argv) {
         else if (argument == "--incremental" || argument == "--no-incremental")
             options.incremental = argument == "--incremental";
         else if (argument == "--time-report") options.time_report = true;
-        else if (argument == "--check") output = taipan::OutputKind::Check;
-        else if (argument == "--build-inputs") { build_inputs = true; output = taipan::OutputKind::Check; }
-        else if (argument == "--emit-llvm") output = taipan::OutputKind::Llvm;
-        else if (argument == "--emit-object") output = taipan::OutputKind::Object;
-        else if (argument == "--emit-executable") output = taipan::OutputKind::Executable;
-        else if (argument == "--explain-memory") output = taipan::OutputKind::Memory;
-        else if (argument == "--explain-memory=json") output = taipan::OutputKind::MemoryJson;
+        else if (argument == "--verify" || argument.starts_with("--verify=")) {
+            ++output_modes;
+            verify_requested = true;
+            output = taipan::OutputKind::Verify;
+            if (argument != "--verify") {
+                verify_function = argument.substr(9);
+                if (verify_function.empty()) { std::cerr << "expected contract function name\n"; return 2; }
+            }
+        }
+        else if (argument == "--check") { ++output_modes; output = taipan::OutputKind::Check; }
+        else if (argument == "--build-inputs") { ++output_modes; build_inputs = true; output = taipan::OutputKind::Check; }
+        else if (argument == "--emit-llvm") { ++output_modes; output = taipan::OutputKind::Llvm; }
+        else if (argument == "--emit-object") { ++output_modes; output = taipan::OutputKind::Object; }
+        else if (argument == "--emit-executable") { ++output_modes; output = taipan::OutputKind::Executable; }
+        else if (argument == "--explain-memory") { ++output_modes; output = taipan::OutputKind::Memory; }
+        else if (argument == "--explain-memory=json") { ++output_modes; output = taipan::OutputKind::MemoryJson; }
         else if (argument == "-o" && i + 1 < argc) output_path = argv[++i];
         else if (argument == "--module-path" && i + 1 < argc) options.module_paths.push_back(argv[++i]);
         else if ((argument == "-I" || argument == "-D" || argument == "-L" || argument == "-l" || argument == "--link-object") && i + 1 < argc) {
@@ -87,6 +98,10 @@ int main(int argc, char** argv) {
         }
         else if (!argument.empty() && argument[0] != '-' && input_path.empty()) input_path = argument;
         else { std::cerr << "invalid argument: " << argument << '\n'; return 2; }
+    }
+    if (verify_requested && output_modes != 1) {
+        std::cerr << "--verify cannot be combined with another output mode\n";
+        return 2;
     }
     if (input_path.empty()) {
         if (build_inputs && output_path.empty() && test.empty()) {
@@ -118,6 +133,9 @@ int main(int argc, char** argv) {
         std::cerr << "output must not overwrite source\n";
         return 2;
     }
+    if (!output_path.empty() && output == taipan::OutputKind::Verify) {
+        std::cerr << "--verify does not produce an output file\n"; return 2;
+    }
     if (!output_path.empty() && output == taipan::OutputKind::Check) {
         std::cerr << "--check does not produce an output file\n";
         return 2;
@@ -138,7 +156,11 @@ int main(int argc, char** argv) {
             }
             return result.retCode;
         }
-        const auto result = taipan::compile(source, output, {}, options);
+        const auto result = taipan::compile(source, output, verify_function, options);
+        if (output == taipan::OutputKind::Verify && result.empty()) {
+            std::cerr << "no matching contracts found\n";
+            return 3;
+        }
         if (output_path.empty()) std::cout << result;
         else {
             std::ofstream file(output_path, std::ios::binary);

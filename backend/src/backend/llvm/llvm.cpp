@@ -1774,7 +1774,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
     }
     llvm::Function* wrapped_entry = nullptr;
     if (auto* source_main = module.getFunction(llvm::StringRef(entrypoint.data(), entrypoint.size()));
-            source_main && source_main->getReturnType()->isVoidTy()) {
+            source_main && (source_main->getReturnType()->isVoidTy() || entrypoint.starts_with(".contract."))) {
         const bool property = !source_main->arg_empty();
         if (property && entrypoint == "main")
             throw DiagnosticError(DiagnosticKind::Internal, "None main with parameters reached LLVM backend", {});
@@ -1815,12 +1815,15 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                 } else args.push_back(builder.CreateTruncOrBitCast(value, type(element)));
             }
         }
-        builder.CreateCall(source_main, args);
+        auto* accepted = builder.CreateCall(source_main, args);
         for (auto* vector : vectors) {
             auto drop = module.getOrInsertFunction("__taipan_vec_free", builder.getVoidTy(), builder.getPtrTy());
             builder.CreateCall(drop, {vector});
         }
-        builder.CreateRet(builder.getInt32(0));
+        // Exit 77 indicates an input outside the contract, never a pass.
+        if (entrypoint.starts_with(".contract."))
+            builder.CreateRet(builder.CreateSelect(accepted, builder.getInt32(0), builder.getInt32(77)));
+        else builder.CreateRet(builder.getInt32(0));
     }
     for (const auto& path : bridges) {
         auto buffer = llvm::MemoryBuffer::getFile(path);

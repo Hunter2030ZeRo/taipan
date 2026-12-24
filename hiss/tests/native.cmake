@@ -331,3 +331,91 @@ execute_process(COMMAND "${HISS}" test --compiler "${COMPILER}" --tools "${TOOLS
 if(NOT status EQUAL 0 OR NOT printed MATCHES "1 passed; 0 failed")
     message(FATAL_ERROR "property vector replay: ${status}: ${printed}: ${errors}")
 endif()
+
+# A single definition supplies both the executable property and the proof obligation.
+set(contracts "${WORK}/with spaces/contracts.tp")
+file(WRITE "${contracts}" [=[@requires(lo <= hi)
+@ensures(result >= lo and result <= hi)
+def midpoint(lo: u32, hi: u32) -> u32:
+    return lo + (hi - lo) // 2
+
+@property
+@requires(x != 0 and 5 // x >= 0)
+@ensures(result >= 0)
+def quotient(x: i8) -> i8:
+    return 5 // x
+
+@requires(len(xs) > 0)
+@ensures(result > 0)
+def length(xs: Vec[i16]) -> i64:
+    return len(xs)
+
+@requires(x >= 0)
+@ensures(result >= x)
+def buggy(x: i32) -> i32:
+    return x - 1
+
+@requires(a <= b)
+@ensures(result >= a and result <= b)
+def overflow(a: u32, b: u32) -> u32:
+    return (a + b) // 2
+
+def helper(x: i8) -> i8:
+    if x < 0:
+        return -x
+    return x
+
+@requires(x != -128)
+@ensures(result == abs(x))
+def magnitude(x: i8) -> i8:
+    return helper(x)
+
+@ensures(result == x)
+def negative(x: i64) -> i64:
+    if x == -9223372036854775808:
+        return 5
+    return x
+
+@requires(x < 0)
+def empty(x: u8) -> None:
+    return
+
+@requires(x > 0)
+def loop(x: i32) -> i32:
+    while x > 0:
+        x = x - 1
+    return x
+]=])
+function(contract_check command name expected pattern)
+    execute_process(COMMAND "${HISS}" "${command}" --compiler "${COMPILER}" --tools "${TOOLS}"
+        "${contracts}" --function "${name}" ${ARGN}
+        RESULT_VARIABLE status OUTPUT_VARIABLE printed ERROR_VARIABLE errors TIMEOUT 30)
+    set(report "${printed}${errors}")
+    if(NOT status EQUAL expected OR NOT report MATCHES "${pattern}")
+        message(FATAL_ERROR "contract ${command} ${name}: ${status}: ${report}")
+    endif()
+    set(contract_output "${report}" PARENT_SCOPE)
+endfunction()
+
+contract_check(test midpoint 0 "16 cases, seed 9, [0-9]+ discarded" --cases 16 --seed 9)
+contract_check(test quotient 0 "1 passed" --cases 10 --seed 9)
+contract_check(test length 0 "1 passed" --replay "[[3]]")
+contract_check(test buggy 1 "counterexample \\[0\\]" --cases 4 --seed 9)
+contract_check(test buggy 1 "does not satisfy @requires" --replay "[-1]")
+contract_check(test empty 1 "insufficient inputs" --cases 1 --seed 9)
+contract_check(verify missing 1 "no matching contracts")
+if(HAS_Z3)
+    contract_check(verify midpoint 0 "PROVED midpoint")
+    contract_check(verify quotient 0 "PROVED quotient")
+    contract_check(verify buggy 1 "FAILED buggy .*@ensures failed")
+    contract_check(verify magnitude 0 "PROVED magnitude")
+    contract_check(verify negative 1 "counterexample \\[-9223372036854775808\\]")
+    contract_check(verify empty 1 "EMPTY empty")
+    contract_check(verify loop 1 "UNKNOWN loop")
+    contract_check(verify length 1 "UNKNOWN length")
+    contract_check(verify overflow 1 "FAILED overflow .*integer overflow")
+    string(REGEX MATCH "\\[[0-9]+,[0-9]+\\]" example "${contract_output}")
+    contract_check(test overflow 1 "Taipan integer error: .*overflow" --replay "${example}")
+else()
+    contract_check(verify midpoint 1 "UNKNOWN midpoint .*Z3")
+endif()

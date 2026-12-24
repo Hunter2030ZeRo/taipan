@@ -1,0 +1,12 @@
+@requires(lo <= hi)
+@ensures(lo <= result and result <= hi)
+@ensures(result == lo + (hi - lo) // 2)
+def midpoint(lo: u32, hi: u32) -> u32:
+    return lo + (hi - lo) // 2
+
+@ensures(result >= a and result >= b)
+@ensures(result == a or result == b)
+def larger(a: i32, b: i32) -> i32:
+    if a > b:
+        return a
+    return b

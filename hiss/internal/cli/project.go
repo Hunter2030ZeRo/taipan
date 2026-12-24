@@ -256,7 +256,7 @@ func (o *options) applyProject(m projectFile) error {
 			if o.output == "" {
 				o.output = filepath.Join(o.outputDir, name)
 			}
-		case "check", "test", "lint", "fmt":
+		case "check", "verify", "test", "lint", "fmt":
 			o.files = roots
 		}
 	}

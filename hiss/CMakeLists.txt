@@ -15,6 +15,7 @@ if(BUILD_TESTING)
     set_tests_properties(hiss_unit PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     if(TARGET taipanc AND TAIPAN_NATIVE_ELF_LINK)
         add_test(NAME hiss_native COMMAND ${CMAKE_COMMAND}
+            -DHAS_Z3=${TAIPAN_HAS_Z3}
             -DHISS=${HISS_EXECUTABLE}
             -DCOMPILER=$<TARGET_FILE:taipanc>
             -DTOOLS=$<TARGET_FILE:taipan-tools>

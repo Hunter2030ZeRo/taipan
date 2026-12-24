@@ -9,7 +9,7 @@
 
 namespace taipan {
 
-enum class OutputKind { Check, Llvm, Object, Memory, Executable, MemoryJson };
+enum class OutputKind { Check, Llvm, Object, Memory, Executable, MemoryJson, Verify };
 struct CompileOptions : ImportOptions {
     std::vector<std::string> library_paths, libraries, objects;
     std::vector<std::string> module_paths;

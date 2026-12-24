@@ -1447,8 +1447,16 @@ SemanticModel Semantic::analyze(const BodyReplay& replay) {
             && model_.types.get(signature.parameters[i]).kind != TypeKind::Pointer)
           throw DiagnosticError(DiagnosticKind::Semantic, "foreign memory contract requires a pointer parameter", function.parameters[i].span);
     }
+    const bool contracted = std::ranges::any_of(function.attributes, [](const auto& attr) {
+      return attr.name == "requires" || attr.name == "ensures";
+    });
     unsigned extern_attributes = 0;
     for (const auto &attribute : function.attributes) {
+      if (attribute.name == "requires" || attribute.name == "ensures") {
+        if (attribute.arguments.size() != 1)
+          throw DiagnosticError(DiagnosticKind::Semantic, "@" + attribute.name + " requires one boolean expression", attribute.span);
+        continue;
+      }
       if (attribute.name == "reads" || attribute.name == "writes" || attribute.name == "read_write" || attribute.name == "noescape") {
         if (!function.foreign || attribute.arguments.empty())
           throw DiagnosticError(DiagnosticKind::Semantic, "memory contract requires an external function and pointer parameter names", attribute.span);
@@ -1495,7 +1503,7 @@ SemanticModel Semantic::analyze(const BodyReplay& replay) {
           throw DiagnosticError(DiagnosticKind::Semantic, "duplicate test attribute or conflicting @test and @property", attribute.span);
         if (attribute.name == "property") {
           if (function.owner || function.name == "main" || function.parameters.empty()
-              || result.return_type != model_.types.void_type())
+              || (!contracted && result.return_type != model_.types.void_type()))
             throw DiagnosticError(DiagnosticKind::Semantic,
                 "@property requires a top-level function other than main with parameters returning None", attribute.span);
           for (std::size_t i = 0; i < signature.parameters.size(); ++i) {
@@ -1525,6 +1533,56 @@ SemanticModel Semantic::analyze(const BodyReplay& replay) {
       }
         result.parameters.push_back({symbol, type, model_.types.is_resource(type) ? AccessMode::Let : AccessMode::Inferred});
       if (i == 0 && signature.receiver) receiver_ = symbol;
+    }
+    if (contracted) {
+      auto scalar = [&](TypeId type) { return model_.types.is_integer(type) || type == model_.types.boolean(); };
+      if (function.foreign || function.owner || function.name == "main" || function.parameters.empty()
+          || (!scalar(result.return_type) && result.return_type != model_.types.void_type()))
+        throw DiagnosticError(DiagnosticKind::Semantic,
+            "contracts require a concrete top-level function with parameters returning an integer, bool or None", function.span);
+      for (const auto& p : result.parameters) {
+        const auto& type = model_.types.get(p.type);
+        if (!scalar(p.type) && !(type.kind == TypeKind::Vec && scalar(type.parameters.front())))
+          throw DiagnosticError(DiagnosticKind::Semantic, "contract inputs must be integers, bool or Vec of these types", function.span);
+      }
+      if (locals_.contains("result"))
+        throw DiagnosticError(DiagnosticKind::Semantic, "'result' is reserved for the contract return value", function.span);
+      const SymbolId returned{next_symbol_++};
+      model_.contract_results.emplace(result.id, returned);
+      result.test = true;
+      // Only inspect values. Never execute user functions or side effects
+      // while filtering a generated case or checking a postcondition.
+      const auto pure = [&](auto&& self, AstExprId id) -> void {
+        const auto& expr = ast_.expr(id);
+        const auto& kind = expr.kind;
+        if (std::holds_alternative<AstIntegerExpr>(kind) || std::holds_alternative<AstBoolExpr>(kind)) return;
+        if (const auto* name = std::get_if<AstNameExpr>(&kind); name && locals_.contains(name->name)) return;
+        if (const auto* b = std::get_if<AstBinaryExpr>(&kind)) {
+          if (b->op != BinaryOp::Divide) { self(self, b->lhs); self(self, b->rhs); return; }
+        }
+        if (const auto* n = std::get_if<AstNegateExpr>(&kind)) return self(self, n->operand);
+        if (const auto* n = std::get_if<AstNotExpr>(&kind)) return self(self, n->operand);
+        if (const auto* n = std::get_if<AstBitNotExpr>(&kind)) return self(self, n->operand);
+        if (const auto* call = std::get_if<AstCallExpr>(&kind)) {
+          const auto* name = std::get_if<AstNameExpr>(&ast_.expr(call->callee).kind);
+          if (name && !functions_.contains(name->name) && (name->name == "len" || name->name == "min"
+              || name->name == "max" || name->name == "abs")) {
+            for (auto arg : call->arguments) self(self, arg);
+            return;
+          }
+        }
+        throw DiagnosticError(DiagnosticKind::Semantic,
+            "contract requires a pure expression over parameters and (in @ensures) result", expr.span);
+      };
+      for (const auto& attr : function.attributes) {
+        if (attr.name != "requires" && attr.name != "ensures") continue;
+        if (attr.name == "ensures" && result.return_type != model_.types.void_type())
+          locals_.emplace("result", LocalSymbol{returned, result.return_type});
+        const auto condition = attr.arguments.front();
+        pure(pure, condition);
+        expression(condition, model_.types.boolean());
+        locals_.erase("result");
+      }
     }
     if (function.foreign && (result.test || result.inline_hint || function.owner || !function.generics.empty() || function.name == "main"))
       throw DiagnosticError(DiagnosticKind::Semantic, "external declarations require a non-generic top-level signature; main/test/inline are not allowed", function.span);

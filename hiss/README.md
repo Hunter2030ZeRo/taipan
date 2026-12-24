@@ -328,6 +328,39 @@ hiss test examples/properties.tp --function append_pop --replay '[[1,-2],42]'
 - 속성 하나의 컴파일, 입력 실행, 축소 전체에 `--timeout`이 적용된다. 요약은 함수 단위다.
   테스트 통과는 해당 입력에 대한 관찰이고 수학적 증명은 아니다.
 
+### 함수 계약 검사
+
+```sh
+hiss test examples/contracts.tp --cases 100 --seed 9
+hiss verify examples/contracts.tp
+hiss verify examples/contracts.tp --function midpoint
+taipanc --verify=midpoint examples/contracts.tp
+```
+
+[`@requires`와 `@ensures`](../docs/specification.md#함수-계약)를 붙인 일반 함수도
+`hiss test --property`가 발견한다. 실행할 때 사전조건을 만족하는 입력만 `--cases`에 센다.
+버린 입력이 100개와 요청 수의 10배 중 큰 값에 이르면 입력 부족으로 실패한다.
+반례 축소 중에도 같은 사전조건을 적용한다. 재현 입력이 사전조건을 위반하면 이유를 출력한다.
+
+`hiss verify`는 선택한 소스의 계약을 실행 파일 생성 없이 검사한다. CMake가 Z3의
+`z3::libz3` 타깃을 찾으면 정적 검증을 빌드한다. Z3 없이도 실행 테스트는 쓸 수 있다.
+생성한 프로그램에는 Z3가 필요하지 않다.
+
+| 결과 | 의미 |
+| --- | --- |
+| `PROVED` | 허용 입력이 존재하며 모든 허용 입력에서 계약과 지원되는 산술 안전 검사가 성립한다. |
+| `FAILED` | 조건 위반이나 산술 오류 등을 일으키는 구체적인 입력을 찾았다. |
+| `EMPTY` | 사전조건을 모두 만족하는 입력이 없다. |
+| `UNKNOWN` | 벡터, 반복문, 지원하지 않는 호출, 탐색 한도, 질의당 5초 제한, Z3 미설치 등으로 결론을 내리지 못했다. |
+
+선택된 계약이 하나 이상이고 모두 `PROVED`일 때만 성공한다. 검증기는 호출한 함수의 계약을
+가정하지 않고 본문을 따라간다. `FAILED`에 나온 JSON 배열은 그대로 재현 입력으로 쓸 수 있다.
+예를 들어 중간값 구현을 `(lo + hi) // 2`로 바꾸면 다음 입력에서 덧셈이 넘친다.
+
+```sh
+hiss test examples/contracts.tp --function midpoint --replay '[1479553057,3635418752]'
+```
+
 ## 포맷과 lint
 
 `fmt`는 현재 parser가 지원하는 문법을 대상으로 한다. 블록 들여쓰기는 4칸,

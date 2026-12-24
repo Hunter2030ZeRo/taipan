@@ -122,6 +122,9 @@ func runProperty(ctx context.Context, p propertyOptions, file string, entry test
 			return result{code: 2, err: "invalid replay: " + err.Error() + "\n"}
 		}
 		r := run(s)
+		if r.code == 77 {
+			return result{code: 1, err: "replay input does not satisfy @requires\n"}
+		}
 		r.out = "replay " + s.json(types) + "\n" + r.out
 		return r
 	}
@@ -135,13 +138,22 @@ func runProperty(ctx context.Context, p propertyOptions, file string, entry test
 	if p.cases == 0 {
 		p.cases = 100
 	}
-	for n := 0; n < p.cases; n++ {
+	accepted, skipped := 0, 0
+	for n := 0; accepted < p.cases; n++ {
 		if ctx.Err() != nil {
 			return result{code: 1}
 		}
 		s := generateSample(rng, types, n)
 		first := run(s)
+		if first.code == 77 {
+			skipped++
+			if skipped >= max(100, 10*p.cases) {
+				return result{code: 1, err: fmt.Sprintf("insufficient inputs satisfying @requires: %d accepted, %d discarded, seed %d\n", accepted, skipped, seed)}
+			}
+			continue
+		}
 		if first.code == 0 {
+			accepted++
 			continue
 		}
 		if ctx.Err() != nil {
@@ -177,5 +189,9 @@ func runProperty(ctx context.Context, p propertyOptions, file string, entry test
 		best.err = summary + fmt.Sprintf("replay: hiss test %s --function %s --replay '%s'\n", path, entry.Name, input) + best.err
 		return best
 	}
-	return result{out: fmt.Sprintf("%d cases, seed %d\n", p.cases, seed)}
+	summary := fmt.Sprintf("%d cases, seed %d", accepted, seed)
+	if skipped > 0 {
+		summary += fmt.Sprintf(", %d discarded by @requires", skipped)
+	}
+	return result{out: summary + "\n"}
 }

@@ -8,9 +8,18 @@ add_library(taipan_core
     src/driver/driver.cpp
     src/driver/stages.cpp
     src/driver/ownership_cache.cpp
+    src/driver/verify.cpp
     src/driver/memory_report.cpp
     src/driver/linker.cpp
 )
+
+# Solver support is optional and never linked into generated programs.
+find_package(Z3 CONFIG QUIET)
+if(TARGET z3::libz3)
+    set(TAIPAN_HAS_Z3 TRUE PARENT_SCOPE)
+    target_link_libraries(taipan_core PRIVATE z3::libz3)
+    target_compile_definitions(taipan_core PRIVATE TAIPAN_HAS_Z3)
+endif()
 
 add_executable(taipanc src/main.cpp)
 target_include_directories(taipan_core SYSTEM PRIVATE

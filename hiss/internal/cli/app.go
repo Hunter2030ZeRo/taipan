@@ -21,19 +21,20 @@ import (
 
 const help = `usage: hiss new PATH [--name NAME]
        hiss init [PATH] [--name NAME] [--entry FILE]
-       hiss <build|run|check|explain|test|fmt|lint|config> [options] [source.tp ...]
+       hiss <build|run|check|verify|explain|test|fmt|lint|config> [options] [source.tp ...]
 
   new                      create a runnable project in a new directory
   init                     initialize an existing directory (default: current)
 
 With no sources, look for Hiss.toml here or in a parent directory.
-Directories expand to .tp files for build, check, explain, test, fmt and lint.
+Directories expand to .tp files for build, check, verify, explain, test, fmt and lint.
   config                   show resolved project settings as JSON
   --manifest-path FILE     use this project file, also with explicit sources
   --profile NAME           select a project build profile (default: dev)
   --output-dir DIR         build/run: place executables in DIR
   --summary                explain: summarize decisions and source locations
-  --function NAME          explain/test: select a function by name
+  verify                   check selected contracts statically with Z3
+  --function NAME          explain/verify/test: select a function by name
   --property               test: run only @property functions
   --cases N                test: generated inputs per property (default: 100)
   --seed N                 test: reproduce a generated sequence with this uint64 seed
@@ -96,7 +97,7 @@ func parse(args []string) (options, error) {
 	}
 	o.command = args[0]
 	switch o.command {
-	case "build", "run", "check", "explain", "test", "fmt", "lint", "config":
+	case "build", "run", "check", "verify", "explain", "test", "fmt", "lint", "config":
 	default:
 		return o, fmt.Errorf("unknown command: %s", o.command)
 	}
@@ -248,8 +249,8 @@ func parse(args []string) (options, error) {
 	if (o.summary || o.json) && o.command != "explain" {
 		return o, errors.New("--summary and --json require explain")
 	}
-	if o.function != "" && o.command != "explain" && o.command != "test" {
-		return o, errors.New("--function requires explain or test")
+	if o.function != "" && o.command != "explain" && o.command != "verify" && o.command != "test" {
+		return o, errors.New("--function requires explain, verify or test")
 	}
 	if o.property.replay != "" {
 		if o.function == "" || o.property.seed != nil || o.property.cases != 0 {
@@ -576,7 +577,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		}
 	}
 	var compiler, frontend string
-	if o.command == "build" || o.command == "run" || o.command == "check" || o.command == "explain" || o.command == "test" {
+	if o.command == "build" || o.command == "run" || o.command == "check" || o.command == "verify" || o.command == "explain" || o.command == "test" {
 		compiler, err = tool(o.compiler, "HISS_TAIPANC", "taipanc", "compiler")
 		if err != nil {
 			fmt.Fprintf(stderr, "hiss: %v\n", err)
@@ -603,7 +604,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if o.command == "test" {
 		return runTests(ctx, o, files, compiler, frontend, stdout, stderr)
 	}
-	if o.command == "check" || o.command == "explain" {
+	if o.command == "check" || o.command == "verify" || o.command == "explain" {
 		o = o.budget(len(files))
 	}
 	if o.command == "explain" && (o.summary || o.json || o.function != "") {
@@ -613,6 +614,20 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	for _, file := range files {
 		tasks = append(tasks, func(ctx context.Context) result {
 			switch o.command {
+			case "verify":
+				flag := "--verify"
+				if o.function != "" {
+					flag += "=" + o.function
+				}
+				r := capture(ctx, compiler, append([]string{flag, file}, o.compilerArgs()...)...)
+				// Exit 3 means this module had no selected contract.
+				if r.code == 3 {
+					return result{}
+				}
+				if len(files) > 1 && r.out != "" {
+					r.out = file + ":\n" + r.out
+				}
+				return r
 			case "check":
 				return capture(ctx, compiler, append([]string{"--check", file}, o.compilerArgs()...)...)
 			case "explain":
@@ -666,7 +681,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		})
 	}
 	code := 0
+	reported := false
 	for _, r := range parallel(ctx, o.jobs, tasks) {
+		reported = reported || r.out != ""
 		fmt.Fprint(stdout, r.out)
 		fmt.Fprint(stderr, r.err)
 		if code == 0 && r.code != 0 {
@@ -675,6 +692,10 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if ctx.Err() != nil {
 		return 130
+	}
+	if o.command == "verify" && code == 0 && !reported {
+		fmt.Fprintln(stderr, "no matching contracts found")
+		return 1
 	}
 	return code
 }

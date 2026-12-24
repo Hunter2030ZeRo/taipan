@@ -90,7 +90,8 @@ TirControlFlow analyze_control_flow(const TirFunction& function) {
   return flow;
 }
 
-Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& replay) {
+Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& replay,
+              const std::vector<AstFunctionId>& contracts) {
   Tir tir{semantics.types, {}};
   std::uint32_t next_symbol = 0;
   for (const auto &[id, local] : semantics.variables) {
@@ -105,8 +106,14 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
   for (const auto& [id, arms] : semantics.matches)
     for (const auto& arm : arms) for (const auto& binding : arm.bindings)
       next_symbol = std::max(next_symbol, binding.variable.symbol.value + 1);
-  for (const auto &info : semantics.functions) {
-    if (replay) {
+  for (const auto& [id, symbol] : semantics.contract_results)
+    next_symbol = std::max(next_symbol, symbol.value + 1);
+  // Append selected test adapters only for property execution or verification.
+  // Both consumers use the same lowered expressions, including short circuiting.
+  for (std::size_t index = 0; index < semantics.functions.size() + contracts.size(); ++index) {
+    const bool adapter = index >= semantics.functions.size();
+    const auto& info = semantics.functions.at(adapter ? contracts[index - semantics.functions.size()].value : index);
+    if (!adapter && replay) {
       if (auto cached = replay(info)) {
         tir.functions.push_back(std::move(*cached));
         continue;
@@ -1019,7 +1026,36 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
       }
       end_scope();
     };
-    statements(source.body);
+    if (adapter) {
+      function.id = AstFunctionId{static_cast<std::uint32_t>(index)};
+      function.name = ".contract." + source.name;
+      function.return_type = tir.types.boolean();
+      function.no_alloc = false;
+      for (const auto& attr : source.attributes) if (attr.name == "requires") {
+        const auto condition = expression(attr.arguments.front());
+        const auto accepted = new_block(), skipped = new_block();
+        function.blocks.at(current->value).terminator = TirBranch{condition, accepted, skipped};
+        current = skipped;
+        return_value(emit_value(TirBool{false}, tir.types.boolean(), attr.span), attr.span);
+        current = accepted;
+      }
+      std::vector<ValueId> args;
+      for (const auto& p : info.parameters)
+        args.push_back(emit_value(TirRead{places.at(p.symbol)}, p.type, source.span));
+      const auto value = emit_value(TirCall{info.id, std::move(args)}, info.return_type, source.span);
+      if (info.return_type != tir.types.void_type()) {
+        const auto symbol = semantics.contract_results.at(info.id);
+        const auto slot = local_place({symbol, info.return_type, {}, source.span});
+        places.emplace(symbol, slot);
+        assign_place(slot, value, source.span);
+      }
+      for (const auto& attr : source.attributes) if (attr.name == "ensures") {
+        const auto condition = expression(attr.arguments.front());
+        emit_value(TirBuiltinCall{BuiltinId::Assert, {condition}}, tir.types.void_type(), attr.span);
+      }
+      return_value(emit_value(TirBool{true}, tir.types.boolean(), source.span), source.span);
+      current.reset();
+    } else statements(source.body);
     if (scopes.size() != 1)
       throw DiagnosticError(DiagnosticKind::Internal, "unbalanced cleanup scopes after TIR lowering", source.span);
     if (current) {
