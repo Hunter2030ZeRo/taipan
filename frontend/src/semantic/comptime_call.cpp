@@ -32,9 +32,18 @@ Value Evaluator::call(Frame& frame, const AstCallExpr& call, Span span, const As
         charge(span, size);
         return {{"Buffer", span}, 0, {}, std::string(size, '\0')};
     }
-    if (name == "Vec" && apply) {
+    if (sequence_storage(name) && apply) {
         const auto type = resolve(frame, {name, span, apply->arguments});
         validate_value_type(frame, type);
+        if (name == alloc::storage.symbol) {
+            if (args.size() > 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
+                fail(span, "Storage[T]() takes an optional positional capacity");
+            Value result{type};
+            if (!args.empty()) result.capacity = eval(frame, args.front(), {"i64", span}).bits;
+            if (result.capacity > INT64_MAX) fail(span, "Storage capacity cannot be negative");
+            charge(span, result.capacity);
+            return result;
+        }
         if (!args.empty()) fail(span, "Vec[T]() takes no arguments");
         return {type};
     }
@@ -74,7 +83,7 @@ Value Evaluator::call(Frame& frame, const AstCallExpr& call, Span span, const As
                 else validate_value_type(nested, concrete);
             }
             if (std::ranges::any_of(target->generics, [](const auto& p) { return !p.comptime && p.bound; }))
-                ast.comptime_calls.try_emplace(GenericContext::spelling(instance), instance);
+                checks.comptime_calls.try_emplace(GenericContext::spelling(instance), instance);
             return invoke(frame, nested, *target, call, span, std::move(evaluated));
         } catch (const DiagnosticError& error) {
             throw DiagnosticError(error.kind, std::string(error.what()) + "\n  while evaluating " + name, error.span);
@@ -102,13 +111,33 @@ Value Evaluator::invoke(Frame& frame, Frame& nested, const AstFunction& target, 
         const auto& p = target.parameters[i + offset];
         const auto type = resolve(nested, p.type);
         if (!evaluated.empty() && evaluated[i]) {
-            check_type(evaluated[i]->type, type, ast.expr(args[i]).span);
+            check_type(evaluated[i]->type, type, span);
             nested.locals.emplace(p.name, Binding{std::move(*evaluated[i])});
         } else nested.locals.emplace(p.name, Binding{eval(frame, args[i], type)});
     }
-    for (const auto& [name, binding] : nested.locals)
-        if (storage(binding.value.type.name) || binding.value.type.name == "Slice")
-            nested.borrowed_storage.insert(binding.value.bits);
+    nested.borrowed_storage = frame.borrowed_storage;
+    std::vector<std::pair<Place, Binding*>> inputs;
+    std::set<std::uint64_t> seen;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        auto& arg = nested.locals.at(target.parameters[i + offset].name);
+        validate_storage(arg.value, span);
+        // Method arguments can originate in a different expression arena.
+        // Only named caller storage has a stable path for mutation.
+        const auto origin = target.owner ? std::nullopt : destination(frame, args[i], false);
+        if (!origin || origin->root->frozen) {
+            nested.borrow(arg.value);
+            continue;
+        }
+        nested.borrow_shared(arg.value, seen);
+        inputs.emplace_back(*origin, &arg);
+    }
+    auto result = run_body(nested, target, span);
+    for (auto& [place, arg] : inputs)
+        if (arg->written) write_back(frame, place, arg->value, span);
+    return result;
+}
+
+Value Evaluator::run_body(Frame& nested, const AstFunction& target, Span span) {
     nested.result = resolve(nested, target.return_type);
     Flow flow;
     try {
@@ -142,7 +171,7 @@ Value Evaluator::numeric_builtin(Frame& frame, const std::string& name, const st
                 type.name = args.size() == 2 && float_literal(args[1]) ? "f64" : "i64";
         } else {
             auto sequence = eval(frame, args[0], {"auto", span}, Read::Projection);
-            if (sequence.type.name != "Array" && sequence.type.name != "Vec" && sequence.type.name != "Slice")
+            if (sequence.type.name != "Array" && !sequence_storage(sequence.type.name) && sequence.type.name != "Slice")
                 fail(span, name + " requires an Array, Slice or Vec");
             if (sequence.type.name != "Array") revision = sequence.bits;
             type = sequence.type.arguments.front();
@@ -182,7 +211,7 @@ Value Evaluator::numeric_builtin(Frame& frame, const std::string& name, const st
     Scalar result{type.name, 0};
     if (sum && args.size() == 2) {
         result = eval(frame, args[1], type).scalar_value(span);
-        if (revision && invalid_storage_.contains(revision))
+        if (revision && state.invalid_storage.contains(revision))
             fail(span, "sum start mutates the input Vec or slice");
     }
     if (!sum) result = items.front().scalar_value(span);
@@ -207,10 +236,14 @@ Value Evaluator::builtin(Frame& frame, const std::string& name, const std::vecto
         }
     }
     if (name == "len" && args.size() == 1) {
-        const auto value = eval(frame, args.front());
+        auto value = eval(frame, args.front());
+        if (structure(value.type.name)) {
+            require_protocol(value, "Sized", span);
+            return dispatch(frame, value, "length", {{}, {}}, span);
+        }
         if (value.type.name == "str") return scalar_value({"i64", text_length(value, span)}, span);
         if (value.type.name == "Buffer") return scalar_value({"i64", value.text.size()}, span);
-        if (value.type.name != "Array" && value.type.name != "Vec" && value.type.name != "Slice")
+        if (value.type.name != "Array" && !sequence_storage(value.type.name) && value.type.name != "Slice")
             fail(span, "len requires an Array, Vec, Slice, Buffer or str");
         return scalar_value({"i64", value.fields.size()}, span);
     }
@@ -260,7 +293,7 @@ Value Evaluator::builtin(Frame& frame, const std::string& name, const std::vecto
             if (name == "bool") return scalar_value({"bool", 0}, span);
         }
         if (name == "bool" && value.type.name == "Buffer") return scalar_value({"bool", !value.text.empty()}, span);
-        if (name == "bool" && (value.type.name == "Array" || value.type.name == "Vec" || value.type.name == "Slice"))
+        if (name == "bool" && (value.type.name == "Array" || sequence_storage(value.type.name) || value.type.name == "Slice"))
             return scalar_value({"bool", !value.fields.empty()}, span);
         auto input = value.scalar_value(span);
         if (name == "ord") {
@@ -297,28 +330,33 @@ Value Evaluator::member_call(Frame& frame, const AstMemberExpr& member, const As
     const auto* name = std::get_if<AstNameExpr>(applied ? &ast.expr(applied->object).kind : &object.kind);
     const bool associated = name && !lookup(frame, name->name)
         && (structure(name->name) || frame.parameters.contains(name->name));
-    Frame nested;
     AstNamedType owner{"", object.span};
-    std::optional<Place> place;
     if (associated) {
         owner = {name->name, object.span};
         if (applied) owner.arguments = applied->arguments;
         owner = resolve(frame, std::move(owner));
     } else {
         const auto receiver_type = hint(frame, member.object);
-        if (receiver_type == "Vec") return vector_method(frame, member, call, span);
+        if (receiver_type == "Vec") return standard_method(frame, member, call, span);
+        if (receiver_type == alloc::storage.symbol) return storage_method(frame, member, call, span);
         if (receiver_type == "Buffer") return buffer_method(frame, member, call, span);
         auto receiver = eval(frame, member.object);
         if (receiver.type.name == "str") return text_method(frame, receiver, member.name, call, span);
-        owner = receiver.type;
-        place = destination(frame, member.object, false);
-        nested.locals.emplace("self", Binding{std::move(receiver)});
+        return dispatch(frame, receiver, member.name, call, span, destination(frame, member.object, false));
     }
+    Value type{owner};
+    return dispatch(frame, type, member.name, call, span, {}, {}, true);
+}
+
+Value Evaluator::dispatch(Frame& frame, Value& object, const std::string& name, const AstCallExpr& call,
+                          Span span, std::optional<Place> place, std::vector<std::optional<Value>> args, bool associated) {
+    const auto owner = object.type;
+    Frame nested;
     for (const auto& label : call.argument_names)
         if (!label.empty()) fail(span, "methods require positional arguments");
     const auto* record = structure(owner.name);
-    const auto* fn = record ? method(*record, member.name) : nullptr;
-    if (!fn) fail(span, "unknown method " + owner.name + "." + member.name);
+    const auto* fn = record ? method(*record, name) : nullptr;
+    if (!fn) fail(span, "unknown method " + owner.name + "." + name);
     if (fn->foreign || !fn->generics.empty()) fail(span, "method requires a concrete Taipan definition");
     const bool receiver = !fn->parameters.empty() && fn->parameters.front().name == "self";
     if (associated == receiver) fail(span, "instance methods require a value; associated functions require the struct name");
@@ -331,21 +369,22 @@ Value Evaluator::member_call(Frame& frame, const AstMemberExpr& member, const As
         nested.parameters.emplace(p.name, arg);
         if (p.comptime) nested.locals.emplace(p.name, Binding{parameter(arg), true});
     }
+    if (receiver) nested.locals.emplace("self", Binding{std::move(object)});
     try {
         if (place) frame.receivers.push_back(*place);
-        auto result = invoke(frame, nested, *fn, call, span);
+        auto result = invoke(frame, nested, *fn, call, span, std::move(args));
         if (place) {
             place = std::move(frame.receivers.back());
             frame.receivers.pop_back();
         }
         if (receiver && nested.locals.at("self").written) {
-            if (!place) fail(object.span, "mutating method requires a mutable local or parameter receiver");
-            if (place->conflict) fail(object.span, "overlapping receiver mutation during argument evaluation");
+            if (!place) fail(span, "mutating method requires a mutable local or parameter receiver");
+            if (place->conflict) fail(span, "overlapping receiver mutation during argument evaluation");
             assign(frame, *place, std::move(nested.locals.at("self").value), span);
-        }
+        } else if (receiver) object = std::move(nested.locals.at("self").value);
         return result;
     } catch (const DiagnosticError& error) {
-        throw DiagnosticError(error.kind, std::string(error.what()) + "\n  while evaluating " + owner.name + "." + member.name, error.span);
+        throw DiagnosticError(error.kind, std::string(error.what()) + "\n  while evaluating " + owner.name + "." + name, error.span);
     }
 }
 } // namespace taipan::ct

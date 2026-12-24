@@ -1,5 +1,6 @@
 #include "taipan/semantic/semantic.hpp"
 #include "taipan/semantic/prelude.hpp"
+#include "taipan/semantic/generic.hpp"
 #include "taipan/support/diagnostic.hpp"
 
 #include <functional>
@@ -26,6 +27,11 @@ void Semantic::buffer_access() {
                     ast_.expr(object).span);
             object = index->object;
         }
+        if (generics_ && generics_->computed_index(object))
+            throw DiagnosticError(DiagnosticKind::Semantic,
+                "computed index returns a value; bind the element and store it back explicitly", ast_.expr(object).span);
+        if (ast_.expr(object).constant_type)
+            throw DiagnosticError(DiagnosticKind::Semantic, "cannot modify a comptime binding", ast_.expr(object).span);
         return field_place(object);
     };
     // Apply the same rule to direct stores, nested Vec paths and inferred

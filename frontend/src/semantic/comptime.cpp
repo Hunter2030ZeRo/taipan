@@ -35,7 +35,9 @@ struct Prepare {
         for (auto& field : value.fields) children.push_back(ast.add_expr(materialize(field, span)));
         // Only the active elements cross the boundary. constant_type distinguishes
         // these closed payload lists from source-level array literals.
-        if (type.name == "Array" || type.name == "Vec" || type.name == "Optional")
+        if (sequence_storage(type.name))
+            return {AstArrayExpr{std::move(children), value.capacity}, span, type};
+        if (type.name == "Array" || type.name == "Optional")
             return {AstArrayExpr{std::move(children)}, span, type};
         if (type.name == "Slice") {
             auto owned = ast.add_expr({AstArrayExpr{std::move(children)}, span, AstNamedType{"Vec", span, type.arguments}});
@@ -48,7 +50,7 @@ struct Prepare {
         return {AstCallExpr{callee, std::move(children)}, span, type};
     }
 
-    void check_mutation(const Frame& frame, AstExprId root, Span span, bool storage_method = false) const {
+    void check_mutation(const Frame& frame, AstExprId root, Span span) const {
         for (;;) {
             const auto& kind = ast.expr(root).kind;
             if (auto* member = std::get_if<AstMemberExpr>(&kind)) root = member->object;
@@ -56,7 +58,7 @@ struct Prepare {
             else break;
         }
         if (const auto* name = std::get_if<AstNameExpr>(&ast.expr(root).kind))
-            if (const auto* b = evaluator.lookup(frame, name->name); b && (!storage_method || storage(b->value.type.name)))
+            if (evaluator.lookup(frame, name->name))
                 fail(span, "cannot modify a comptime binding: " + name->name);
     }
 
@@ -77,9 +79,6 @@ struct Prepare {
             if constexpr (requires { node.operand; }) child(node.operand);
             else if constexpr (std::is_same_v<T, AstBinaryExpr>) { child(node.lhs); child(node.rhs); }
             else if constexpr (std::is_same_v<T, AstCallExpr>) {
-                if (const auto* member = std::get_if<AstMemberExpr>(&ast.expr(node.callee).kind);
-                    member && (member->name == "append" || member->name == "pop" || member->name == "write"))
-                    check_mutation(frame, member->object, span, true);
                 child(node.callee);
                 for (auto arg : node.arguments) child(arg);
             } else if constexpr (std::is_same_v<T, AstTypeApplyExpr>) {

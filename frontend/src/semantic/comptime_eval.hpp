@@ -7,8 +7,11 @@
 #include <set>
 
 namespace taipan::ct {
+inline bool sequence_storage(std::string_view name) {
+    return name == "Vec" || name == alloc::storage.symbol;
+}
 inline bool storage(std::string_view name) {
-    return name == "Vec" || name == "Buffer" || name == alloc::box.symbol;
+    return sequence_storage(name) || name == "Buffer" || name == alloc::box.symbol;
 }
 
 [[noreturn]] inline void fail(Span span, std::string message) {
@@ -22,6 +25,8 @@ struct Value {
     std::uint64_t bits{};
     std::vector<Value> fields{};
     std::string text{};
+    std::uint64_t capacity{};
+    bool read_only{};
     Scalar scalar_value(Span span) const;
 };
 struct Binding {
@@ -29,7 +34,6 @@ struct Binding {
     bool frozen{};
     bool written{};
     bool narrowed{};
-    bool storage_alias{};
 };
 // Field paths remain valid if evaluating an argument or RHS replaces a
 // parent aggregate. Never hold a reference into its fields during eval().
@@ -47,7 +51,9 @@ struct Frame {
     AstNamedType result{"None", {}};
     std::vector<Place> receivers;
     std::set<std::uint64_t> borrowed_storage;
-    bool aliases_storage(const Value& value) const;
+    void mark_aliases(Value& value, const Value* previous = nullptr) const;
+    void borrow(const Value& value);
+    void borrow_shared(const Value& value, std::set<std::uint64_t>& seen);
 };
 
 // A failed try exits the current evaluated function, including nested expressions.
@@ -62,9 +68,22 @@ struct Flow {
 
 void check_type(const AstNamedType& type, const AstNamedType& expected, Span span);
 
+// All nested evaluations, including methods whose bodies live in the
+// embedded library, share one budget and one set of storage revisions.
+struct EvaluationState {
+    std::uint64_t next_storage{1};
+    std::map<std::uint64_t, std::uint64_t> invalid_storage; // previous revision -> next revision
+    std::size_t remaining = 1'000'000;
+    unsigned depth{};
+};
+
 struct Evaluator {
-    explicit Evaluator(const Ast& ast) : ast(ast) {}
+    explicit Evaluator(const Ast& ast) : ast(ast), checks(ast), state(local_state) {}
+    Evaluator(const Ast& source, Evaluator& parent) : ast(source), checks(parent.checks), state(parent.state) {}
     const Ast& ast;
+    const Ast& checks;
+    EvaluationState local_state;
+    EvaluationState& state;
     Scope globals;
     void load_globals();
     const Binding* lookup(const Frame& frame, const std::string& name) const;
@@ -84,7 +103,15 @@ private:
                                     Span span, const AstNamedType& expected);
     Flow match(Frame& frame, const AstMatchStmt& stmt, Span span);
     Value vector_slice(Frame& frame, Value source, const AstSliceExpr& slice, Span span);
-    Value vector_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
+    Value storage_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
+    Value standard_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
+    void detach(Value& value);
+    void validate_storage(const Value& value, Span span) const;
+    bool follows(const Value& receiver, std::string_view protocol) const;
+    void require_protocol(const Value& receiver, std::string_view protocol, Span span) const;
+    Value dispatch(Frame& frame, Value& receiver, const std::string& name, const AstCallExpr& call,
+                   Span span, std::optional<Place> place = {}, std::vector<std::optional<Value>> args = {},
+                   bool associated = false);
     Value buffer_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
     const Value* named_sequence(const Frame& frame, AstExprId id);
     void box_store(Frame& frame, const AstPointerAssignStmt& stmt, Span span);
@@ -96,16 +123,10 @@ private:
     std::size_t text_length(const Value& value, Span span);
     Binding* narrow_optional(Frame& frame, AstExprId id);
     void narrow(Frame& frame, AstExprId condition, bool truth);
-    // Storage and Slice bits name a compiler-local revision, never an address.
-    // Rebinding keeps snapshots alive. A subsequent read of an alias after
-    // in-place mutation is a conflict, even across a slice projection.
-    std::uint64_t next_storage_{1};
-    std::set<std::uint64_t> invalid_storage_;
-    void mutate_storage(const Frame& frame, Binding& owner, Span span);
+    void write_back(Frame& frame, const Place& place, Value& updated, Span span);
+    void mutate_storage(const Frame& frame, const Place& place, Span span, bool include_leaf);
     Place begin_update(Frame& frame, AstExprId id, std::string_view type, Span span);
     void finish_update(Frame& frame, const Place& place, Span span);
-    std::size_t remaining_ = 1'000'000;
-    unsigned depth_{};
     const AstFunction* function(const std::string& name) const;
     Value evaluate(Frame& frame, const AstExpr& expr, const AstNamedType& expected, Read read);
     Value call(Frame& frame, const AstCallExpr& call, Span span, const AstNamedType& expected);
@@ -123,6 +144,7 @@ private:
     Value member_call(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span);
     Value invoke(Frame& frame, Frame& nested, const AstFunction& target, const AstCallExpr& call, Span span,
                  std::vector<std::optional<Value>> evaluated = {});
+    Value run_body(Frame& nested, const AstFunction& target, Span span);
     bool float_literal(AstExprId id) const;
     Value numeric_builtin(Frame& frame, const std::string& name, const std::vector<AstExprId>& args,
                           const AstNamedType& expected, Span span);

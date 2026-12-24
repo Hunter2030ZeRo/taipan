@@ -1,4 +1,5 @@
 #include "comptime_eval.hpp"
+#include "taipan/semantic/prelude.hpp"
 #include "taipan/support/slice.h"
 #include <bit>
 
@@ -28,27 +29,123 @@ Value Evaluator::vector_slice(Frame& frame, Value source, const AstSliceExpr& sl
     return result;
 }
 
-Value Evaluator::vector_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span) {
-    for (const auto& label : call.argument_names)
-        if (!label.empty()) fail(span, "Vec methods require positional arguments");
-    const bool append = member.name == "append";
-    if (!append && member.name != "pop") fail(span, "unknown Vec method: " + member.name);
-    if (call.arguments.size() != (append ? 1u : 0u)) fail(span, "incorrect Vec method argument count");
-    const auto place = begin_update(frame, member.object, "Vec", span);
-    if (append) {
-        auto item = eval(frame, call.arguments.front(), place.get().type.arguments.front());
-        charge(span);
-        finish_update(frame, place, span);
-        place.get().fields.push_back(std::move(item));
-        return {{"", span}};
+bool Evaluator::follows(const Value& receiver, std::string_view protocol) const {
+    if (!ast.generic_source())
+        for (const auto& proto : ast.protocols()) if (proto.name == protocol) return false;
+    const auto* record = structure(receiver.type.name);
+    const auto& source = ast.generic_source() ? *ast.generic_source() : ast;
+    if (record) for (const auto& attr : record->attributes) {
+        if (attr.name != "follows") continue;
+        for (auto id : attr.arguments) {
+            if (const auto* app = std::get_if<AstTypeApplyExpr>(&source.expr(id).kind)) id = app->object;
+            const auto* name = std::get_if<AstNameExpr>(&source.expr(id).kind);
+            if (name && name->name == protocol) return true;
+        }
     }
-    finish_update(frame, place, span);
-    auto& fields = place.get().fields;
-    if (fields.empty()) fail(span, "pop from empty Vec");
-    auto result = std::move(fields.back());
-    fields.pop_back();
-    if (storage(result.type.name)) result.bits = next_storage_++;
+    return false;
+}
+
+void Evaluator::require_protocol(const Value& receiver, std::string_view protocol, Span span) const {
+    if (!follows(receiver, protocol)) fail(span, "sequence operation requires @follows(" + std::string(protocol) + ")");
+}
+
+// The public Vec is represented by its one Storage field. Execute the same
+// generic Taipan methods as ordinary records, with caller arguments evaluated
+// before crossing into the library's expression arena.
+Value Evaluator::standard_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span) {
+    const auto& library = prelude::vector();
+    const auto method_id = library.methods.find(member.name);
+    if (method_id == library.methods.end()) fail(span, "unknown Vec method: " + member.name);
+    const bool writes = library.writes(method_id->second);
+    const auto& source = *library.module.ast.generic_source();
+    Evaluator library_eval(source, *this);
+    const auto& record = source.structure(AstStructId{1});
+    const auto* method = library_eval.method(record, member.name);
+    if (!method || record.generics.size() != 1) fail(span, "invalid std.vec template");
+    const auto& target = *method;
+    if (call.arguments.size() + 1 != target.parameters.size()) fail(span, "incorrect Vec method argument count");
+    std::optional<Place> place;
+    if (writes) place = begin_update(frame, member.object, "Vec", span);
+    Value data;
+    if (!place) data = eval(frame, member.object, {"auto", span}, Read::Projection);
+    const auto type = place ? place->get().type : data.type;
+    Frame params;
+    params.parameters.emplace(record.generics.front().name, type.arguments.front());
+    std::vector<std::optional<Value>> arguments;
+    for (std::size_t i = 0; i < call.arguments.size(); ++i)
+        arguments.push_back(eval(frame, call.arguments[i], resolve(params, target.parameters[i + 1].type)));
+    if (place && frame.receivers.back().conflict) fail(span, "overlapping storage mutation");
+    // Keep the receiver available while evaluating arguments such as v[0].
+    // Once they are checked, transfer the evaluation payload without copying it.
+    if (place) data = std::move(place->get());
+    validate_storage(data, span);
+    data.type.name = alloc::storage.symbol;
+    Binding wrapper{Value{{record.name, span, type.arguments}, 0, {std::move(data)}}};
+    auto receiver = std::move(wrapper.value);
+    Value result;
+    try {
+        result = library_eval.dispatch(frame, receiver, member.name, call, span,
+            place ? std::optional{Place{&wrapper, {}}} : std::nullopt, std::move(arguments));
+    } catch (const DiagnosticError& error) {
+        // Library expression offsets are not offsets into the user's file.
+        throw DiagnosticError(error.kind, error.what(), span);
+    }
+    if (place) {
+        frame.receivers.pop_back();
+        auto& updated = (wrapper.written ? wrapper.value : receiver).fields.front();
+        updated.type = type;
+        place->get() = std::move(updated);
+        if (wrapper.written) {
+            mutate_storage(frame, *place, span, false);
+            place->root->written = true;
+        }
+    }
     return result;
+}
+
+Value Evaluator::storage_method(Frame& frame, const AstMemberExpr& member, const AstCallExpr& call, Span span) {
+    const auto& name = member.name;
+    for (const auto& label : call.argument_names)
+        if (!label.empty()) fail(span, "Storage methods require positional arguments");
+    const bool argument = name == "initialize" || name == "reallocate";
+    if (!argument && name != "capacity" && name != "take" && name != "release")
+        fail(span, "unknown Storage method: " + name);
+    if (call.arguments.size() != (argument ? 1u : 0u)) fail(span, "incorrect Storage method argument count");
+    if (name == "capacity") {
+        if (const auto place = destination(frame, member.object, false)) {
+            const auto& data = place->get();
+            validate_storage(data, span);
+            return scalar_value({"i64", data.capacity}, span);
+        }
+        const auto value = eval(frame, member.object);
+        return scalar_value({"i64", value.capacity}, span);
+    }
+    const auto place = begin_update(frame, member.object, alloc::storage.symbol, span);
+    const auto type = place.get().type.arguments.front();
+    std::optional<Value> input;
+    if (argument) input = eval(frame, call.arguments.front(), name == "initialize" ? type : AstNamedType{"i64", span});
+    finish_update(frame, place, span);
+    auto& data = place.get();
+    if (name == "reallocate") {
+        const auto capacity = input->bits;
+        if (capacity > INT64_MAX) fail(span, "Storage capacity cannot be negative");
+        if (capacity < data.fields.size()) fail(span, "Storage capacity below initialized length");
+        if (capacity > data.capacity) charge(span, capacity - data.capacity);
+        data.capacity = capacity;
+    } else if (name == "release") {
+        data.fields.clear();
+        data.capacity = 0;
+    } else if (name == "initialize") {
+        if (data.fields.size() >= data.capacity) fail(span, "no uninitialized Storage slot");
+        detach(*input);
+        data.fields.push_back(std::move(*input));
+    } else {
+        if (data.fields.empty()) fail(span, "cannot take from empty Storage or pop from empty Vec");
+        auto result = std::move(data.fields.back());
+        data.fields.pop_back();
+        return result;
+    }
+    return {{"", span}};
 }
 
 } // namespace taipan::ct

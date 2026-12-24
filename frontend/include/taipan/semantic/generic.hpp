@@ -36,6 +36,8 @@ public:
     static std::string spelling(const AstNamedType& type);
     const Ast& source() const { return source_; }
     bool standard_protocol(const std::string& name) const { return standard_protocols_.contains(name); }
+    bool computed_index(AstExprId id) const { return computed_indices_.contains(id); }
+    void project_index(AstExprId id, std::string field);
     AstExprId sequence_call(AstExprId id, AstExprId receiver, std::string method,
                                    std::vector<AstExprId> args, std::optional<AstStmtId> assignment = {});
     void rewrite(AstExprId id, AstExprKind kind) { ast_.edit_expr(id).kind = std::move(kind); }
@@ -49,6 +51,7 @@ private:
     bool standard_result_{};
     std::set<std::string> standard_protocols_;
     std::set<AstEnumId> results_;
+    std::set<AstExprId> computed_indices_;
     std::map<std::string, AstNamedType> bind(const std::vector<AstGenericParameter>& parameters,
                                            const std::vector<AstNamedType>& arguments, Span span) const;
     AstExprId expression(AstExprId id, const std::map<std::string, AstNamedType>& bindings);

@@ -466,6 +466,59 @@ comptime:
 )tp");
         reject("comptime invalid: auto = Vec[Vec[Slice[i32]]]()\n", "Vec");
         reject("comptime invalid: auto = \"\".join(Vec[i32]())\n", "Vec");
+        const std::string sequence = R"(from alloc import Storage
+@follows(Sized, Indexable[T], MutableIndexable[T], Iterable[T])
+struct Rows[T]:
+    cells: Storage[T]
+    def get(self, n: i64) -> T:
+        return self.cells[n]
+    def set(self, n: i64, x: T) -> None:
+        self.cells[n] = x
+    def length(self) -> i64:
+        return len(self.cells)
+    def put(self, x: T) -> None:
+        self.cells.initialize(x)
+    def view(self) -> Slice[T]:
+        return self.cells[:]
+)";
+        const auto block = sequence + R"(comptime:
+    xs: auto = Rows(Storage[Vec[i32]](2))
+    xs.put(Vec[i32]())
+    xs[0].append(42)
+)";
+        reject(block + "    old: auto = xs[0][:]\n    xs[0].append(2)\n    assert(old[0] == 42)\n", "after mutation");
+        reject(block + "    copy: auto = xs\n    copy[0].pop()\n", "read-only");
+        reject(block + "    for row in xs:\n        xs.put(row)\n", "iterated");
+        reject(block + "    xs.cells.reallocate(0)\n", "initialized length");
+        reject(block + "    xs.cells.release()\n    xs.cells.take()\n", "empty Storage");
+        reject(block + "    xs.put(Vec[i32]())\n    xs.put(Vec[i32]())\n", "uninitialized");
+        reject(sequence + R"(comptime Items: auto = Rows(Storage[i32](1))
+def change() -> None:
+    Items.put(42)
+)", "cannot modify");
+        reject(sequence + R"(def fill(xs: Rows[i32]) -> None:
+    xs.put(13)
+comptime:
+    xs: auto = Rows(Storage[i32](2))
+    xs.put(42)
+    view: auto = xs.view()
+    fill(xs)
+    assert(view[0] == 42)
+)", "after mutation");
+        reject(sequence + R"(def change() -> u32:
+    xs: auto = Rows(Storage[Buffer](1))
+    xs.put(Buffer(1))
+    view: auto = xs.view()
+    xs[0].write(0, 42)
+    return view[0].read(0)
+comptime Invalid: auto = change()
+)", "after mutation");
+        reject(R"(struct Plain:
+    value: i64
+    def length(self) -> i64:
+        return self.value
+comptime N: auto = len(Plain(3))
+)", "@follows");
         reject("comptime a: auto = Buffer(-1)\n", "negative");
         reject("comptime a: auto = Buffer(1000001)\n", "limit");
         reject("comptime a: auto = Buffer(0).read(0)\n", "bounds");

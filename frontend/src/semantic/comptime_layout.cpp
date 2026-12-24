@@ -112,7 +112,7 @@ std::pair<std::uint64_t, std::uint64_t> Evaluator::layout(Frame& frame, AstNamed
     };
     const auto subject = resolve(frame, std::move(type));
     const auto result = visit(visit, subject, 0);
-    ast.comptime_layouts.try_emplace(GenericContext::spelling(subject), subject);
+    checks.comptime_layouts.try_emplace(GenericContext::spelling(subject), subject);
     return result;
 }
 

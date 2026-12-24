@@ -77,7 +77,11 @@ struct AstNoneExpr {};
 struct AstIsNoneExpr { AstExprId operand; bool negated; };
 struct AstPropagateExpr { AstExprId operand; };
 struct AstIndexExpr { AstExprId object, index; };
-struct AstArrayExpr { std::vector<AstExprId> elements; };
+struct AstArrayExpr {
+  std::vector<AstExprId> elements;
+  // Only folded initialized storage carries spare capacity.
+  std::optional<std::uint64_t> capacity{};
+};
 struct AstSliceExpr {
   AstExprId object;
   std::optional<AstExprId> start, stop, step;

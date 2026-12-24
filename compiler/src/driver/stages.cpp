@@ -21,7 +21,7 @@ void StageCache::save(const std::string& key, const std::string& data) {
 // Cache only parser output. Source relocation, module selection, foreign
 // resolution, comptime and specialization run against the current graph.
 Ast StageCache::parse(std::string_view source) {
-    const auto key = digest("parse-v1", source);
+    const auto key = digest("parse-v2", source);
     const auto data = store_.read(key);
     if (!data.empty()) try {
         Reader reader{data};

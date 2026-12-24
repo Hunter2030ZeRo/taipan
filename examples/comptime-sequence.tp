@@ -1,0 +1,92 @@
+from alloc import Storage
+
+@follows(Sized, Indexable[T], MutableIndexable[T], Iterable[T])
+struct Bag[T]:
+    slots: Storage[T]
+
+    def length(self) -> i64:
+        return len(self.slots)
+
+    def get(self, i: i64) -> T:
+        return self.slots[i]
+
+    def set(self, i: i64, value: T) -> None:
+        self.slots[i] = value
+
+    def push(self, x: T) -> None:
+        if len(self.slots) == self.slots.capacity():
+            self.slots.reallocate(len(self.slots) + 3)
+        self.slots.initialize(x)
+
+    def view(self) -> Slice[T]:
+        return self.slots[:]
+
+def insert[T](owner: Bag[T], item: T) -> None:
+    owner.push(item)
+
+def update_element() -> u32:
+    b: auto = Bag(Storage[Buffer]())
+    b.push(Buffer(1))
+    b[0].write(0, 42)
+    return b[0].read(0)
+
+struct Pair:
+    a: Storage[i32]
+    b: Storage[i32]
+
+    def put_a(self, v: i32) -> None:
+        self.a.initialize(v)
+
+    def put_b(self, v: i32) -> None:
+        self.b.initialize(v)
+
+def pair() -> i32:
+    p: auto = Pair(Storage[i32](2), Storage[i32](2))
+    p.put_a(21)
+    old: auto = p.a[:]
+    alias: auto = p.a
+    p.put_b(21)
+    assert(old[0] == alias[0])
+    p.put_a(7)
+    return p.a[0] + p.b[0]
+
+def build() -> Bag[i32]:
+    b: auto = Bag(Storage[i32]())
+    b.push(11)
+    insert(b, 22)
+    b[0] = 20
+    return b
+
+def total[S: Iterable[i32]](seq: S) -> i32:
+    n: i32 = 0
+    for x in seq:
+        n = n + x
+    return n
+
+comptime Both: auto = pair()
+comptime Items: auto = build()
+comptime Answer: auto = total(Items)
+comptime:
+    assert(update_element() == 42 and Both == 42)
+    assert(len(Items) == 2 and Items[0] == 20 and Answer == 42)
+    assert(Items.slots.capacity() == 3)
+    v: auto = Vec[i32]()
+    v.reserve(3)
+    v.append(4)
+    v.set(0, 42)
+    assert(v.capacity() == 3 and v.get(0) == 42 and v.view()[0] == 42)
+    v.shrink_to_fit()
+    assert(v.capacity() == 1 and v.pop() == 42)
+    v.release()
+    assert(v.capacity() == 0)
+
+def main() -> None:
+    assert(update_element() == 42 and pair() == Both)
+    live: auto = build()
+    a: auto = Items
+    b: auto = Items
+    a[0] = 9
+    assert(b[0] == 20 and a[0] == 9)
+    assert(total(live) == Answer)
+    print(b.slots.capacity())
+    print(Answer)

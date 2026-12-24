@@ -300,6 +300,31 @@ def main() -> None:
         run(clang, optimization, ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
         assert run(binary) == "21\n99\n255\n42\n128\n123\n3\n"
 
+    sequence = root / "examples/comptime-sequence.tp"
+    run(compiler, sequence, "--emit-llvm", "-o", ir)
+    for optimization in ("-O0", "-O3"):
+        run(clang, optimization, ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)
+        assert run(binary) == "3\n42\n"
+
+    # A projected write must be visible to the normal libmemprove pass too.
+    source.write_text(sequence.read_text().split("def insert")[0] + """
+def change() -> u32:
+    xs: auto = Bag(Storage[Buffer](1))
+    xs.push(Buffer(1))
+    view: auto = xs.view()
+    xs[0].write(0, 42)
+    return view[0].read(0)
+""")
+    failed = subprocess.run([compiler, source, "--check"], capture_output=True, text=True, timeout=60)
+    assert failed.returncode != 0 and "conflicts" in failed.stderr, failed.stderr
+
+    # An arbitrary getter may compute a different index. Never discard writes
+    # to a temporary or silently skip the user's code.
+    source.write_text(source.read_text().replace("self.slots[i]", "self.slots[i + 0]")
+                      .replace("    view: auto = xs.view()\n", "").replace("view[0]", "xs[0]"))
+    failed = subprocess.run([compiler, source, "--check"], capture_output=True, text=True, timeout=60)
+    assert failed.returncode != 0 and "store it back" in failed.stderr, failed.stderr
+
     storage = root / "examples/comptime-storage.tp"
     run(compiler, storage, "--emit-llvm", "-o", ir)
     run(clang, "-O3", ir, runtime, "-licuuc", "-licudata", "-lm", "-o", binary)

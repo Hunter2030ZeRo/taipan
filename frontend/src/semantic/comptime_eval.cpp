@@ -1,5 +1,6 @@
 #include "comptime_eval.hpp"
 #include "taipan/semantic/generic.hpp"
+#include "taipan/semantic/prelude.hpp"
 #include "taipan/semantic/types.hpp"
 #include "taipan/support/array.h"
 #include <algorithm>
@@ -45,8 +46,8 @@ Scalar Value::scalar_value(Span span) const {
 }
 
 void Evaluator::charge(Span span, std::size_t cost) {
-    if (cost > remaining_) fail(span, "evaluation step or value size limit exceeded");
-    remaining_ -= cost;
+    if (cost > state.remaining) fail(span, "evaluation step or value size limit exceeded");
+    state.remaining -= cost;
 }
 
 Value Evaluator::scalar_value(Scalar value, Span span) {
@@ -137,7 +138,7 @@ std::size_t Evaluator::field(const Value& value, const std::string& name, Span s
 
 std::size_t Evaluator::index(Frame& frame, const Value& value, AstExprId key) {
     const auto span = ast.expr(key).span;
-    if (value.type.name != "Array" && value.type.name != "Vec" && value.type.name != "Slice")
+    if (value.type.name != "Array" && !sequence_storage(value.type.name) && value.type.name != "Slice")
         fail(span, "indexing requires an Array, Vec or Slice");
     const auto length = value.fields.size();
     const auto input = eval(frame, key).scalar_value(span);
@@ -173,7 +174,7 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
     if (const auto* slice = std::get_if<AstSliceExpr>(&expr.kind)) {
         const auto owner = type_hint(frame, slice->object);
         if (owner.name == "Buffer") return AstNamedType{"Slice", expr.span, {named("u8")}};
-        if (owner.name == "Vec" || owner.name == "Slice") return AstNamedType{"Slice", expr.span, owner.arguments};
+        if (sequence_storage(owner.name) || owner.name == "Slice") return AstNamedType{"Slice", expr.span, owner.arguments};
         return named("str");
     }
     if (const auto* propagation = std::get_if<AstPropagateExpr>(&expr.kind)) {
@@ -206,8 +207,11 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
             if (name.starts_with("is") || name == "startswith" || name == "endswith") return named("bool");
             return named("str");
         }
-        if (owner.name == "Vec" && owner.arguments.size() == 1 && member->name == "pop")
-            return owner.arguments.front();
+        if (sequence_storage(owner.name) && owner.arguments.size() == 1) {
+            if (member->name == "pop" || member->name == "take" || member->name == "get") return owner.arguments.front();
+            if (member->name == "capacity" || member->name == "length") return named("i64");
+            if (member->name == "view") return AstNamedType{"Slice", expr.span, owner.arguments};
+        }
         if (owner.name == "Buffer" && member->name == "read") return named("u32");
         if (owner.name == "Buffer" && member->name == "length") return named("i64");
         if (enumeration(owner.name)) return owner;
@@ -260,7 +264,7 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
             if ((name->name == "sum" && !call->arguments.empty()) ||
                 ((name->name == "min" || name->name == "max") && call->arguments.size() == 1)) {
                 const auto source = type_hint(frame, call->arguments.front());
-                if ((source.name == "Array" || source.name == "Vec" || source.name == "Slice") && source.arguments.size() == 1)
+                if ((source.name == "Array" || sequence_storage(source.name) || source.name == "Slice") && source.arguments.size() == 1)
                     return source.arguments.front();
             }
             if (scalar(name->name)) return named(name->name);
@@ -272,7 +276,15 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
     if (auto* index = std::get_if<AstIndexExpr>(&expr.kind)) {
         const auto owner = type_hint(frame, index->object);
         if (owner.name == "str") return owner;
-        if ((owner.name == "Array" || owner.name == "Vec" || owner.name == "Slice") && owner.arguments.size() == 1)
+        if (const auto* record = structure(owner.name); record && record->generics.size() == owner.arguments.size()) {
+            if (const auto* get = method(*record, "get")) {
+                ComptimeBindings bindings{{"Self", owner}};
+                for (std::size_t i = 0; i < owner.arguments.size(); ++i)
+                    bindings.emplace(record->generics[i].name, owner.arguments[i]);
+                return GenericContext::substitute(get->return_type, bindings);
+            }
+        }
+        if ((owner.name == "Array" || sequence_storage(owner.name) || owner.name == "Slice") && owner.arguments.size() == 1)
             return owner.arguments.front();
     }
     if (auto* op = std::get_if<AstBinaryExpr>(&expr.kind)) {
@@ -292,7 +304,7 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
 
 Value Evaluator::eval(Frame& frame, AstExprId id, AstNamedType expected, Read read) {
     const auto& expr = ast.expr(id);
-    Depth depth(depth_, expr.span);
+    Depth depth(state.depth, expr.span);
     charge(expr.span);
     const bool optional = expected.name == "Optional" && expected.arguments.size() == 1 && !expected.pointers;
     auto value = evaluate(frame, expr, expr.constant_type.value_or(optional ? expected.arguments.front() : expected), read);
@@ -305,9 +317,11 @@ Value Evaluator::eval(Frame& frame, AstExprId id, AstNamedType expected, Read re
         return present;
     }
     if (storage(value.type.name) || value.type.name == "Slice") {
-        if (!value.bits) value.bits = next_storage_++;
-        if (invalid_storage_.contains(value.bits)) fail(expr.span, "storage alias or slice used after mutation");
+        if (!value.bits) value.bits = state.next_storage++;
+        if (sequence_storage(value.type.name)) value.capacity = std::max<std::uint64_t>(value.capacity, value.fields.size());
     }
+    if (read != Read::Projection || storage(value.type.name) || value.type.name == "Slice")
+        validate_storage(value, expr.span);
     check_type(value.type, expected, expr.span);
     return value;
 }
@@ -358,7 +372,7 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
         if (local->narrowed && local->value.type.name == "Optional")
             return local->value.bits ? local->value.fields.front() : Value{{"None", span}};
         auto value = local->value;
-        if (local->frozen && storage(value.type.name)) value.bits = 0;
+        if (local->frozen) detach(value);
         return value;
     }
     if (const auto* op = std::get_if<AstBinaryExpr>(&node)) {
@@ -395,9 +409,10 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
         return wrap({"bool", !eval(frame, op->operand, {"bool", span}).bits});
     if (const auto* call_expr = std::get_if<AstCallExpr>(&node)) return call(frame, *call_expr, span, expected);
     if (const auto* array = std::get_if<AstArrayExpr>(&node)) {
-        if (expr.constant_type && (expected.name == "Vec" || expected.name == "Optional")) {
+        if (expr.constant_type && (sequence_storage(expected.name) || expected.name == "Optional")) {
             validate_value_type(frame, expected);
             Value value{expected, expected.name == "Optional" && !array->elements.empty()};
+            value.capacity = array->capacity.value_or(array->elements.size());
             for (auto field : array->elements) value.fields.push_back(eval(frame, field, expected.arguments.front()));
             return value;
         }
@@ -422,24 +437,35 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
     if (const auto* read = std::get_if<AstIndexExpr>(&node)) {
         auto value = eval(frame, read->object, {"auto", span}, Read::Projection);
         if (value.type.name == "str") return text_index(frame, value, read->index, span);
+        if (const auto* record = structure(value.type.name)) {
+            require_protocol(value, "Indexable", span);
+            const auto& source = ast.generic_source() ? *ast.generic_source() : ast;
+            const auto name = prelude::sequence_field(source, *record);
+            if (access != Read::Projection || !name || !follows(value, "MutableIndexable"))
+                return dispatch(frame, value, "get", {{}, {read->index}}, span);
+            auto data = std::move(value.fields.at(field(value, *name, span)));
+            validate_storage(data, span);
+            value = std::move(data);
+        }
         const auto slot = index(frame, value, read->index);
-        if (invalid_storage_.contains(value.bits)) fail(span, "Vec modified during indexing");
+        if (state.invalid_storage.contains(value.bits)) fail(span, "Vec modified during indexing");
         auto item = std::move(value.fields.at(slot));
         // A row used as a value is detached. A deeper index, view or loop
         // borrows the same outer storage through the entire path.
-        if (storage(item.type.name)) item.bits = access == Read::Projection ? value.bits : 0;
+        if (access == Read::Projection && storage(item.type.name)) item.bits = value.bits;
+        else if (access == Read::Value && value.type.name != "Array") detach(item);
         return item;
     }
     if (const auto* slice = std::get_if<AstSliceExpr>(&node)) {
         auto value = eval(frame, slice->object, {"auto", span}, Read::Projection);
-        if (value.type.name == "Vec" || value.type.name == "Slice" || value.type.name == "Buffer")
+        if (sequence_storage(value.type.name) || value.type.name == "Slice" || value.type.name == "Buffer")
             return vector_slice(frame, std::move(value), *slice, span);
         if (value.type.name != "str") fail(span, "slicing requires str, Buffer, Vec or Slice");
         return text_slice(frame, value, *slice, span);
     }
     if (const auto* read = std::get_if<AstMemberExpr>(&node)) {
         if (auto value = enum_value(frame, *read, nullptr, span, expected)) return std::move(*value);
-        auto value = eval(frame, read->object);
+        auto value = eval(frame, read->object, {"auto", span}, Read::Projection);
         return std::move(value.fields.at(field(value, read->name, span)));
     }
     fail(span, "unsupported expression or runtime effect during evaluation");
@@ -455,23 +481,23 @@ void Evaluator::validate_value_type(Frame& frame, const AstNamedType& type) {
         (void)layout(frame, type);
         return;
     }
-    if (type.name == "Vec" || type.name == "Slice" || type.name == alloc::box.symbol) {
+    if (sequence_storage(type.name) || type.name == "Slice" || type.name == alloc::box.symbol) {
         if (type.arguments.size() != 1) fail(type.span, type.name + " requires exactly one element type");
         // Resolve the entire container in Semantic, including empty vectors
         // used only in a comptime block. This shares the runtime element rules.
-        ast.comptime_values.try_emplace(GenericContext::spelling(type), type);
+        checks.comptime_values.try_emplace(GenericContext::spelling(type), type);
         return;
     }
     const auto* sum = enumeration(type.name);
     if ((sum && sum->generics.size() == type.arguments.size()) || (type.name == "Optional" && type.arguments.size() == 1)) {
-        ast.comptime_values.try_emplace(GenericContext::spelling(type), type);
+        checks.comptime_values.try_emplace(GenericContext::spelling(type), type);
         return;
     }
     const auto* record = structure(type.name);
     if (!record || record->generics.size() != type.arguments.size() ||
         std::ranges::any_of(record->attributes, [](const auto& attr) { return attr.name == "resource"; }))
         fail(type.span, "unsupported comptime value type " + type.name);
-    ast.comptime_values.try_emplace(GenericContext::spelling(type), type);
+    checks.comptime_values.try_emplace(GenericContext::spelling(type), type);
 }
 
 Value Evaluator::construct(Frame& frame, const AstStruct& s, const AstCallExpr& call, Span span,
@@ -610,8 +636,8 @@ void Evaluator::declare(Frame& frame, const AstVariableStmt& var, Span span) {
     if (lookup(frame, var.name)) fail(span, "duplicate binding " + var.name);
     auto value = eval(frame, var.initializer, resolve(frame, var.type));
     if (value.type.name.empty()) fail(span, "a binding requires a value");
-    const bool alias = frame.aliases_storage(value);
-    frame.locals.emplace(var.name, Binding{.value = std::move(value), .frozen = var.comptime, .storage_alias = alias});
+    frame.mark_aliases(value);
+    frame.locals.emplace(var.name, Binding{.value = std::move(value), .frozen = var.comptime});
 }
 
 Value& Place::get() const {
@@ -644,6 +670,14 @@ std::optional<Place> Evaluator::destination(Frame& frame, AstExprId id, bool all
     } else if (auto* target = std::get_if<AstIndexExpr>(&expr.kind); target && allow_index) {
         auto place = destination(frame, target->object, true);
         if (!place) return {};
+        if (const auto* record = structure(place->get().type.name)) {
+            require_protocol(place->get(), "Indexable", expr.span);
+            require_protocol(place->get(), "MutableIndexable", expr.span);
+            const auto& source = ast.generic_source() ? *ast.generic_source() : ast;
+            const auto name = prelude::sequence_field(source, *record);
+            if (!name) fail(expr.span, "nested mutation requires direct get and set on the same storage field");
+            place->fields.push_back(field(place->get(), *name, expr.span));
+        }
         frame.receivers.push_back(*place);
         if (place->get().type.name == "Slice") fail(expr.span, "Slice is read-only");
         const auto position = index(frame, place->get(), target->index);
@@ -662,9 +696,14 @@ void Evaluator::assign(Frame& frame, const Place& place, Value value, Span span)
     place.root->written = true;
     if (place.fields.empty()) {
         place.root->narrowed = false;
-        if (storage(value.type.name) && value.bits != place.root->value.bits)
-            place.root->storage_alias = frame.aliases_storage(value);
-    } else if (place.root->value.type.name == "Vec") mutate_storage(frame, *place.root, span);
+        frame.mark_aliases(value, &place.get());
+    } else {
+        mutate_storage(frame, place, span, false);
+        auto parent = place;
+        parent.fields.pop_back();
+        if (sequence_storage(parent.get().type.name)) detach(value);
+        else frame.mark_aliases(value, &place.get());
+    }
     place.get() = std::move(value);
 }
 
@@ -709,15 +748,28 @@ Flow Evaluator::loop(Frame& frame, const AstForStmt& stmt, Span span) {
         }
     } else {
         auto sequence = eval(frame, stmt.iterable, {"auto", span}, Read::Projection);
-        if (sequence.type.name != "Array" && sequence.type.name != "Vec" && sequence.type.name != "Slice")
-            fail(span, "for requires range, Array, Vec or Slice");
-        const bool borrowed = sequence.type.name != "Array" && frame.borrowed_storage.insert(sequence.bits).second;
-        for (auto& item : sequence.fields) {
-            if (storage(item.type.name)) item.bits = next_storage_++;
-            flow = iteration(std::move(item));
-            if (flow.exit == Exit::Break || flow.exit == Exit::Return) break;
+        const auto outer = frame.borrowed_storage;
+        frame.borrow(sequence);
+        if (structure(sequence.type.name)) {
+            require_protocol(sequence, "Iterable", span);
+            const auto length = dispatch(frame, sequence, "length", {{}, {}}, span);
+            check_type(length.type, {"i64", span}, span);
+            for (std::uint64_t i = 0; length.bits <= INT64_MAX && i < length.bits; ++i) {
+                auto item = dispatch(frame, sequence, "get", {{}, {stmt.iterable}}, span, {},
+                                     {scalar_value({"i64", i}, span)});
+                flow = iteration(std::move(item));
+                if (flow.exit == Exit::Break || flow.exit == Exit::Return) break;
+            }
+        } else {
+            if (sequence.type.name != "Array" && !sequence_storage(sequence.type.name) && sequence.type.name != "Slice")
+                fail(span, "for requires range, Array, Vec or Slice");
+            for (auto& item : sequence.fields) {
+                detach(item);
+                flow = iteration(std::move(item));
+                if (flow.exit == Exit::Break || flow.exit == Exit::Return) break;
+            }
         }
-        if (borrowed) frame.borrowed_storage.erase(sequence.bits);
+        frame.borrowed_storage = outer;
     }
     if (!existing) frame.locals.erase(stmt.name);
     if (flow.exit == Exit::Return) return flow;
@@ -760,12 +812,20 @@ Flow Evaluator::execute(Frame& frame, const AstStmt& stmt) {
         if (it == frame.locals.end() || it->second.frozen) fail(span, "cannot reassign " + set->name);
         assign(frame, {&it->second, {}}, eval(frame, set->value, it->second.value.type), span);
     } else if (auto* set = std::get_if<AstFieldAssignStmt>(&node)) {
+        if (const auto* index = std::get_if<AstIndexExpr>(&ast.expr(set->target).kind);
+            index && structure(hint(frame, index->object))) {
+            auto receiver = eval(frame, index->object);
+            require_protocol(receiver, "MutableIndexable", span);
+            (void)dispatch(frame, receiver, "set", {{}, {index->index, set->value}}, span,
+                           destination(frame, index->object, false));
+            return {};
+        }
         const auto target = destination(frame, set->target, true);
         if (!target) fail(span, "cannot modify a temporary or comptime binding");
-        const bool vector = target->root->value.type.name == "Vec";
-        if (vector) frame.receivers.push_back(*target);
+        frame.receivers.push_back(*target);
         auto value = eval(frame, set->value, target->get().type);
-        if (vector) frame.receivers.pop_back();
+        if (frame.receivers.back().conflict) fail(span, "overlapping mutation during assignment");
+        frame.receivers.pop_back();
         assign(frame, *target, std::move(value), span);
     } else if (auto* store = std::get_if<AstPointerAssignStmt>(&node)) {
         box_store(frame, *store, span);

@@ -13,6 +13,7 @@
 #include <type_traits>
 #include "taipan/support/utf8.h"
 #include "taipan/semantic/generic.hpp"
+#include "taipan/semantic/prelude.hpp"
 #include "taipan/support/integer.h"
 
 namespace taipan {
@@ -428,9 +429,9 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     }
     if (const auto* fields = std::get_if<AstArrayExpr>(&expr.kind)) {
       const auto kind = model_.types.get(concrete).kind;
-      if (kind == TypeKind::Vec || kind == TypeKind::Optional) {
+      if (model_.types.is_vec(concrete) || kind == TypeKind::Optional) {
         const auto element = model_.types.get(concrete).parameters.front();
-        if (kind == TypeKind::Vec) check_runtime_symbols(expr.span);
+        if (model_.types.is_vec(concrete)) check_runtime_symbols(expr.span);
         else model_.enum_constructors.emplace(id, EnumConstructInfo{concrete, fields->elements.empty() ? 0u : 1u});
         for (auto field : fields->elements) expression(field, element);
         model_.expressions.emplace(id, ExpressionInfo{concrete, {}, {}});
@@ -530,6 +531,14 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
              index && known_type(index->object) && struct_types_.contains(*known_type(index->object))) {
     if (!follows(*known_type(index->object), "Indexable"))
       throw DiagnosticError(DiagnosticKind::Semantic, "indexed read requires @follows(Indexable[T])", expr.span);
+    const auto owner = *known_type(index->object);
+    if (follows(owner, "MutableIndexable")) {
+      if (auto field = prelude::sequence_field(ast_, ast_.structure(struct_types_.at(owner)))) {
+        if (auto key = known_type(index->index)) require_type(*key, model_.types.i64(), ast_.expr(index->index).span);
+        generics_->project_index(id, std::move(*field));
+        return expression(id, expected);
+      }
+    }
     return expression(generics_->sequence_call(id, index->object, "get", {index->index}), expected);
   } else if (const auto* index = std::get_if<AstIndexExpr>(&expr.kind);
              index && known_type(index->object) && model_.types.is_collection(*known_type(index->object))) {
@@ -1346,7 +1355,19 @@ SemanticModel Semantic::analyze(const BodyReplay& replay) {
   }
   for (const auto& [name, subject] : ast_.comptime_values) {
     const auto type = resolve_type(subject);
-    if (!model_.types.is_owned_storage(type) && model_.types.has_mutable_resource(type))
+    // Closed aggregates may own storage recursively. Foreign handles,
+    // addresses and synchronization objects are not compile-time values.
+    std::set<TypeId> visited;
+    const auto closed = [&](auto&& self, TypeId id) -> bool {
+      if (!visited.insert(id).second) return true;
+      const auto& field = model_.types.get(id);
+      if (field.resource || field.kind == TypeKind::Pointer || field.kind == TypeKind::Opaque
+          || model_.types.is_lock(id) || model_.types.is_collection(id) || model_.types.is_scoped_handle(id))
+        return false;
+      for (const auto child : field.parameters) if (!self(self, child)) return false;
+      return true;
+    };
+    if (!closed(closed, type))
       throw DiagnosticError(DiagnosticKind::Semantic, "comptime: cannot evaluate a managed resource: " + name, subject.span);
   }
   generic_bounds();

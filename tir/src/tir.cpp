@@ -445,16 +445,21 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
         kind = TirBitNot{expression(value->operand)};
       else if (const auto* array = std::get_if<AstArrayExpr>(&expr.kind)) {
         if (tir.types.is_vec(resolved.type)) {
-          // Reify folded elements through Vec[T]() and append. Nested rows
-          // follow the usual recursive copy and temporary cleanup rules.
+          // A folded value carries only initialized elements and its logical
+          // capacity. Rebuild fresh owners through the same Storage contract.
           const auto vec = emit_value(TirBuiltinCall{BuiltinId::VecCreate, {}}, resolved.type, expr.span);
+          const auto capacity = array->capacity.value_or(array->elements.size());
+          if (capacity) {
+            const auto size = emit_value(TirInteger{capacity}, tir.types.i64(), expr.span);
+            emit_value(TirBuiltinCall{BuiltinId::StorageReallocate, {vec, size}}, tir.types.void_type(), expr.span);
+          }
           for (auto item : array->elements) {
             // The store copies static bytes, so literals need no cleanup slot.
             const auto* text = std::get_if<AstStringExpr>(&ast.expr(item).kind);
             const auto field = text && semantics.expressions.at(item).type == tir.types.string()
                 ? emit_value(TirStringLiteral{text->value}, tir.types.string_literal(), expr.span)
                 : expression(item);
-            vector_call(prelude::vector().methods.at("append"), {vec}, {field}, resolved.type, expr.span);
+            emit_value(TirBuiltinCall{BuiltinId::StorageInitialize, {vec, field}}, tir.types.void_type(), expr.span);
           }
           return finish(vec);
         }

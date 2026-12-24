@@ -1,4 +1,5 @@
 #include "taipan/semantic/prelude.hpp"
+#include "alloc.hpp"
 #include "taipan/semantic/generic.hpp"
 #include "taipan/semantic/semantic.hpp"
 #include "taipan/support/diagnostic.hpp"
@@ -12,6 +13,43 @@ const std::vector<AstProto>& protocols() {
 #include "sequence.inc"
     ).lex()).parse();
     return declarations.protocols();
+}
+
+// Only a transparent get/set pair denotes an addressable element. Computed
+// indices, validation and any other method effects must remain ordinary calls.
+std::optional<std::string> sequence_field(const Ast& ast, const AstStruct& record) {
+    const auto named = [&](AstExprId id, const std::string& name) {
+        const auto* expr = std::get_if<AstNameExpr>(&ast.expr(id).kind);
+        return expr && expr->name == name;
+    };
+    std::optional<std::string> read, write;
+    for (auto method : record.methods) {
+        const auto& fn = ast.function(method);
+        const bool get = fn.name == "get";
+        if (!get && fn.name != "set") continue;
+        if (fn.body.size() != 1 || fn.parameters.size() != (get ? 2u : 3u)
+            || fn.parameters.front().name != "self" || !fn.generics.empty()) return {};
+        const auto& stmt = ast.stmt(fn.body.front()).kind;
+        AstExprId target;
+        if (get) {
+            const auto* ret = std::get_if<AstReturnStmt>(&stmt);
+            if (!ret || !ret->value) return {};
+            target = *ret->value;
+        } else {
+            const auto* store = std::get_if<AstFieldAssignStmt>(&stmt);
+            if (!store || !named(store->value, fn.parameters[2].name)) return {};
+            target = store->target;
+        }
+        const auto* index = std::get_if<AstIndexExpr>(&ast.expr(target).kind);
+        if (!index || !named(index->index, fn.parameters[1].name)) return {};
+        const auto* member = std::get_if<AstMemberExpr>(&ast.expr(index->object).kind);
+        if (!member || !named(member->object, "self")) return {};
+        (get ? read : write) = member->name;
+    }
+    if (read && read == write) for (const auto& field : record.fields)
+        if (field.name == *read && (field.type.name == alloc::storage.symbol || field.type.name == "Vec"))
+            return read;
+    return {};
 }
 
 const Vector& vector() {
@@ -84,10 +122,20 @@ const FunctionSymbol& Semantic::sequence_method(TypeId type, const std::string& 
     return functions_.at(function_name(ast_.function(id)));
 }
 
+void GenericContext::project_index(AstExprId id, std::string field) {
+    auto index = std::get<AstIndexExpr>(ast_.expr(id).kind);
+    const auto span = ast_.expr(index.object).span;
+    const bool relocating = ast_.expressions().size() == ast_.expressions().capacity();
+    index.object = ast_.add_expr({AstMemberExpr{index.object, std::move(field)}, span});
+    rewrite(id, index);
+    if (relocating) throw GenericRestart{};
+}
+
 // Reuse normal call checking, access inference and receiver write-back.
 AstExprId GenericContext::sequence_call(AstExprId id, AstExprId receiver, std::string method,
                                    std::vector<AstExprId> args, std::optional<AstStmtId> assignment) {
     const auto span = ast_.expr(id).span;
+    if (method == "get") computed_indices_.insert(id);
     // Only restart if appending the member invalidates references held by
     // enclosing expressions. Restarting for every subscript is quadratic.
     const bool relocating = ast_.expressions().size() == ast_.expressions().capacity();
