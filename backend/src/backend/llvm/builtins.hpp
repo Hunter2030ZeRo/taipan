@@ -352,24 +352,35 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         merged->addIncoming(some, found);
         return merged;
     }
+    auto resize_storage = [&](llvm::Value* handle, llvm::Value* count) {
+        auto operation = module.getOrInsertFunction("__taipan_storage_reallocate",
+            llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy(), builder.getInt64Ty()}, false));
+        return builder.CreateCall(operation, {handle, count});
+    };
     if (builtin == BuiltinId::VecCreate) {
         const auto element = types.get(value.type).parameters.front();
         const auto stride = module.getDataLayout().getTypeAllocSize(vector_storage_type(builder, types, element, type(element))).getFixedValue();
+        auto reserve = [&](llvm::Value* handle) {
+            if (types.is_element_storage(value.type))
+                resize_storage(handle, call.arguments.empty() ? builder.getInt64(0) : argument(0));
+            return handle;
+        };
         if ((types.get(element).kind == TypeKind::Struct || types.is_sum(element)) && types.is_resource(element))
-            return create_record_vector(builder, module, types, element, type, stride, functions);
+            return reserve(create_record_vector(builder, module, types, element, type, stride, functions));
         const auto kind = types.is_vec(element) ? TAIPAN_VEC_NESTED : element == types.string() ? TAIPAN_VEC_TEXT
             : element == types.buffer() || types.is_box(element) ? TAIPAN_VEC_BYTES : TAIPAN_VEC_PLAIN;
         const auto create = module.getOrInsertFunction("__taipan_vec_create",
             llvm::FunctionType::get(builder.getPtrTy(), {builder.getInt64Ty(), builder.getInt32Ty()}, false));
-        return builder.CreateCall(create, {builder.getInt64(stride), builder.getInt32(kind)});
+        return reserve(builder.CreateCall(create, {builder.getInt64(stride), builder.getInt32(kind)}));
     }
     if (builtin == BuiltinId::VecLength || builtin == BuiltinId::VecAppend || builtin == BuiltinId::VecPop
-        || builtin == BuiltinId::VecRead || builtin == BuiltinId::VecWrite) {
+        || builtin == BuiltinId::VecRead || builtin == BuiltinId::VecWrite || builtin == BuiltinId::StorageInitialize
+        || builtin == BuiltinId::StorageCapacity || builtin == BuiltinId::StorageReallocate || builtin == BuiltinId::StorageRelease) {
         // All operands have already been evaluated. No element address is
         // retained across a call that can resize the backing allocation.
         const bool indexed = builtin == BuiltinId::VecRead || builtin == BuiltinId::VecWrite;
-        const bool input = builtin == BuiltinId::VecAppend || builtin == BuiltinId::VecWrite;
-        const auto position = call.arguments.size() - input - indexed;
+        const bool input = storage_action(builtin) == StorageAction::StoreElement;
+        const auto position = call.arguments.size() - input - indexed - (builtin == BuiltinId::StorageReallocate);
         llvm::Value* handle = argument(0);
         auto at = [&](std::size_t i) {
             const auto index = argument_type(i);
@@ -381,15 +392,23 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
             element = types.get(element).parameters.front();
         }
         if (builtin == BuiltinId::VecLength) return vec_length(handle);
+        if (builtin == BuiltinId::StorageReallocate) return resize_storage(handle, argument(position));
+        if (builtin == BuiltinId::StorageCapacity || builtin == BuiltinId::StorageRelease) {
+            const bool read = builtin == BuiltinId::StorageCapacity;
+            auto operation = module.getOrInsertFunction(read ? "__taipan_storage_capacity" : "__taipan_storage_release",
+                llvm::FunctionType::get(read ? builder.getInt64Ty() : builder.getVoidTy(), {builder.getPtrTy()}, false));
+            return builder.CreateCall(operation, {handle});
+        }
         llvm::Value* slot;
         if (indexed) slot = at(position);
         else {
             const auto operation = module.getOrInsertFunction(
-                builtin == BuiltinId::VecAppend ? "__taipan_vec_append" : "__taipan_vec_pop",
+                builtin == BuiltinId::StorageInitialize ? "__taipan_storage_prepare" :
+                builtin == BuiltinId::VecAppend ? "__taipan_vec_prepare_append" : "__taipan_vec_pop",
                 llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));
             slot = builder.CreateCall(operation, {handle});
         }
-        if (input) {
+        auto store = [&]() -> llvm::Value* {
             auto* item = argument(call.arguments.size() - 1);
             if (types.native_vector(element)) {
                 // The transfer certificate has already retired all owning
@@ -425,6 +444,13 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
             const auto store = module.getOrInsertFunction("__taipan_vec_store_text", llvm::FunctionType::get(
                 builder.getVoidTy(), {builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()}, false));
             return builder.CreateCall(store, {slot, builder.CreateExtractValue(item, 0), builder.CreateExtractValue(item, 1)});
+        };
+        if (input) {
+            auto* written = store();
+            if (indexed) return written;
+            auto publish = module.getOrInsertFunction("__taipan_storage_commit",
+                llvm::FunctionType::get(builder.getVoidTy(), {builder.getPtrTy()}, false));
+            return builder.CreateCall(publish, {handle});
         }
         return load_vector_element(builder, module, types, element, type, slot, builtin == BuiltinId::VecPop);
     }
@@ -436,7 +462,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         case TypeKind::NoneValue: return builder.getFalse();
         case TypeKind::Char: return builder.getTrue();
         case TypeKind::Array: return builder.getInt1(*types.get(source).array_length != 0);
-        case TypeKind::Vec: return builder.CreateICmpNE(vec_length(operand), builder.getInt64(0));
+        case TypeKind::Storage: case TypeKind::Vec: return builder.CreateICmpNE(vec_length(operand), builder.getInt64(0));
         case TypeKind::String:
         case TypeKind::StringLiteral:
         case TypeKind::Buffer:
@@ -659,7 +685,7 @@ llvm::Value* lower_core_builtin(llvm::IRBuilder<>& builder, llvm::Module& module
         data = builder.CreateExtractValue(source, {0});
         length = builder.CreateExtractValue(source, {1});
         stride = builder.CreateExtractValue(source, {2});
-    } else if (sequence.kind == TypeKind::Vec) {
+    } else if (types.is_vec(argument_type(0))) {
         // Borrow only during the reduction, after any start argument has run.
         const auto storage = module.getOrInsertFunction("__taipan_vec_data",
             llvm::FunctionType::get(builder.getPtrTy(), {builder.getPtrTy()}, false));

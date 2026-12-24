@@ -68,7 +68,7 @@ std::optional<TypeId> Semantic::builtin_type(BuiltinId builtin, std::string_view
         if (call.arguments.empty()) return {};
         if (const auto known = known_type(call.arguments.front())) {
             const auto& type = model_.types.get(*known);
-            if (type.kind == TypeKind::Array || type.kind == TypeKind::Slice || type.kind == TypeKind::Vec) return type.parameters.front();
+            if (type.kind == TypeKind::Array || type.kind == TypeKind::Slice || model_.types.is_vec(*known)) return type.parameters.front();
             if (builtin != BuiltinId::Sum) return known;
         }
         for (const auto argument : call.arguments) if (const auto known = known_type(argument)) return known;
@@ -215,7 +215,7 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         const auto argument = call.arguments.front();
         const auto sequence = sequence_type(argument, model_.types.f64());
         const auto& shape = model_.types.get(sequence);
-        if ((shape.kind != TypeKind::Array && shape.kind != TypeKind::Slice && shape.kind != TypeKind::Vec)
+        if ((shape.kind != TypeKind::Array && shape.kind != TypeKind::Slice && !model_.types.is_vec(sequence))
                 || !model_.types.is_numeric(shape.parameters.front()))
             fail("statistic requires an Array, Slice or Vec with numeric elements");
         expression(argument, sequence);
@@ -258,7 +258,7 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         if (builtin == BuiltinId::Sum && call.arguments.size() == 2) empty_element = source_type(call.arguments[1]);
         const auto sequence = sequence_type(argument, empty_element);
         const auto& shape = model_.types.get(sequence);
-        if (shape.kind != TypeKind::Array && shape.kind != TypeKind::Slice && shape.kind != TypeKind::Vec)
+        if (shape.kind != TypeKind::Array && shape.kind != TypeKind::Slice && !model_.types.is_vec(sequence))
             fail("builtin requires an Array, Slice or Vec argument");
         const auto element = shape.parameters.front();
         if (logical ? !scalar_truth(element) : !model_.types.is_numeric(element) && !(extrema && element == model_.types.character()))
@@ -281,7 +281,7 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         const auto type = sequence_type(argument, model_.types.i64());
         const auto kind = model_.types.get(type).kind;
         if (!scalar_truth(type) && type != model_.types.none() && type != model_.types.string() && type != model_.types.string_literal()
-            && kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer && kind != TypeKind::Vec)
+            && kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer && kind != TypeKind::Vec && kind != TypeKind::Storage)
             fail("bool requires a number, bool, char, None, str, Array, Slice, Buffer or Vec");
         const auto normalized = type == model_.types.string_literal() ? model_.types.string() : type;
         expression(argument, normalized);
@@ -361,13 +361,13 @@ TypeId Semantic::builtin_expression(AstExprId id, BuiltinId builtin, std::string
         const auto argument = call.arguments.front();
         const auto type = sequence_type(argument, model_.types.i64());
         const auto kind = model_.types.get(type).kind;
-        if (kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer && kind != TypeKind::Vec
+        if (kind != TypeKind::Array && kind != TypeKind::Slice && kind != TypeKind::Buffer && kind != TypeKind::Vec && kind != TypeKind::Storage
             && !model_.types.is_collection(type) && type != model_.types.string() && type != model_.types.string_literal()) fail("len requires str, Array, Slice, Buffer, Vec, HashMap or Set");
         const auto source = type == model_.types.string_literal() ? model_.types.string() : type;
         expression(argument, source);
         check_runtime_symbols(expr.span);
         if (model_.types.is_collection(source)) return finish(model_.types.i64(), {source}, BuiltinId::CollectionLength);
-        if (kind == TypeKind::Vec) return finish(model_.types.i64(), {source}, BuiltinId::VecLength);
+        if (model_.types.is_vec(source)) return finish(model_.types.i64(), {source}, BuiltinId::VecLength);
         return finish(model_.types.i64(), {source}, source == model_.types.buffer() ? BuiltinId::BufferLength : builtin);
     }
     case BuiltinId::Float32: case BuiltinId::Float64: case BuiltinId::IntegerConvert: {

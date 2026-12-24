@@ -501,6 +501,23 @@ def main() -> None:
     ownership(backing.replace("a[0:]", "a[1:]"), b"8\n", 1, 1)
     rejected(backing.replace("a[0:]", "b[:]"), b"live aggregate")
 
+    storage = """from alloc import Storage
+
+def update(data: Storage[i32]) -> None:
+    data.reallocate(2)
+
+def main() -> None:
+    s: auto = Storage[i32](1)
+    update(s)
+    print(s.capacity())
+"""
+    ownership(storage, b"2\n", 0, 2)
+    ownership(storage.replace("reallocate(2)", "reallocate(4)"), b"4\n", 1, 1)
+    ownership(storage.replace("reallocate(2)", "initialize(5)"), b"1\n", 0, 2)
+    # Both initialize and release write the same parameter without allocating.
+    # Changing only the prefix operation must invalidate the caller.
+    ownership(storage.replace("reallocate(2)", "release()"), b"0\n", 0, 2)
+
     locks = """from std.sync import Mutex, RwLock
 from std.time import sleep_ms
 

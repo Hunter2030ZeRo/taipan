@@ -178,7 +178,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         case TypeKind::Box:
         case TypeKind::HashMap:
         case TypeKind::Set:
-        case TypeKind::Vec: return builder.getPtrTy();
+        case TypeKind::Storage: case TypeKind::Vec: return builder.getPtrTy();
         case TypeKind::Buffer: return buffer_type;
         case TypeKind::Pointer:
         case TypeKind::Executor:
@@ -668,7 +668,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
         std::map<std::size_t, std::map<std::size_t, llvm::AllocaInst*>> native_flags;
         for (const auto& [site, moves] : boxes.moves) {
             const auto op = std::get<TirBuiltinCall>(function.values[site].kind).builtin;
-            if (op != BuiltinId::VecAppend && op != BuiltinId::VecWrite) continue;
+            if (storage_action(op) != StorageAction::StoreElement) continue;
             for (const auto& [path, refs] : moves) for (const auto& ref : refs) {
                 const auto slot = (ref.value ? value_slots : place_slots).at(ref.index).value();
                 // A moved Vec has an ordinary nullable handle, even when
@@ -1286,7 +1286,7 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         require_cross_runtime("__taipan_collection_create", value.span);
                     if (cross && builtin->builtin == BuiltinId::VecCreate)
                         require_cross_runtime("__taipan_vec_create", value.span);
-                    if ((builtin->builtin == BuiltinId::VecAppend || builtin->builtin == BuiltinId::VecWrite)
+                    if (storage_action(builtin->builtin) == StorageAction::StoreElement
                             && boxes.moves.contains(id.value)) {
                         const auto row = builtin->arguments.back();
                         transfer_payload(id, row, definition(row, value.span));

@@ -48,7 +48,8 @@ enum class BuiltinId { Print, Assert, Range, CheckRangeStep, BufferCreate, Buffe
   RandomSeed, RandomRandom, RandomRandint, RandomRandrange, RandomUniform,
   TimeTime, TimeTimeNs, TimeMonotonic, TimeMonotonicNs, TimePerfCounter, TimePerfCounterNs, TimeProcessTime, TimeProcessTimeNs, TimeSleep, TimeSleepMs,
   FsReadBytes, FsWriteBytes, FsAppendBytes,
-  CollectionCreate, CollectionLength, CollectionContains, CollectionRemove, MapRead, MapGet, MapWrite, SetAdd, CString };
+  CollectionCreate, CollectionLength, CollectionContains, CollectionRemove, MapRead, MapGet, MapWrite, SetAdd, CString,
+  StorageCapacity, StorageReallocate, StorageInitialize, StorageRelease };
 
 std::optional<BuiltinId> find_hosted_builtin(std::string_view symbol);
 std::optional<BuiltinId> find_math_builtin(std::string_view symbol);
@@ -67,7 +68,7 @@ inline constexpr bool is_statistic(BuiltinId op) {
 
 // Primitive contracts seed inference. User functions and methods compose
 // these operations through their actual parameter and result field paths.
-enum class StorageAction { None, Read, Write, LoadElement, StoreElement, TakeElement, Create };
+enum class StorageAction { None, Read, Write, LoadElement, StoreElement, TakeElement, Create, Reallocate, Release };
 
 inline constexpr StorageAction storage_action(BuiltinId op) {
   switch (op) {
@@ -75,6 +76,7 @@ inline constexpr StorageAction storage_action(BuiltinId op) {
   case BuiltinId::VecCreate: case BuiltinId::CollectionCreate:
   case BuiltinId::StringSplit: case BuiltinId::StringRSplit: case BuiltinId::StringSplitLines:
     return StorageAction::Create;
+  case BuiltinId::StorageCapacity:
   case BuiltinId::BufferRead: case BuiltinId::BufferLength: case BuiltinId::VecLength:
   case BuiltinId::BoxGet: case BuiltinId::CollectionLength: case BuiltinId::CollectionContains:
   case BuiltinId::MapRead: case BuiltinId::MapGet:
@@ -83,6 +85,9 @@ inline constexpr StorageAction storage_action(BuiltinId op) {
   case BuiltinId::SetAdd: case BuiltinId::CollectionRemove:
     return StorageAction::Write;
   case BuiltinId::VecRead: return StorageAction::LoadElement;
+  case BuiltinId::StorageReallocate: return StorageAction::Reallocate;
+  case BuiltinId::StorageRelease: return StorageAction::Release;
+  case BuiltinId::StorageInitialize:
   case BuiltinId::VecAppend: case BuiltinId::VecWrite: return StorageAction::StoreElement;
   case BuiltinId::VecPop: return StorageAction::TakeElement;
   default: return StorageAction::None;
@@ -91,7 +96,8 @@ inline constexpr StorageAction storage_action(BuiltinId op) {
 
 inline constexpr bool writes_storage(BuiltinId op) {
   const auto action = storage_action(op);
-  return action == StorageAction::Write || action == StorageAction::StoreElement || action == StorageAction::TakeElement;
+  return action == StorageAction::Write || action == StorageAction::StoreElement || action == StorageAction::TakeElement
+      || action == StorageAction::Reallocate || action == StorageAction::Release;
 }
 
 inline std::optional<BuiltinId> find_builtin(std::string_view name) {

@@ -65,6 +65,19 @@ Object memory_contract(const TypeStore& types, const TirFunction& function, cons
     };
     contract["accesses"] = inputs(summary.accesses);
     contract["writes"] = inputs(summary.writes);
+    Array changes;
+    for (const auto& [input, effect] : summary.storage_changes) {
+        const char* name = nullptr;
+        switch (effect) {
+        case managed::StorageEffect::Reallocate: name = "reallocate"; break;
+        case managed::StorageEffect::Initialize: name = "initialize"; break;
+        case managed::StorageEffect::Replace: name = "replace"; break;
+        case managed::StorageEffect::Take: name = "take"; break;
+        case managed::StorageEffect::Release: name = "release"; break;
+        }
+        changes.push_back(Object{{"parameter", input.place}, {"fields", field_path(input.path)}, {"effect", name}});
+    }
+    contract["storage_changes"] = std::move(changes);
     Array outputs;
     for (const auto& [out, deps] : summary.outputs) {
         const auto type = out.receiver ? function.parameters.front() : function.return_type;
@@ -83,7 +96,7 @@ Object memory_contract(const TypeStore& types, const TirFunction& function, cons
     return contract;
 }
 
-Array decisions(const SourceMap& sources, const TirFunction& function,
+Array decisions(const SourceMap& sources, const TypeStore& types, const TirFunction& function,
                 const FunctionMemoryPlan& memory, const MemoryPlan& plan) {
     Array events;
     for (std::size_t id = 0; id < function.values.size(); ++id) {
@@ -99,6 +112,15 @@ Array decisions(const SourceMap& sources, const TirFunction& function,
                     {"location", location(sources, value.span)},
                     {"bounds", memory.buffer_bounds && memory.buffer_bounds->direct.contains(id) ? "proven" : "runtime"}});
                 break;
+            case BuiltinId::VecCreate:
+                if (types.is_element_storage(value.type)) event("storage_allocate");
+                break;
+            case BuiltinId::VecPop:
+                if (types.is_element_storage(function.values.at(call->arguments.front().value).type)) event("storage_take");
+                break;
+            case BuiltinId::StorageRelease: event("storage_release"); break;
+            case BuiltinId::StorageReallocate: event("storage_reallocate"); break;
+            case BuiltinId::StorageInitialize: event("storage_initialize"); [[fallthrough]];
             case BuiltinId::VecAppend:
             case BuiltinId::VecWrite:
                 if (memory.managed_identity && memory.managed_identity->boxes.moves.contains(id))
@@ -195,7 +217,7 @@ std::string memory_report_json(const FrontendResult& frontend, const Tir& tir,
             {"memory_contract", memory_contract(tir.types, function, memory)},
             {"dependencies", std::move(dependencies)}, {"lock_borrows", std::move(lock_borrows)},
             {"writes_checked", facts.buffer_writes_checked}, {"releases", releases(memory, storage)},
-            {"decisions", decisions(frontend.sources, function, memory, plan)}});
+            {"decisions", decisions(frontend.sources, tir.types, function, memory, plan)}});
     }
     return llvm::formatv("{0}\n", llvm::json::Value(Object{
         {"version", 1}, {"engine", "libmemprove"}, {"source", frontend.sources.files.front().path},

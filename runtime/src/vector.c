@@ -11,6 +11,7 @@ typedef struct {
     unsigned char *data;
     size_t length, capacity, stride;
     int kind;
+    int exact_capacity;
 } Vec;
 
 // Only vectors of records with owned fields carry type-specific operations.
@@ -48,7 +49,7 @@ void *__taipan_vec_create_record(uint64_t stride, TaipanVecClone clone, TaipanVe
     return v;
 }
 
-void __taipan_vec_free(void *handle) {
+void __taipan_storage_release(void *handle) {
     Vec *v = handle;
     if (v->kind == TAIPAN_VEC_TEXT) {
         char **items = (char **)v->data;
@@ -65,7 +66,13 @@ void __taipan_vec_free(void *handle) {
         for (size_t i = 0; i < v->length; ++i) records->drop(v->data + i * v->stride);
     }
     free(v->data);
-    free(v);
+    v->data = NULL;
+    v->length = v->capacity = 0;
+}
+
+void __taipan_vec_free(void *handle) {
+    __taipan_storage_release(handle);
+    free(handle);
 }
 
 int64_t __taipan_vec_length(const void *handle) {
@@ -76,22 +83,67 @@ void *__taipan_vec_data(void *handle) {
     return ((Vec *)handle)->data;
 }
 
-void *__taipan_vec_append(void *handle) {
+int64_t __taipan_storage_capacity(const void *handle) {
+    return (int64_t)((const Vec *)handle)->capacity;
+}
+
+static void resize(Vec *v, size_t capacity) {
+    if (capacity < v->length) vec_error("Taipan runtime error: capacity below initialized length\n");
+    if (capacity > PTRDIFF_MAX / v->stride) vec_error("Taipan runtime error: storage capacity overflow\n");
+    if (capacity == v->capacity) return;
+    if (!capacity) {
+        free(v->data);
+        v->data = NULL;
+    } else {
+        void *data = realloc(v->data, capacity * v->stride);
+        if (!data) vec_error("Taipan runtime error: storage allocation failed\n");
+        v->data = data;
+    }
+    v->capacity = capacity;
+}
+
+void __taipan_storage_reallocate(void *handle, int64_t capacity) {
+    Vec *v = handle;
+    if (capacity < 0 || (uint64_t)capacity > SIZE_MAX)
+        vec_error("Taipan runtime error: invalid storage capacity\n");
+    v->exact_capacity = 1;
+    resize(v, (size_t)capacity);
+}
+
+// Only generated code sees this address. Initialize an empty destination
+// for the type-specific store, then publish the slot after that store.
+void *__taipan_storage_prepare(void *handle) {
+    Vec *v = handle;
+    if (v->length >= v->capacity) vec_error("Taipan runtime error: no uninitialized storage slot\n");
+    void *slot = v->data + v->length * v->stride;
+    if (v->kind == TAIPAN_VEC_TEXT) *(char **)slot = NULL;
+    if (v->kind == TAIPAN_VEC_NESTED) *(void **)slot = NULL;
+    if (v->kind == TAIPAN_VEC_BYTES) *(OwnedBytes *)slot = (OwnedBytes){0};
+    return slot;
+}
+
+void __taipan_storage_commit(void *handle) {
+    Vec *v = handle;
+    if (v->length >= v->capacity) vec_error("Taipan runtime error: invalid storage commit\n");
+    ++v->length;
+}
+
+void *__taipan_vec_prepare_append(void *handle) {
     Vec *v = handle;
     if (v->length == v->capacity) {
         const size_t limit = PTRDIFF_MAX / v->stride;
         if (v->length >= limit) vec_error("Taipan runtime error: Vec capacity overflow\n");
-        size_t next = v->capacity ? v->capacity * 2 : 4;
-        if (next > limit) next = limit;
-        void *data = realloc(v->data, next * v->stride);
-        if (!data) vec_error("Taipan runtime error: Vec allocation failed\n");
-        v->data = data;
-        v->capacity = next;
+        const size_t next = v->capacity ? v->capacity * 2 : 4;
+        resize(v, next > limit ? limit : next);
     }
-    void *slot = v->data + v->length++ * v->stride;
-    if (v->kind == TAIPAN_VEC_TEXT) *(char **)slot = NULL;
-    if (v->kind == TAIPAN_VEC_NESTED) *(void **)slot = NULL;
-    if (v->kind == TAIPAN_VEC_BYTES) *(OwnedBytes *)slot = (OwnedBytes){0};
+    return __taipan_storage_prepare(v);
+}
+
+// Keep the original entry point for existing object files and the split
+// helper, which immediately fills a zero-initialized text slot.
+void *__taipan_vec_append(void *handle) {
+    void *slot = __taipan_vec_prepare_append(handle);
+    __taipan_storage_commit(handle);
     return slot;
 }
 
@@ -99,13 +151,15 @@ void *__taipan_vec_at(void *handle, uint64_t bits, uint32_t width, uint32_t is_s
     Vec *v = handle;
     uint64_t index;
     if (!taipan_array_index(bits, width, is_signed, v->length, &index))
-        vec_error("Taipan runtime error: Vec index out of bounds\n");
+        vec_error(v->exact_capacity ? "Taipan runtime error: Storage index outside the initialized prefix\n"
+                                    : "Taipan runtime error: Vec index out of bounds\n");
     return v->data + index * v->stride;
 }
 
 void *__taipan_vec_pop(void *handle) {
     Vec *v = handle;
-    if (!v->length) vec_error("Taipan runtime error: pop from empty Vec\n");
+    if (!v->length) vec_error(v->exact_capacity ? "Taipan runtime error: cannot take from empty Storage\n"
+                                               : "Taipan runtime error: pop from empty Vec\n");
     return v->data + --v->length * v->stride;
 }
 
@@ -123,12 +177,12 @@ void *__taipan_vec_clone(const void *handle) {
     Vec *copy = v->kind == TAIPAN_VEC_RECORD
         ? __taipan_vec_create_record(v->stride, records->clone, records->drop)
         : __taipan_vec_create(v->stride, v->kind);
+    // Capacity is observable for Storage, including an empty allocation.
+    copy->exact_capacity = v->exact_capacity;
+    resize(copy, v->exact_capacity ? v->capacity : v->length);
     if (!v->length) return copy;
-    // The source allocation already covers length * stride bytes.
     const size_t bytes = v->length * v->stride;
-    copy->data = malloc(bytes);
-    if (!copy->data) vec_error("Taipan runtime error: Vec allocation failed\n");
-    copy->capacity = copy->length = v->length;
+    copy->length = v->length;
     if (v->kind == TAIPAN_VEC_TEXT) {
         char **src = (char **)v->data, **dst = (char **)copy->data;
         for (size_t i = 0; i < v->length; ++i)

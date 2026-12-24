@@ -25,6 +25,7 @@ AstNamedType Semantic::type_argument(TypeId type, Span span) const {
         for (auto field : value.parameters) result.arguments.push_back(type_argument(field, span));
         return result;
     }
+    if (value.kind == TypeKind::Storage) return {alloc::storage.symbol, span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Vec) return {"Vec", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Slice) return {"Slice", span, {type_argument(value.parameters.front(), span)}};
     if (value.kind == TypeKind::Array) return {"Array", span, {type_argument(value.parameters.front(), span)}, 0, value.array_length};
@@ -136,7 +137,7 @@ void Semantic::specialize(AstExprId id, std::optional<TypeId> expected) {
     const AstStruct* structure = name && !locals_.contains(name->name) ? generics_->structure(name->name) : nullptr;
     if (applied && layout_query(callee_id)) return;
     if (applied && name && !locals_.contains(name->name)
-        && (name->name == "Vec" || name->name == alloc::box.symbol
+        && (name->name == "Vec" || name->name == alloc::storage.symbol || name->name == alloc::box.symbol
             || collections::is_collection(name->name) || sync::is_lock(name->name) || name->name == alloc::allocate.symbol || name->name == "core.ptr::null")) return;
     if (!function && applied) { specialize(callee_id); return; }
     const AstEnum* enumeration = nullptr;

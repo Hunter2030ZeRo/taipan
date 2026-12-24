@@ -49,7 +49,16 @@ struct LockConflict {
     Location writer, reader;
     auto operator<=>(const LockConflict&) const = default;
 };
+// Effects on the initialized prefix of an input allocation. The operation
+// is part of the contract even when two functions write the same field.
+enum class StorageEffect { Reallocate, Initialize, Replace, Take, Release };
+struct StorageChange {
+    Location input;
+    StorageEffect effect;
+    auto operator<=>(const StorageChange&) const = default;
+};
 struct Summary {
+    std::set<StorageChange> storage_changes;
     std::set<LockConflict> lock_conflicts;
     std::set<LockBorrow> lock_borrows;
     std::map<Output, std::set<Dependency>> outputs;

@@ -1,0 +1,110 @@
+from alloc import Storage, Box
+from std.vec import vector
+from std.sync import RwLock
+from std.concurrent import Executor, Task
+
+@resource(drop)
+struct Handle:
+    number: i32
+
+    def get(self) -> i32:
+        unsafe:
+            return self.number
+
+def drop(item: Handle) -> None:
+    print(item.get())
+
+struct Pair:
+    data: Storage[i32]
+    other: Storage[i32]
+
+def reset(pair: Pair) -> None:
+    pair.other.release()
+
+def resize(s: Storage[i32], n: i64) -> None:
+    s.reallocate(n)
+
+def grow(p: Pair) -> None:
+    resize(p.data, 12)
+
+def read(data: Storage[i32]) -> i32:
+    return data[0]
+
+def early() -> None:
+    items: auto = Storage[Handle](3)
+    unsafe:
+        items.initialize(Handle(7))
+    return
+
+def main() -> None:
+    pair: auto = Pair(Storage[i32](2), Storage[i32](5))
+    pair.data.initialize(42)
+    s: auto = pair.data[:]
+    reset(pair)
+    assert(s[0] == 42)
+    grow(pair)
+    assert(pair.data.capacity() == 12)
+    e: auto = Executor(mode="thread")
+    j: auto = Task(read, pair.data, executor=e)
+    assert(j.join() == 42)
+    pair.data.reallocate(1)
+    assert(pair.data.take() == 42)
+    pair.data.reallocate(0)
+    pair.data.release()
+
+    text: auto = vector[str]()
+    text.reserve(1)
+    text.append("abc" + "d")
+    text.append("second")
+    text.set(0, "third")
+    taken: auto = text.pop()
+    text.shrink_to_fit()
+    assert(text.view()[0] == "third")
+    text.release()
+    assert(taken == "second")
+
+    buffers: auto = vector[Buffer]()
+    b: auto = Buffer(2)
+    b.write(0, 255)
+    buffers.append(b)
+    b.write(0, 42)
+    owned: auto = buffers.pop()
+    buffers.release()
+    assert(owned.read(0) == 255)
+    boxes: auto = Storage[Box[i32]](1)
+    boxes.initialize(Box[i32](53))
+    boxed: auto = boxes.take()
+    boxes.release()
+    assert(*boxed == 53)
+
+    nested: auto = Storage[Storage[i32]](2)
+    nested.initialize(Storage[i32](3))
+    assert(nested[0].capacity() == 3)
+    nested[0].initialize(6)
+    nested[0].reallocate(5)
+    assert(nested[0][0] == 6)
+    row: auto = nested.take()
+    assert(row.capacity() == 5)
+    nested.release()
+    assert(row[0] == 6)
+
+    lock: auto = RwLock[Storage[i32]](Storage[i32](1))
+    with lock.write() as data:
+        data.initialize(12)
+        data.reallocate(7)
+    with lock.read() as data:
+        assert(data[0] == 12)
+
+    handles: auto = Storage[Handle](2)
+    unsafe:
+        handles.initialize(Handle(1))
+        handles.initialize(Handle(2))
+    last: auto = handles.take()
+    handles.reallocate(5)
+    handles.release()
+    handles.release()
+    assert(last.get() == 2)
+    handles.reallocate(1)
+    unsafe:
+        handles.initialize(Handle(3))
+    early()

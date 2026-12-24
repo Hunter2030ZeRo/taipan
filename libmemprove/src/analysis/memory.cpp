@@ -34,7 +34,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
         const auto& type = tir.types.get(id);
         if (type.kind == TypeKind::Array && !tir.types.is_buffer_array(id) && !tir.types.is_copy_value(type.parameters.front()))
             throw DiagnosticError(DiagnosticKind::Internal, "managed array element in TIR", {});
-        if ((type.kind == TypeKind::Vec || type.kind == TypeKind::Slice) &&
+        if ((tir.types.is_vec(id) || type.kind == TypeKind::Slice) &&
             (type.parameters.size() != 1 || !tir.types.is_vector_element(type.parameters.front())))
             throw DiagnosticError(DiagnosticKind::Internal, "unsupported TIR sequence element", {});
         if (tir.types.is_collection(id) && (type.parameters.size() != (type.kind == TypeKind::Set ? 1u : 2u)
@@ -470,6 +470,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::CollectionCreate:
                         case BuiltinId::MapWrite:
                         case BuiltinId::SetAdd:
+                        case BuiltinId::StorageReallocate:
                         case BuiltinId::VecCreate:
                         case BuiltinId::VecAppend:
                         case BuiltinId::BufferCreate:
@@ -510,10 +511,18 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                         case BuiltinId::MapRead:
                             analysis.effects.may_allocate |= tir.types.is_resource(value.type);
                             break;
+                        case BuiltinId::StorageCapacity:
+                            break;
+                        case BuiltinId::StorageRelease: {
+                            const auto root = use(call->arguments.at(0), value.span).type;
+                            element_effects(tir.types.vector_base(root), BuiltinId::VecPop);
+                            break;
+                        }
+                        case BuiltinId::StorageInitialize:
                         case BuiltinId::VecRead:
                         case BuiltinId::VecWrite:
                         case BuiltinId::VecPop: {
-                            const auto element = call->builtin == BuiltinId::VecWrite
+                            const auto element = storage_action(call->builtin) == StorageAction::StoreElement
                                 ? use(call->arguments.back(), value.span).type : value.type;
                             element_effects(element, call->builtin);
                             break;
@@ -601,7 +610,7 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                                 if (call->arguments.size() != 1 || value.type != tir.types.f64())
                                     throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR statistic signature", value.span);
                                 const auto& sequence = tir.types.get(function.values.at(call->arguments.front().value).type);
-                                if ((sequence.kind != TypeKind::Array && sequence.kind != TypeKind::Slice && sequence.kind != TypeKind::Vec)
+                                if ((sequence.kind != TypeKind::Array && sequence.kind != TypeKind::Slice && sequence.kind != TypeKind::Vec && sequence.kind != TypeKind::Storage)
                                         || !tir.types.is_numeric(sequence.parameters.at(0)))
                                     throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR statistic input", value.span);
                                 analysis.effects.may_allocate |= call->builtin == BuiltinId::StatsMedian;

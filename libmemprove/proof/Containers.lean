@@ -21,6 +21,51 @@ theorem transfer_iff {borrowed live duplicate : Bool} :
     borrowed = false ∧ live = false ∧ duplicate = false := by
   simp [transfer, and_assoc]
 
+-- An allocation consists of an initialized prefix and spare capacity.
+-- Only the prefix is visible to indexing and destruction. A take retires
+-- the final slot, transferring its value without destroying it.
+namespace Storage
+structure Prefix where
+  len : Nat
+  cap : Nat
+
+inductive Change where
+  | resize (n : Nat) | initialize | take | release
+
+def step (s : Prefix) : Change → Option Prefix
+  | .resize n => if s.len ≤ n then some ⟨s.len, n⟩ else none
+  | .initialize => if s.len < s.cap then some ⟨s.len + 1, s.cap⟩ else none
+  | .take => if 0 < s.len then some ⟨s.len - 1, s.cap⟩ else none
+  | .release => some ⟨0, 0⟩
+
+theorem preserves {s t : Prefix} {op : Change} (valid : s.len ≤ s.cap)
+    (ok : step s op = some t) : t.len ≤ t.cap := by
+  cases op with
+  | release => simp [step] at ok; subst t; simp
+  | _ =>
+    simp [step] at ok
+    obtain ⟨h, rfl⟩ := ok
+    simp
+    omega
+
+theorem init_only_next {s t : Prefix} (ok : step s .initialize = some t) (i : Nat) :
+    i < t.len ↔ i < s.len ∨ i = s.len := by
+  simp [step] at ok
+  obtain ⟨h, rfl⟩ := ok
+  simp
+  omega
+
+theorem take_removes_last {s t : Prefix} (ok : step s .take = some t) :
+    t.len + 1 = s.len ∧ t.cap = s.cap := by
+  simp [step] at ok
+  obtain ⟨h, rfl⟩ := ok
+  simp
+  omega
+
+theorem release_idempotent (s : Prefix) :
+    (step s .release).bind (fun t => step t .release) = some ⟨0, 0⟩ := rfl
+end Storage
+
 inductive Owner where
   | binding | vector | released
 
@@ -372,6 +417,10 @@ def header : String :=
 #print axioms borrowed_stays_owned
 #print axioms released_once
 #print axioms weak_update
+#print axioms Storage.preserves
+#print axioms Storage.init_only_next
+#print axioms Storage.take_removes_last
+#print axioms Storage.release_idempotent
 #print axioms returned_view_has_backing
 #print axioms return_backed_by_caller
 #print axioms array_update

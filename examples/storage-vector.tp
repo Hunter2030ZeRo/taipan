@@ -1,0 +1,14 @@
+from std.vec import Vec, vector
+
+def main() -> None:
+    numbers: Vec[i32] = vector[i32]()
+    for i in range(10):
+        numbers.append(i32(i))
+    print(numbers.capacity())
+    print(numbers.pop())
+    numbers.set(0, 42)
+    numbers.shrink_to_fit()
+    print(numbers.get(0))
+    print(sum(numbers.view()))
+    numbers.release()
+    print(numbers.capacity())

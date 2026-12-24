@@ -2,6 +2,8 @@
 #include "permission_rules.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <map>
 #include <set>
 #include "taipan/support/diagnostic.hpp"
 
@@ -55,6 +57,81 @@ std::vector<ValueId> operands(const TirValue& value) {
     if (const auto* receiver = std::get_if<TirReceiver>(&value.kind)) return {receiver->call};
     return {};
 }
+// Definite initialized-prefix facts for fresh handles in a straight-line
+// region. Unknown origins, calls and CFG edges drop precision. These facts
+// improve diagnostics only: every dynamic operation remains checked.
+struct PrefixFacts {
+    struct Prefix {
+        std::uint64_t length{};
+        std::optional<std::uint64_t> capacity;
+    };
+    std::map<std::size_t, Prefix> fresh;
+
+    void observe(const TirFunction& f, const TypeStore& types, const std::vector<Origins>& origins,
+                 ValueId id, const TirBuiltinCall& op) {
+        const auto& value = f.values[id.value];
+        const auto& args = op.arguments;
+        auto capacity = [&](ValueId arg) -> std::optional<std::uint64_t> {
+            const auto& count = f.values.at(arg.value);
+            if (const auto* literal = std::get_if<TirInteger>(&count.kind)) {
+                if (literal->value > INT64_MAX)
+                    throw DiagnosticError(DiagnosticKind::Semantic, "Storage capacity cannot be negative", count.span);
+                return literal->value;
+            }
+            if (const auto* neg = std::get_if<TirNegate>(&count.kind)) {
+                const auto* n = std::get_if<TirInteger>(&f.values.at(neg->operand.value).kind);
+                if (n && n->value) throw DiagnosticError(DiagnosticKind::Semantic, "Storage capacity cannot be negative", count.span);
+            }
+            return {};
+        };
+        if (op.builtin == BuiltinId::VecCreate && types.is_element_storage(value.type)) {
+            fresh[id.value] = {0, args.empty() ? std::optional<std::uint64_t>{0} : capacity(args.front())};
+            return;
+        }
+        const auto requested = op.builtin == BuiltinId::StorageReallocate ? capacity(args.back()) : std::nullopt;
+        if (fresh.empty() || args.empty()) return;
+        const auto& roots = origins.at(args.front().value);
+        auto found = roots.size() == 1 ? fresh.find(*roots.begin()) : fresh.end();
+        if (found == fresh.end()) {
+            if (writes_storage(op.builtin)) fresh.clear();
+            return;
+        }
+        auto& prefix = found->second;
+        switch (op.builtin) {
+        case BuiltinId::StorageReallocate:
+            if (args.size() != 2) break; // Nested changes do not resize the outer allocation.
+            if (requested && *requested < prefix.length)
+                throw DiagnosticError(DiagnosticKind::Semantic, "Storage capacity below initialized length", value.span);
+            prefix.capacity = requested;
+            break;
+        case BuiltinId::StorageInitialize:
+            if (args.size() != 2) break;
+            if (prefix.capacity && prefix.length >= *prefix.capacity)
+                throw DiagnosticError(DiagnosticKind::Semantic, "no uninitialized Storage slot; reallocate before initialize", value.span);
+            ++prefix.length;
+            break;
+        case BuiltinId::VecPop:
+            if (args.size() != 1) break;
+            if (!prefix.length) throw DiagnosticError(DiagnosticKind::Semantic, "cannot take from empty Storage", value.span);
+            --prefix.length;
+            break;
+        case BuiltinId::StorageRelease:
+            if (args.size() == 1) prefix = {0, 0};
+            break;
+        case BuiltinId::VecRead: case BuiltinId::VecWrite: {
+            const auto& index = f.values.at(args.at(1).value);
+            const auto* literal = std::get_if<TirInteger>(&index.kind);
+            if (!prefix.length || (literal && index.type == types.i64()
+                && (std::bit_cast<std::int64_t>(literal->value) < -static_cast<std::int64_t>(prefix.length)
+                    || std::bit_cast<std::int64_t>(literal->value) >= static_cast<std::int64_t>(prefix.length))))
+                throw DiagnosticError(DiagnosticKind::Semantic, "Storage index outside the initialized prefix", index.span);
+            break;
+        }
+        default: break;
+        }
+    }
+};
+
 void fresh(State& state, std::size_t destination) {
     const auto previous = state.aliases[destination];
     for (const auto other : previous) state.aliases[other].erase(destination);
@@ -221,6 +298,7 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
     } while (changed);
     for (const auto block : flow.order) {
         (void)backwards(block, live_out[block.value], true);
+        PrefixFacts prefixes;
         auto state = incoming[block.value];
         const auto& source = function.blocks[block.value];
         for (std::size_t index = 0; index < source.instructions.size(); ++index) {
@@ -315,9 +393,15 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     break;
                 }
                 case BuiltinId::VecCreate:
-                    if (!arguments.empty() || !tir.types.is_vec(value.type))
+                    if (!tir.types.is_vec(value.type) || (!arguments.empty()
+                        && (!tir.types.is_element_storage(value.type) || arguments.size() != 1
+                            || function.values.at(arguments.front().value).type != tir.types.i64())))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec construction", value.span);
                     break;
+                case BuiltinId::StorageCapacity:
+                case BuiltinId::StorageReallocate:
+                case BuiltinId::StorageInitialize:
+                case BuiltinId::StorageRelease:
                 case BuiltinId::VecAppend:
                 case BuiltinId::VecPop:
                 case BuiltinId::VecRead:
@@ -325,21 +409,31 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 case BuiltinId::VecLength: {
                     const auto op = call->builtin;
                     const bool indexed = op == BuiltinId::VecRead || op == BuiltinId::VecWrite;
-                    const bool input = op == BuiltinId::VecAppend || op == BuiltinId::VecWrite;
+                    const bool input = storage_action(op) == StorageAction::StoreElement;
+                    const bool resize = op == BuiltinId::StorageReallocate;
                     const auto arg = [&](std::size_t i) { return function.values.at(arguments.at(i).value).type; };
-                    if (arguments.size() < 1u + indexed + input || !tir.types.is_vec(arg(0)))
+                    if (arguments.size() < 1u + indexed + input + resize || !tir.types.is_vec(arg(0)))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec operation", value.span);
-                    const auto end = arguments.size() - input;
-                    auto element = tir.types.get(arg(0)).parameters.front();
+                    const auto end = arguments.size() - input - resize;
+                    auto owner = arg(0);
+                    auto element = tir.types.get(owner).parameters.front();
                     for (std::size_t i = 1; i < end; ++i) {
                         if (!tir.types.is_integer(arg(i)))
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec index", value.span);
                         if (indexed && i + 1 == end) break;
                         if (!tir.types.is_vec(element))
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec path", value.span);
-                        element = tir.types.get(element).parameters.front();
+                        owner = element;
+                        element = tir.types.get(owner).parameters.front();
                     }
-                    const auto result = input ? tir.types.void_type() : op == BuiltinId::VecLength ? tir.types.i64() : element;
+                    const bool storage = tir.types.is_element_storage(owner);
+                    if ((op == BuiltinId::VecAppend && storage)
+                        || ((resize || op == BuiltinId::StorageInitialize || op == BuiltinId::StorageCapacity
+                             || op == BuiltinId::StorageRelease) && !storage)
+                        || (resize && arg(end) != tir.types.i64()))
+                        throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR storage contract", value.span);
+                    const auto result = input || resize || op == BuiltinId::StorageRelease ? tir.types.void_type()
+                        : op == BuiltinId::VecLength || op == BuiltinId::StorageCapacity ? tir.types.i64() : element;
                     // A folded Vec[str] initializer appends static UTF-8 bytes.
                     // Only a literal may use the non-owning representation.
                     const bool literal = op == BuiltinId::VecAppend && element == tir.types.string()
@@ -380,7 +474,9 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                 default: break;
                 }
                 if (writes_storage(call->builtin)) writes.at(0) = true;
+                prefixes.observe(function, tir.types, values, id, *call);
             } else if (const auto* call = std::get_if<TirCall>(&value.kind)) {
+                prefixes.fresh.clear();
                 arguments = call->arguments;
                 const auto& callee = tir.functions.at(call->function.value);
                 writes.resize(arguments.size());

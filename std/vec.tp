@@ -1,0 +1,44 @@
+from alloc import Storage
+
+struct Vec[T]:
+    items: Storage[T]
+
+    def length(self) -> i64:
+        return len(self.items)
+
+    def capacity(self) -> i64:
+        return self.items.capacity()
+
+    def reserve(self, minimum: i64) -> None:
+        if minimum > self.items.capacity():
+            self.items.reallocate(minimum)
+
+    def append(self, value: T) -> None:
+        capacity: auto = self.items.capacity()
+        if len(self.items) == capacity:
+            if capacity == 0:
+                self.items.reallocate(4)
+            else:
+                self.items.reallocate(capacity * 2)
+        self.items.initialize(value)
+
+    def pop(self) -> T:
+        return self.items.take()
+
+    def get(self, index: i64) -> T:
+        return self.items[index]
+
+    def set(self, index: i64, value: T) -> None:
+        self.items[index] = value
+
+    def view(self) -> Slice[T]:
+        return self.items[:]
+
+    def shrink_to_fit(self) -> None:
+        self.items.reallocate(len(self.items))
+
+    def release(self) -> None:
+        self.items.release()
+
+def vector[T]() -> Vec[T]:
+    return Vec(Storage[T]())

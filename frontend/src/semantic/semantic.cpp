@@ -90,9 +90,10 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
       throw DiagnosticError(DiagnosticKind::Semantic, "Box requires a plain data element or supported owned storage", type.span);
     return model_.types.box_type(element);
   }
-  if (type.name == "Vec") {
+  if (type.name == "Vec" || type.name == alloc::storage.symbol) {
     if (type.arguments.size() != 1)
-      throw DiagnosticError(DiagnosticKind::Semantic, "Vec requires exactly one element type", type.span);
+      throw DiagnosticError(DiagnosticKind::Semantic, type.name == "Vec" ? "Vec requires exactly one element type"
+          : "Storage requires exactly one element type", type.span);
     const auto element = resolve_type(type.arguments.front());
     if (element != model_.types.string() && !model_.types.is_owned_storage(element)) {
       const auto kind = model_.types.get(element).kind;
@@ -104,7 +105,7 @@ TypeId Semantic::resolve_type(const AstNamedType &type) {
     }
     if (model_.types.owns_children(element))
       throw DiagnosticError(DiagnosticKind::Semantic, "Vec cannot copy a Box with managed children", type.span);
-    return model_.types.vec_type(element);
+    return model_.types.vec_type(element, type.name == alloc::storage.symbol);
   }
   if (type.name == "Array") {
     if (type.arguments.size() != 1 || !type.array_length)
@@ -268,12 +269,14 @@ std::optional<std::pair<BuiltinId, TypeId>> Semantic::pointer_constructor(AstExp
 std::optional<TypeId> Semantic::storage_constructor(AstExprId callee) {
   if (const auto* name = std::get_if<AstNameExpr>(&ast_.expr(callee).kind); name && sync::is_lock(name->name))
     throw DiagnosticError(DiagnosticKind::Semantic, "lock requires exactly one element type", ast_.expr(callee).span);
+  if (const auto* name = std::get_if<AstNameExpr>(&ast_.expr(callee).kind); name && name->name == alloc::storage.symbol)
+    throw DiagnosticError(DiagnosticKind::Semantic, "Storage requires exactly one element type", ast_.expr(callee).span);
   if (const auto* name = std::get_if<AstNameExpr>(&ast_.expr(callee).kind); name && name->name == alloc::box.symbol)
     throw DiagnosticError(DiagnosticKind::Semantic, "Box requires exactly one element type", ast_.expr(callee).span);
   const auto* applied = std::get_if<AstTypeApplyExpr>(&ast_.expr(callee).kind);
   if (!applied) return {};
   const auto* name = std::get_if<AstNameExpr>(&ast_.expr(applied->object).kind);
-  if (!name || (name->name != "Vec" && name->name != alloc::box.symbol && !sync::is_lock(name->name) && !collections::is_collection(name->name)) || locals_.contains(name->name)) return {};
+  if (!name || (name->name != "Vec" && name->name != alloc::storage.symbol && name->name != alloc::box.symbol && !sync::is_lock(name->name) && !collections::is_collection(name->name)) || locals_.contains(name->name)) return {};
   return resolve_type({name->name, ast_.expr(callee).span, applied->arguments});
 }
 
@@ -354,6 +357,11 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
         return {};
       }
       if (owner && model_.types.is_vec(*owner)) {
+        if (model_.types.is_element_storage(*owner)) {
+          if (member->name == "capacity") return model_.types.i64();
+          if (member->name == "take") return model_.types.get(*owner).parameters.front();
+          return model_.types.void_type();
+        }
         if (member->name == "append") return model_.types.void_type();
         if (member->name == "pop") return model_.types.get(*owner).parameters.front();
       }
@@ -726,7 +734,14 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     if (const auto storage = storage_constructor(call.callee)) {
       std::vector<TypeId> parameters;
       auto builtin = model_.types.is_collection(*storage) ? BuiltinId::CollectionCreate : BuiltinId::VecCreate;
-      if (model_.types.is_box(*storage) || model_.types.is_lock(*storage)) {
+      if (model_.types.is_element_storage(*storage)) {
+        if (call.arguments.size() > 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
+          throw DiagnosticError(DiagnosticKind::Semantic, "Storage[T]() takes an optional positional capacity", expr.span);
+        if (!call.arguments.empty()) {
+          parameters.push_back(model_.types.i64());
+          expression(call.arguments.front(), parameters.front());
+        }
+      } else if (model_.types.is_box(*storage) || model_.types.is_lock(*storage)) {
         const bool box = model_.types.is_box(*storage);
         if (call.arguments.size() != 1 || (!call.argument_names.empty() && !call.argument_names.front().empty()))
           throw DiagnosticError(DiagnosticKind::Semantic, box ? "Box[T](value) requires one positional argument"
@@ -779,6 +794,23 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
             builtin = BuiltinId::MapGet;
             type = model_.types.optional_type(shape.parameters.back());
           } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown collection method: " + member->name, expr.span);
+        } else if (model_.types.is_element_storage(*owner)) {
+          const auto element = model_.types.get(*owner).parameters.front();
+          type = model_.types.void_type();
+          if (member->name == "capacity") {
+            builtin = BuiltinId::StorageCapacity;
+            type = model_.types.i64();
+          } else if (member->name == "reallocate") {
+            builtin = BuiltinId::StorageReallocate;
+            parameters.push_back(model_.types.i64());
+          } else if (member->name == "initialize") {
+            builtin = BuiltinId::StorageInitialize;
+            parameters.push_back(element);
+          } else if (member->name == "take") {
+            builtin = BuiltinId::VecPop;
+            type = element;
+          } else if (member->name == "release") builtin = BuiltinId::StorageRelease;
+          else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Storage method: " + member->name, expr.span);
         } else if (vec) {
           const auto element = model_.types.get(*owner).parameters.front();
           if (member->name == "append") {
@@ -796,7 +828,7 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
         } else if (member->name == "length") {
           builtin = BuiltinId::BufferLength; type = model_.types.i64();
         } else throw DiagnosticError(DiagnosticKind::Semantic, "unknown Buffer method: " + member->name, expr.span);
-        const std::string storage = model_.types.is_collection(*owner) ? "collection" : vec ? "Vec" : "Buffer";
+        const std::string storage = model_.types.is_collection(*owner) ? "collection" : model_.types.is_element_storage(*owner) ? "Storage" : vec ? "Vec" : "Buffer";
         if (call.arguments.size() + 1 != parameters.size())
           throw DiagnosticError(DiagnosticKind::Semantic, "incorrect " + storage + " method argument count", expr.span);
         for (const auto& name : call.argument_names)

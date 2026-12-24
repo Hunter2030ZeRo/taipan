@@ -631,7 +631,8 @@ int main() {
         bad_arrays = array_plan;
         bad_arrays.functions[0].array_identity.values[index] = {*merge->begin()};
         require(!verify_array_identities(array_tir, bad_arrays), "incomplete reaching origin set accepted");
-        const auto managed_front = analyze_source(R"(struct Box:
+        const auto managed_front = analyze_source(R"(from alloc import Storage
+struct Box:
     data: Buffer
     def replace(self) -> Buffer:
         self.data = Buffer(2)
@@ -646,6 +647,13 @@ def window(box: Box) -> Slice[u8]:
     return box.data[:]
 def relay_window(box: Box) -> Slice[u8]:
     return window(box)[1:]
+struct Slots:
+    items: Storage[i32]
+def resize(slots: Slots) -> None:
+    slots.items.reallocate(4)
+def fill(slots: Slots) -> None:
+    resize(slots)
+    slots.items.initialize(7)
 def read_window() -> u8:
     data: auto = relay_window(Box(Buffer(2)))
     return data[0]
@@ -696,6 +704,15 @@ def loop(box: Box, n: i64) -> Buffer:
         changed_certificate->summary.writes[0].clear();
         incomplete_managed.functions[touch].managed_identity = changed_certificate;
         require(!verify_managed_identities(managed_tir, incomplete_managed), "missing field write summary accepted");
+        const auto fill = find_function("fill");
+        incomplete_managed = managed_plan;
+        changed_certificate = std::make_shared<managed::Certificate>(*managed_plan.functions[fill].managed_identity);
+        auto& changes = changed_certificate->summary.storage_changes;
+        require(changes.contains({{0, {0}}, managed::StorageEffect::Reallocate})
+            && changes.contains({{0, {0}}, managed::StorageEffect::Initialize}), "missing composed storage effects");
+        changes.erase({{0, {0}}, managed::StorageEffect::Reallocate});
+        incomplete_managed.functions[fill].managed_identity = changed_certificate;
+        require(!verify_managed_identities(managed_tir, incomplete_managed), "missing reallocation effect accepted");
         const auto relay = find_function("relay_window");
         const auto read_window = find_function("read_window");
         require(managed_plan.functions[relay].managed_identity->summary.outputs.at({false, {}})

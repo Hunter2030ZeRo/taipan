@@ -1,5 +1,7 @@
 """Vec growth, aliases, iteration, managed elements and task/capture lifetimes."""
 from pathlib import Path
+import json
+import re
 import os
 import subprocess
 import sys
@@ -124,3 +126,85 @@ def main() -> None:
         run(compiler, invalid, "--emit-object", "-o", Path(d) / "bad.o")
         run(clang, Path(d) / "bad.o", runtime, "-pthread", "-licuuc", "-licudata", "-lm", "-o", binary)
         run(binary, error=message)
+
+    # The growth policy lives in std/vec.tp. Its compiled body must not use
+    # the built-in vector's implicit growth operation.
+    run(compiler, root / "std/vec.tp", "--check")
+    example = root / "examples/storage-vector.tp"
+    run(compiler, example, "--emit-llvm", "-o", ir)
+    llvm = ir.read_text()
+    assert "__taipan_storage_prepare" in llvm and "__taipan_storage_commit" in llvm
+    assert "__taipan_vec_prepare_append" not in llvm and "__taipan_vec_append" not in llvm
+    run(clang, "-O3", ir, runtime, "-pthread", "-licuuc", "-licudata", "-lm", "-o", binary)
+    assert run(binary) == "16\n9\n42\n78\n0\n"
+
+    source = root / "tests/native-storage.tp"
+    report = json.loads(run(compiler, source, "--explain-memory=json"))
+    contracts = {f["name"]: f["memory_contract"] for f in report["functions"]}
+    assert contracts["grow"]["storage_changes"] == [{"parameter": 0, "fields": [0], "effect": "reallocate"}]
+    assert contracts["reset"]["storage_changes"] == [{"parameter": 0, "fields": [1], "effect": "release"}]
+    append = next(c for name, c in contracts.items() if name.endswith("Vec[str].append"))
+    assert {x["effect"] for x in append["storage_changes"]} == {"initialize", "reallocate"}
+    if embedded:
+        for _ in range(2):
+            run(compiler, source, "--incremental", "-o", binary)
+            assert sorted(run(binary).splitlines()) == ["1", "2", "3", "7"]
+    run(compiler, source, "--emit-llvm", "-o", ir)
+    ir.write_text(re.sub(r"(?m)^(define .*) \{$", r"\1 sanitize_address {", ir.read_text()))
+    run(clang, "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", ir,
+        *sorted((root / "runtime/src").glob("*.c")), "-I" + str(root / "frontend/include"),
+        "-I" + str(root / "runtime/include"), "-pthread", "-licuuc", "-licudata", "-lm", "-o", binary)
+    assert sorted(run(binary).splitlines()) == ["1", "2", "3", "7"]
+
+    slots = """from alloc import Storage
+from std.concurrent import Task, Executor
+
+def resize(v: Storage[i32]) -> None:
+    v.reallocate(4)
+
+def read(v: Storage[i32]) -> i32:
+    return v[0]
+
+def main() -> None:
+    v: auto = Storage[i32](1)
+    """
+    for code, diagnostic in (
+        ("v.append(2)", "unknown Storage method"),
+        ("v.reallocate(-1)", "negative"),
+        ("v.initialize(2)\n    v.initialize(3)", "no uninitialized"),
+        ("v.take()", "empty Storage"),
+        ("print(v[0])", "initialized prefix"),
+        ("v[0] = 3", "initialized prefix"),
+        ("v.initialize(1)\n    v.take()\n    print(v[0])", "initialized prefix"),
+        ("v.initialize(1)\n    v.release()\n    print(v[0])", "initialized prefix"),
+        ("v.initialize(1)\n    v.reallocate(0)", "below initialized length"),
+        ("v.initialize(1)\n    data: auto = v[:]\n    resize(v)\n    print(data[0])", "live aggregate"),
+        ("v.initialize(1)\n    data: auto = v[:]\n    v.release()\n    print(data[0])", "live aggregate"),
+        ("v.initialize(1)\n    e: auto = Executor(mode=\"thread\")\n    job: auto = Task(read, v, executor=e)\n    v.release()\n    job.join()", "live Task"),
+    ):
+        invalid.write_text(slots + code + "\n")
+        run(compiler, invalid, "--check", error=diagnostic)
+
+    no_alloc = """from alloc import Storage
+@no_alloc
+def fill(s: Storage[i32]) -> None:
+    s.initialize(5)
+"""
+    invalid.write_text(no_alloc)
+    run(compiler, invalid, "--check")
+    invalid.write_text(no_alloc.replace("initialize", "reallocate"))
+    run(compiler, invalid, "--check", error="@no_alloc")
+
+    # Runtime checks are required even if a caller does not know the length.
+    for code, diagnostic in (
+        ("v.initialize(1)\n    v.initialize(2)", "no uninitialized"),
+        ("v.initialize(1)\n    v.reallocate(0)", "below initialized length"),
+        ("v.reallocate(9223372036854775807)", "capacity overflow"),
+        ("v.take()", "empty Storage"),
+        ("print(v[0])", "initialized prefix"),
+    ):
+        invalid.write_text("from alloc import Storage\n\ndef use(v: Storage[i32]) -> None:\n    " + code
+                           + "\n\ndef main() -> None:\n    use(Storage[i32](1))\n")
+        run(compiler, invalid, "--emit-llvm", "-o", ir)
+        run(clang, "-O3", ir, runtime, "-pthread", "-licuuc", "-licudata", "-lm", "-o", binary)
+        run(binary, error=diagnostic)

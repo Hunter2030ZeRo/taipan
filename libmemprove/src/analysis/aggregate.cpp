@@ -57,7 +57,8 @@ bool included(const Live& a, const Live& b) {
     return included(a.places, b.places) && included(a.values, b.values);
 }
 bool included(const Summary& a, const Summary& b) {
-    return included(a.outputs, b.outputs) && included(a.lock_borrows, b.lock_borrows)
+    return included(a.storage_changes, b.storage_changes)
+        && included(a.outputs, b.outputs) && included(a.lock_borrows, b.lock_borrows)
         && included(a.lock_conflicts, b.lock_conflicts)
         && included(a.accesses, b.accesses) && included(a.writes, b.writes);
 }
@@ -947,6 +948,13 @@ bool add_writes(Shapes& shapes, Summary& summary, const TirFunction& function, c
             for (const auto& r : at(flow.values[reader.value], field)) if (r.input)
                 changed |= summary.lock_conflicts.insert(LockConflict{{w.index, w.path}, {r.index, r.path}}).second;
     };
+    // Compose capacity/initialized-prefix effects through field projections,
+    // aliases and wrapper calls, independently of the callee's local names.
+    auto change = [&](ValueId target, const Path& path, StorageEffect effect) {
+        for (const auto& root : at(flow.values[target.value], path))
+            if (root.input && shapes.types.is_vec(root.kind))
+                changed |= summary.storage_changes.insert({{root.index, root.path}, effect}).second;
+    };
     // Indexed loans have a fresh descriptor in this frame. Follow the
     // backing vector to its actual parameter so callers cannot supply the
     // same owner through a second parameter during an exclusive capture.
@@ -966,6 +974,21 @@ bool add_writes(Shapes& shapes, Summary& summary, const TirFunction& function, c
             else if (const auto* id = std::get_if<ValueId>(&instruction)) {
                 const auto& op = function.values[id->value];
                 for (const auto& [value, path] : writes(function, op, summaries)) write(write, value, path);
+                if (const auto* call = std::get_if<TirCall>(&op.kind)) {
+                    for (const auto& [input, effect] : summaries.at(call->function.value).storage_changes)
+                        change(call->arguments.at(input.place), input.path, effect);
+                } else if (const auto* builtin = std::get_if<TirBuiltinCall>(&op.kind)) {
+                    auto apply = [&](StorageEffect effect) { change(builtin->arguments.at(0), {}, effect); };
+                    switch (builtin->builtin) {
+                    case BuiltinId::StorageReallocate: apply(StorageEffect::Reallocate); break;
+                    case BuiltinId::StorageRelease: apply(StorageEffect::Release); break;
+                    case BuiltinId::VecAppend: apply(StorageEffect::Reallocate); [[fallthrough]];
+                    case BuiltinId::StorageInitialize: apply(StorageEffect::Initialize); break;
+                    case BuiltinId::VecWrite: apply(StorageEffect::Replace); break;
+                    case BuiltinId::VecPop: apply(StorageEffect::Take); break;
+                    default: break;
+                    }
+                }
                 call_conflicts(op, summaries, separate);
                 // Compose effects with the reaching origins at this site, not
                 // the bindings at return (either argument can be rebound).
@@ -1044,6 +1067,11 @@ void validate_summary(const TirFunction& function, const Summary& summary, Shape
         const auto& leaves = shapes.get(function.parameters[i]);
         for (const auto& path : summary.accesses[i]) check(leaves.contains(path));
         for (const auto& path : summary.writes[i]) check(leaves.contains(path));
+    }
+    for (const auto& [input, effect] : summary.storage_changes) {
+        check(input.place < function.parameters.size() && summary.writes[input.place].contains(input.path));
+        check(shapes.types.is_vec(shapes.get(function.parameters[input.place]).at(input.path))
+            && effect >= StorageEffect::Reallocate && effect <= StorageEffect::Release);
     }
     for (const auto& [writer, reader] : summary.lock_conflicts) {
         for (const auto& location : {writer, reader}) {

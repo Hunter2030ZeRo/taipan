@@ -44,12 +44,11 @@ ModuleResolver file_module_resolver(std::string source_path, std::vector<std::st
     return [roots = std::move(roots), trace](const ModuleRequest& request) -> ModuleSource {
         auto relative = request.module;
         std::replace(relative.begin(), relative.end(), '.', fs::path::preferred_separator);
-        for (const auto& root : roots) {
-            const auto path = root / (relative + ".tp");
+        auto lookup = [&](const fs::path& path) -> std::optional<ModuleSource> {
             std::error_code error;
             if (!fs::is_regular_file(path, error)) {
                 if (trace) trace->push_back({request.importer, path.string(), {}});
-                continue;
+                return {};
             }
             const auto resolved = fs::canonical(path, error);
             if (error) throw DiagnosticError(DiagnosticKind::Semantic, "cannot resolve module '" + request.module + "': " + error.message(), request.span);
@@ -57,8 +56,15 @@ ModuleResolver file_module_resolver(std::string source_path, std::vector<std::st
             if (trace) trace->push_back({request.importer, path.string(), identity});
             std::ifstream input(identity, std::ios::binary);
             if (!input) throw DiagnosticError(DiagnosticKind::Semantic, "cannot read module: " + identity, request.span);
-            return {identity, std::string(std::istreambuf_iterator<char>(input), {})};
-        }
+            return ModuleSource{identity, std::string(std::istreambuf_iterator<char>(input), {})};
+        };
+        for (const auto& root : roots)
+            if (auto source = lookup(root / (relative + ".tp"))) return std::move(*source);
+#ifdef TAIPAN_STD_SOURCE_DIR
+        if (request.module.starts_with("std."))
+            if (auto source = lookup(fs::path(TAIPAN_STD_SOURCE_DIR) / (relative.substr(4) + ".tp")))
+                return std::move(*source);
+#endif
         throw DiagnosticError(DiagnosticKind::Semantic, "cannot find module '" + request.module + "' (expected " + relative + ".tp on the module search path)", request.span);
     };
 }
@@ -172,8 +178,9 @@ std::vector<std::string> components(std::string_view name) {
 std::string qualified(const Unit& unit, std::string_view name) {
     if (!unit.prefix.empty()) return unit.prefix + "." + std::string(name);
     // A declaration in the entry module can shadow the prelude locally, but
-    // must not change what Result means inside an imported module.
-    if (name == "Result" && !unit.ast.module_imports.empty()) return "__taipan_module_0.Result";
+    // must not change what Result or Vec means inside an imported module.
+    if ((name == "Result" || name == "Vec") && !unit.ast.module_imports.empty())
+        return "__taipan_module_0." + std::string(name);
     return std::string(name);
 }
 
@@ -333,7 +340,8 @@ struct Composer {
             space->members.try_emplace(names.back(), Binding{qualified(unit, name), {}, std::move(constant), comptime});
         };
         auto nominal = [&](const auto& value) {
-            if (find_builtin(value.name) == BuiltinId::IntegerConvert || value.name == "Array" || value.name == "Slice" || value.name == "Vec"
+            if (find_builtin(value.name) == BuiltinId::IntegerConvert || value.name == "Array" || value.name == "Slice"
+                || (value.name == "Vec" && qualified(unit, value.name) == "Vec")
                 || value.name == "bool" || value.name == "char" || value.name == "str" || value.name == "Buffer" || value.name == "Optional" || value.name == "None" || value.name == "Self" || value.name == "f32" || value.name == "f64")
                 throw DiagnosticError(DiagnosticKind::Semantic, "reserved type name: " + value.name, value.span);
             declaration(value.name, value.span);

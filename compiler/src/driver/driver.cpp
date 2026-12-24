@@ -258,7 +258,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
         const auto& boxes = identity->boxes;
         if (op->builtin == BuiltinId::VecRead && boxes.pins.contains(op->arguments.front().value))
           report << "  Vec value " << site << " borrows native resources from value " << op->arguments.front().value << '\n';
-        else if ((op->builtin == BuiltinId::VecAppend || op->builtin == BuiltinId::VecWrite) && boxes.moves.contains(site))
+        else if (storage_action(op->builtin) == StorageAction::StoreElement && boxes.moves.contains(site))
           report << "  Vec store " << site << " takes ownership of native resources\n";
         else if (boxes.moves.contains(site))
           report << "  Box value " << site << (op->builtin == BuiltinId::BoxCreate

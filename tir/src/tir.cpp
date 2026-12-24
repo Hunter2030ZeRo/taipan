@@ -539,8 +539,12 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
         WriteBack write_back;
         if (callee.receiver_call) {
           const auto object = std::get<AstMemberExpr>(ast.expr(value->callee).kind).object;
-          if (callee.builtin == BuiltinId::VecAppend || callee.builtin == BuiltinId::VecPop)
+          if (callee.builtin == BuiltinId::VecAppend || callee.builtin == BuiltinId::VecPop
+              || callee.builtin == BuiltinId::StorageInitialize || callee.builtin == BuiltinId::StorageReallocate
+              || callee.builtin == BuiltinId::StorageRelease)
             arguments = vector_path(object, &write_back);
+          else if (callee.builtin == BuiltinId::StorageCapacity)
+            arguments = vector_path(object);
           else if (callee.builtin == BuiltinId::BufferWrite)
             arguments.push_back(update_target(object, write_back));
           else arguments.push_back(expression(object));

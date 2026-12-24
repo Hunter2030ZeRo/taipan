@@ -48,6 +48,7 @@ enum class TypeKind {
   Void,
   HashMap,
   Set,
+  Storage,
 
   // 이후 추가
   // Generic,
@@ -212,7 +213,10 @@ public:
     for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
     return add(value);
   }
-  bool is_vec(TypeId id) const { return get(id).kind == TypeKind::Vec; }
+  // Both sequences have a stable owning handle and an initialized prefix.
+  // Only Vec may grow implicitly. Storage exposes exact capacity changes.
+  bool is_element_storage(TypeId id) const { return get(id).kind == TypeKind::Storage; }
+  bool is_vec(TypeId id) const { return get(id).kind == TypeKind::Vec || is_element_storage(id); }
   bool is_box(TypeId id) const { return get(id).kind == TypeKind::Box; }
   bool is_lock(TypeId id) const { return get(id).kind == TypeKind::Mutex || get(id).kind == TypeKind::RwLock; }
   // These owners keep their data outside the descriptor passed by value.
@@ -320,8 +324,9 @@ public:
     for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
     return add(value);
   }
-  TypeId vec_type(TypeId element) {
-    const Type value{TypeKind::Vec, {element}, {}, "Vec[" + std::string(name(element)) + "]"};
+  TypeId vec_type(TypeId element, bool storage = false) {
+    const Type value{storage ? TypeKind::Storage : TypeKind::Vec, {element}, {},
+                     (storage ? "Storage[" : "Vec[") + std::string(name(element)) + "]"};
     for (std::size_t i = 0; i < types_.size(); ++i) if (types_[i] == value) return TypeId{static_cast<std::uint32_t>(i)};
     return add(value);
   }
@@ -421,6 +426,7 @@ public:
     case TypeKind::Slice:
     case TypeKind::HashMap:
     case TypeKind::Set:
+    case TypeKind::Storage:
     case TypeKind::Vec:
     case TypeKind::Box:
     case TypeKind::Mutex:

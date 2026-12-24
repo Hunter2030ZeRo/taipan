@@ -24,7 +24,7 @@ void Semantic::enum_layout(TypeId type, std::map<TypeId, unsigned>& state,
             throw DiagnosticError(DiagnosticKind::Semantic, "lock requires plain data, Buffer, Vec or Box", span);
         return;
     }
-    if (kind == TypeKind::Vec) {
+    if (model_.types.is_vec(type)) {
         const auto element = model_.types.get(type).parameters.front();
         enum_layout(element, state, layout_struct, span);
         if (!model_.types.is_vector_element(element))

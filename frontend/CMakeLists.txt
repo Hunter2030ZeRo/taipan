@@ -40,6 +40,9 @@ add_library(taipan_frontend
     src/semantic/buffer.cpp
     src/semantic/lint.cpp
 )
+# Source modules participate in the normal resolver and dependency trace.
+set_property(SOURCE src/modules.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    TAIPAN_STD_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../std")
 add_library(taipan::frontend ALIAS taipan_frontend)
 target_compile_features(taipan_frontend PUBLIC cxx_std_23)
 if(TARGET ICU::uc)

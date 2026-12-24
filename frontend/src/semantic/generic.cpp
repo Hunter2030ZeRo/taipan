@@ -515,7 +515,7 @@ void GenericContext::validate_contracts() const {
                 const auto owner = expression(index->object);
                 (void)expression(index->index);
                 if (parameters.contains(owner)) fail("generic indexing requires a declared proto operation", value.span);
-                if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice" || symbolic_types.at(owner).name == "Vec")) return token(symbolic_types.at(owner).arguments.front());
+                if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice" || symbolic_types.at(owner).name == "Vec" || symbolic_types.at(owner).name == alloc::storage.symbol)) return token(symbolic_types.at(owner).arguments.front());
             } else if (const auto* array = std::get_if<AstArrayExpr>(&value.kind)) {
                 for (const auto element : array->elements) (void)expression(element);
             } else if (const auto* slice = std::get_if<AstSliceExpr>(&value.kind)) {
@@ -523,7 +523,7 @@ void GenericContext::validate_contracts() const {
                 for (const auto item : {slice->start, slice->stop, slice->step}) if (item) (void)expression(*item);
                 if (parameters.contains(owner)) fail("generic slicing requires a declared proto operation", value.span);
                 if (owner == "Buffer") return token({"Slice", value.span, {{"u8", value.span}}});
-                if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice" || symbolic_types.at(owner).name == "Vec"))
+                if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice" || symbolic_types.at(owner).name == "Vec" || symbolic_types.at(owner).name == alloc::storage.symbol))
                     return token({"Slice", value.span, {symbolic_types.at(owner).arguments.front()}});
             } else std::visit([&](const auto& node) {
                 if constexpr (requires { node.operand; }) {
@@ -576,7 +576,7 @@ void GenericContext::validate_contracts() const {
                     check_shadow(node.name, "loop binding", source_.stmt(id).span);
                     const auto iterable = expression(node.iterable);
                     const auto before = locals;
-                    if (!locals.contains(node.name)) locals[node.name] = symbolic_types.contains(iterable) && (symbolic_types.at(iterable).name == "Array" || symbolic_types.at(iterable).name == "Slice" || symbolic_types.at(iterable).name == "Vec")
+                    if (!locals.contains(node.name)) locals[node.name] = symbolic_types.contains(iterable) && (symbolic_types.at(iterable).name == "Array" || symbolic_types.at(iterable).name == "Slice" || symbolic_types.at(iterable).name == "Vec" || symbolic_types.at(iterable).name == alloc::storage.symbol)
                         ? token(symbolic_types.at(iterable).arguments.front()) : token({"i64", source_.stmt(id).span});
                     body(node.body);
                     locals = before;
