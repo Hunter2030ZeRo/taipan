@@ -456,7 +456,7 @@ Tir lower_tir(const Ast &ast, const SemanticModel &semantics, const TirReplay& r
           const auto stop = value->stop ? std::optional{expression(*value->stop)} : std::nullopt;
           const auto step = value->step ? std::optional{expression(*value->step)} : std::nullopt;
           const auto source_type = function.values.at(object.value).type;
-          if (tir.types.is_vec(source_type) || tir.types.is_buffer_array(source_type)) {
+          if (tir.types.is_view_storage(source_type) || tir.types.is_buffer_array(source_type)) {
             // A view can survive rebinding or a temporary owner's cleanup.
             // Retain the handle only after evaluating all bounds: in a loop a
             // bound can still read the previous view backed by this slot.

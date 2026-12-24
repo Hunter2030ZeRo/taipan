@@ -215,6 +215,16 @@ public:
   bool is_vec(TypeId id) const { return get(id).kind == TypeKind::Vec; }
   bool is_box(TypeId id) const { return get(id).kind == TypeKind::Box; }
   bool is_lock(TypeId id) const { return get(id).kind == TypeKind::Mutex || get(id).kind == TypeKind::RwLock; }
+  // These owners keep their data outside the descriptor passed by value.
+  // Inline arrays instead need a frame-local snapshot when sliced.
+  bool is_view_storage(TypeId id) const { return id == buffer_ || is_vec(id); }
+  std::optional<TypeId> slice_element(TypeId id) const {
+    if (id == buffer_) return u8();
+    const auto& shape = get(id);
+    if (is_vec(id) || shape.kind == TypeKind::Array || shape.kind == TypeKind::Slice)
+      return shape.parameters.front();
+    return {};
+  }
   bool is_owned_storage(TypeId id) const { return id == buffer_ || is_vec(id) || is_box(id); }
   bool is_storage(TypeId id) const { return is_owned_storage(id) || is_lock(id) || is_collection(id); }
   bool owns_children(TypeId id) const {

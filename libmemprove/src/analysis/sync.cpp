@@ -80,7 +80,7 @@ struct Borrows {
             // Rebinding may retire the place. A dedicated read must still
             // retain this particular backing allocation through unlock.
             const auto& root = f.values.at(view->object.value);
-            require(types.is_vec(root.type) && std::holds_alternative<TirRead>(root.kind), value.span);
+            require(types.is_view_storage(root.type) && std::holds_alternative<TirRead>(root.kind), value.span);
             slice_roots[view->object.value] = true;
         }
     }
@@ -106,11 +106,10 @@ struct Borrows {
 // The owner handle stays scoped. Aggregate analysis separately checks
 // native index loans, detached pop results and borrowed field paths.
 bool scoped_operation(BuiltinId op) {
+    const auto action = storage_action(op);
+    if (action != StorageAction::None && action != StorageAction::Create) return true;
     switch (op) {
-    case BuiltinId::BufferRead: case BuiltinId::BufferWrite: case BuiltinId::BufferLength:
-    case BuiltinId::VecRead: case BuiltinId::VecWrite: case BuiltinId::VecAppend:
-    case BuiltinId::VecPop: case BuiltinId::VecLength: case BuiltinId::StringJoin:
-    case BuiltinId::BoxGet: case BuiltinId::BoxSet: case BuiltinId::SyncUnlock:
+    case BuiltinId::StringJoin: case BuiltinId::SyncUnlock:
     case BuiltinId::Sum: case BuiltinId::All: case BuiltinId::Any: case BuiltinId::Min:
     case BuiltinId::Max: case BuiltinId::BoolConvert: return true;
     default: return is_statistic(op);
@@ -188,7 +187,7 @@ void check_function(const Tir& tir, const TirFunction& f, const std::vector<bool
                 } else if (const auto* slice = std::get_if<TirSlice>(&value.kind)) {
                     // The alias analysis follows sub-slices and helper returns
                     // and rejects any view still in use past this unlock.
-                    require(tir.types.is_vec(f.values.at(slice->object.value).type), value.span);
+                    require(tir.types.is_view_storage(f.values.at(slice->object.value).type), value.span);
                 } else {
                     if (!op || !scoped_operation(op->builtin)) escape(value.span);
                     mutates = writes_storage(op->builtin) && borrowed.values.at(op->arguments.front().value);

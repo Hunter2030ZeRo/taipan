@@ -1,0 +1,37 @@
+struct List[T]:
+    items: Vec[T]
+
+    def push(self, item: T) -> None:
+        self.items.append(item)
+
+    def view(self) -> Slice[T]:
+        return self.items[:]
+
+struct Packet:
+    data: Buffer
+    scratch: Buffer
+
+    def payload(self) -> Slice[u8]:
+        return self.data[1:]
+
+    def reset(self) -> None:
+        self.scratch.write(0, 0)
+
+def tail(packet: Packet) -> Slice[u8]:
+    return packet.payload()[1:]
+
+def main() -> None:
+    values: auto = List(Vec[i32]())
+    values.push(42)
+    saved: auto = values.view()
+    values = List(Vec[i32]())
+    print(saved[0])
+    packet: auto = Packet(Buffer(3), Buffer(1))
+    packet.data.write(2, 97)
+    data: auto = tail(packet)
+    packet.reset()
+    print(data[0])
+    packet.data.write(2, 98)
+    print(tail(packet)[0])
+    zeros: auto = tail(Packet(Buffer(3), Buffer(1)))
+    print(zeros[0])

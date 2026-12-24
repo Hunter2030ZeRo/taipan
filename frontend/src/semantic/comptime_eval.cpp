@@ -172,6 +172,7 @@ AstNamedType Evaluator::type_hint(const Frame& frame, AstExprId id) const {
     }
     if (const auto* slice = std::get_if<AstSliceExpr>(&expr.kind)) {
         const auto owner = type_hint(frame, slice->object);
+        if (owner.name == "Buffer") return AstNamedType{"Slice", expr.span, {named("u8")}};
         if (owner.name == "Vec" || owner.name == "Slice") return AstNamedType{"Slice", expr.span, owner.arguments};
         return named("str");
     }
@@ -431,8 +432,9 @@ Value Evaluator::evaluate(Frame& frame, const AstExpr& expr, const AstNamedType&
     }
     if (const auto* slice = std::get_if<AstSliceExpr>(&node)) {
         auto value = eval(frame, slice->object, {"auto", span}, Read::Projection);
-        if (value.type.name == "Vec" || value.type.name == "Slice") return vector_slice(frame, std::move(value), *slice, span);
-        if (value.type.name != "str") fail(span, "slicing requires str, Vec or Slice");
+        if (value.type.name == "Vec" || value.type.name == "Slice" || value.type.name == "Buffer")
+            return vector_slice(frame, std::move(value), *slice, span);
+        if (value.type.name != "str") fail(span, "slicing requires str, Buffer, Vec or Slice");
         return text_slice(frame, value, *slice, span);
     }
     if (const auto* read = std::get_if<AstMemberExpr>(&node)) {

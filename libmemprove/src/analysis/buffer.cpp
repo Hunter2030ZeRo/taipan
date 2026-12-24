@@ -140,7 +140,7 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     borrowed = state.readonly.at(read->place.value);
                 } else if (acquires_vector_result(tir.types, value)) origin.insert(id.value);
                 else if (const auto* call = std::get_if<TirBuiltinCall>(&value.kind); call
-                    && (call->builtin == BuiltinId::CollectionCreate || call->builtin == BuiltinId::BufferCreate || call->builtin == BuiltinId::BoxCreate || call->builtin == BuiltinId::BoxGet
+                    && (storage_action(call->builtin) == StorageAction::Create || call->builtin == BuiltinId::BoxGet
                         || call->builtin == BuiltinId::SyncCreate || call->builtin == BuiltinId::SyncReplace
                         || call->builtin == BuiltinId::SyncWrite
                         || call->builtin == BuiltinId::SyncRead)) {
@@ -284,7 +284,6 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                     if (!tir.types.is_box_payload(element) || (create ? arg(0) != element :
                         write ? (arg(1) != element || value.type != tir.types.void_type()) : value.type != element))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Box element", value.span);
-                    writes[0] = write;
                     break;
                 }
                 case BuiltinId::CollectionCreate:
@@ -313,7 +312,6 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                         op == BuiltinId::MapWrite || op == BuiltinId::SetAdd ? tir.types.void_type() :
                         arity == 1 ? tir.types.i64() : tir.types.boolean());
                     if (!valid) throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR collection operands", value.span);
-                    writes[0] = writes_storage(op);
                     break;
                 }
                 case BuiltinId::VecCreate:
@@ -349,7 +347,6 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                         && std::holds_alternative<TirStringLiteral>(function.values.at(arguments[end].value).kind);
                     if (value.type != result || (input && arg(end) != element && !literal))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Vec element or index", value.span);
-                    writes[0] = writes_storage(op);
                     break;
                 }
                 case BuiltinId::BufferCreate: {
@@ -378,11 +375,11 @@ void analyze_buffers(const Tir& tir, const TirFunction& function, FunctionAnalys
                         || (count > 1 && function.values.at(arguments[1].value).type != tir.types.i64())
                         || (write && function.values.at(arguments[2].value).type != tir.types.u32()))
                         throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR Buffer access", value.span);
-                    writes[0] = write;
                     break;
                 }
                 default: break;
                 }
+                if (writes_storage(call->builtin)) writes.at(0) = true;
             } else if (const auto* call = std::get_if<TirCall>(&value.kind)) {
                 arguments = call->arguments;
                 const auto& callee = tir.functions.at(call->function.value);

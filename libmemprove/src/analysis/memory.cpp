@@ -307,10 +307,9 @@ Analysis analyze_memory(const Tir& tir, const AnalysisOptions& options) {
                             if (!tir.types.is_vec(container))
                                 throw DiagnosticError(DiagnosticKind::Internal, "expected a nested Vec", value.span);
                         }
-                        const auto& source = tir.types.get(container);
-                        if ((source.kind != TypeKind::Array && source.kind != TypeKind::Slice && source.kind != TypeKind::Vec)
-                            || tir.types.get(value.type).kind != TypeKind::Slice
-                            || source.parameters != tir.types.get(value.type).parameters)
+                        const auto element = tir.types.slice_element(container);
+                        if (!element || tir.types.get(value.type).kind != TypeKind::Slice
+                            || tir.types.get(value.type).parameters.front() != *element)
                             throw DiagnosticError(DiagnosticKind::Internal, "invalid TIR slice construction", value.span);
                         for (const auto part : {slice->start, slice->stop, slice->step})
                             if (part && use(*part, value.span).type != tir.types.i64())

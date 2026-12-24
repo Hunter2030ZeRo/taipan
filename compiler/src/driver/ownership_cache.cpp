@@ -56,7 +56,7 @@ std::string proof_key(const std::string& body, const OwnershipGroup& group,
     for (auto ref : group.references)
         if (!std::ranges::binary_search(group.members, ref.value))
             input(contracts.at(ref.value));
-    return incremental::digest("ownership-v4", input.bytes);
+    return incremental::digest("ownership-v5", input.bytes);
 }
 
 bool uses(const Tir& tir, const TirFunction& f, TypeKind kind) {

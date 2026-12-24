@@ -484,6 +484,23 @@ def main() -> None:
     rejected(slices.replace("def main()", "def bad() -> Slice[i32]:\n    ns: Array[i32, 1] = [1]\n    return slice_wrapper(ns[:])\n\ndef main()"),
              b"cannot return a Slice")
 
+    backing = """def window(a: Buffer, b: Buffer) -> Slice[u8]:
+    return a[0:]
+
+def main() -> None:
+    first: auto = Buffer(2)
+    second: auto = Buffer(2)
+    first.write(0, 7)
+    first.write(1, 8)
+    second.write(0, 9)
+    view: auto = window(first, second)
+    second.write(0, 10)
+    print(view[0])
+"""
+    ownership(backing, b"7\n", 0, 2)
+    ownership(backing.replace("a[0:]", "a[1:]"), b"8\n", 1, 1)
+    rejected(backing.replace("a[0:]", "b[:]"), b"live aggregate")
+
     locks = """from std.sync import Mutex, RwLock
 from std.time import sleep_ms
 

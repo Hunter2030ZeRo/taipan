@@ -105,10 +105,9 @@ inline bool acquires_vector_result(const TypeStore& types, const TirValue& value
   if (std::holds_alternative<TirSliceIndex>(value.kind)) return true;
   const auto* call = std::get_if<TirBuiltinCall>(&value.kind);
   if (!call) return false;
-  const auto op = call->builtin;
-  if (op == BuiltinId::VecRead || op == BuiltinId::VecPop) return true;
-  return types.is_vec(value.type) && (op == BuiltinId::VecCreate || op == BuiltinId::StringSplit
-      || op == BuiltinId::StringRSplit || op == BuiltinId::StringSplitLines);
+  const auto action = storage_action(call->builtin);
+  return action == StorageAction::LoadElement || action == StorageAction::TakeElement
+      || (types.is_vec(value.type) && action == StorageAction::Create);
 }
 struct TirPlace {
   SymbolId symbol;

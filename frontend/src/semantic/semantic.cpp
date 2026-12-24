@@ -319,10 +319,8 @@ std::optional<TypeId> Semantic::known_type(AstExprId id) {
   }
   if (const auto* slice = std::get_if<AstSliceExpr>(&expr.kind)) {
     const auto owner = known_type(slice->object);
-    if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice || model_.types.is_vec(*owner))) {
-      const auto element = model_.types.get(*owner).parameters.front();
-      return model_.types.slice_type(element);
-    }
+    if (owner) if (const auto element = model_.types.slice_element(*owner))
+      return model_.types.slice_type(*element);
     return model_.types.string();
   }
   if (const auto *name = std::get_if<AstNameExpr>(&expr.kind)) {
@@ -538,13 +536,12 @@ TypeId Semantic::expression(AstExprId id, std::optional<TypeId> expected) {
     const auto* slice = std::get_if<AstSliceExpr>(&expr.kind);
     if (slice) {
       const auto owner = known_type(slice->object);
-      if (owner && (model_.types.get(*owner).kind == TypeKind::Array || model_.types.get(*owner).kind == TypeKind::Slice || model_.types.is_vec(*owner))) {
+      if (owner && model_.types.slice_element(*owner)) {
         expression(slice->object, owner);
         for (const auto item : {slice->start, slice->stop, slice->step}) if (item) expression(*item, model_.types.i64());
         if (slice->step) if (const auto constant = constant_integer(*slice->step); constant && constant->bits == 0)
           throw DiagnosticError(DiagnosticKind::Semantic, "slice step must not be zero", ast_.expr(*slice->step).span);
-        const auto element = model_.types.get(*owner).parameters.front();
-        type = model_.types.slice_type(element);
+        type = model_.types.slice_type(*model_.types.slice_element(*owner));
         check_runtime_symbols(expr.span);
         model_.expressions.emplace(id, ExpressionInfo{type, {}, {}});
         if (expected) require_type(type, *expected, expr.span);

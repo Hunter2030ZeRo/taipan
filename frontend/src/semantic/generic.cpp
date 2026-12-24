@@ -522,7 +522,8 @@ void GenericContext::validate_contracts() const {
                 const auto owner = expression(slice->object);
                 for (const auto item : {slice->start, slice->stop, slice->step}) if (item) (void)expression(*item);
                 if (parameters.contains(owner)) fail("generic slicing requires a declared proto operation", value.span);
-                if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice"))
+                if (owner == "Buffer") return token({"Slice", value.span, {{"u8", value.span}}});
+                if (symbolic_types.contains(owner) && (symbolic_types.at(owner).name == "Array" || symbolic_types.at(owner).name == "Slice" || symbolic_types.at(owner).name == "Vec"))
                     return token({"Slice", value.span, {symbolic_types.at(owner).arguments.front()}});
             } else std::visit([&](const auto& node) {
                 if constexpr (requires { node.operand; }) {

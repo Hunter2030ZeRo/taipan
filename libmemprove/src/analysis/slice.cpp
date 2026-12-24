@@ -68,11 +68,11 @@ void analyze_slices(const Tir& tir, Analysis& analysis, OwnershipReplay replay) 
             for (const auto& [path, roots] : flow.values[id.value]) {
                 if (tir.types.get(managed::leaf_type(tir.types, value.type, path)).kind != TypeKind::Slice) continue;
                 for (const auto& root : roots) {
-                    // A forwarded input view has a caller-owned backing. A
-                    // local view of a Vec parameter still pins a local slot.
-                    if (!container_rules::escapes[root.input][tir.types.get(root.kind).kind == TypeKind::Slice])
+                    const bool forwarded = tir.types.get(root.kind).kind == TypeKind::Slice;
+                    const bool storage = tir.types.is_view_storage(root.kind) && !tir.types.restricted_vector(root.kind);
+                    if (!container_rules::returns_view[root.input][forwarded][storage])
                         throw DiagnosticError(DiagnosticKind::Semantic,
-                            "cannot return a Slice borrowing a function-local array value or Vec; return owned storage or borrow a Slice parameter", value.span);
+                            "cannot return a Slice borrowing a function-local array, local allocation or restricted storage", value.span);
                     if (!receiver) parameters.insert(root.index);
                 }
             }

@@ -9,6 +9,11 @@ def edit (live aliases : Bool) : Bool := !(live && aliases)
 
 def escapes (input slice : Bool) : Bool := input && slice
 
+-- An ordinary result can also borrow caller-owned out-of-line storage.
+-- Persisting views in caller-owned locks still uses the stricter escapes.
+def returnsView (input forwarded storage : Bool) : Bool :=
+  input && (forwarded || storage)
+
 def selected (known same : Bool) : Bool := !known || same
 
 theorem transfer_iff {borrowed live duplicate : Bool} :
@@ -85,6 +90,13 @@ theorem weak_update {old added next a b : Origins}
     (effect : covers next (join old added)) : covers next (join a b) := by
   intro x hx
   exact (effect x hx).elim (fun h => Or.inl (ha x h)) (fun h => Or.inr (hb x h))
+
+theorem returned_view_has_backing {actual summary : Origins} {input forwarded storage : Nat → Bool}
+    (hc : covers actual summary)
+    (ok : ∀ x, summary x → returnsView (input x) (forwarded x) (storage x) = true)
+    {x : Nat} (read : actual x) :
+    input x = true ∧ (forwarded x = true ∨ storage x = true) := by
+  simpa [returnsView] using ok x (hc x read)
 
 theorem return_backed_by_caller {rows summary : Origins} {input slice : Nat → Bool}
     (hc : covers rows summary) (ok : ∀ x, summary x → escapes (input x) (slice x) = true)
@@ -329,6 +341,8 @@ def header : String :=
     pair (transfer true) ++ "};\n" ++
   "inline constexpr bool access[2][2][2] = {" ++ pair (access false) ++ ", " ++
     pair (access true) ++ "};\n" ++
+  "inline constexpr bool returns_view[2][2][2] = {" ++ pair (returnsView false) ++ ", " ++
+    pair (returnsView true) ++ "};\n" ++
   table "track_view" trackView ++
   table "exclusive_lock" exclusiveLock ++ table "guard_exit" guardExit ++
   table "edit" edit ++ table "escapes" escapes ++ table "selected" selected ++ "}\n"
@@ -358,6 +372,7 @@ def header : String :=
 #print axioms borrowed_stays_owned
 #print axioms released_once
 #print axioms weak_update
+#print axioms returned_view_has_backing
 #print axioms return_backed_by_caller
 #print axioms array_update
 end Memprove.Containers

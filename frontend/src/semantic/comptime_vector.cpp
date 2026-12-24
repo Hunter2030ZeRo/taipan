@@ -11,14 +11,20 @@ Value Evaluator::vector_slice(Frame& frame, Value source, const AstSliceExpr& sl
     const auto step = slice.step ? bound(*slice.step) : 1;
     const unsigned flags = (slice.start ? 1 : 0) | (slice.stop ? 2 : 0);
     taipan_slice_bounds bounds{};
-    if (!taipan_slice_normalize(&bounds, source.fields.size(), start, stop, step, flags))
+    const bool bytes = source.type.name == "Buffer";
+    const auto size = bytes ? source.text.size() : source.fields.size();
+    if (!taipan_slice_normalize(&bounds, size, start, stop, step, flags))
         fail(span, "slice step must not be zero");
     // Store selected values, retaining the root revision for conflict checks.
     Value result{{"Slice", span, source.type.arguments}, source.bits};
     charge(span, bounds.length);
     result.fields.reserve(bounds.length);
-    for (std::int64_t i = 0; i < bounds.length; ++i)
-        result.fields.push_back(std::move(source.fields.at(bounds.start + i * bounds.step)));
+    if (bytes) result.type.arguments.push_back({"u8", span});
+    for (std::int64_t i = 0; i < bounds.length; ++i) {
+        const auto slot = bounds.start + i * bounds.step;
+        if (bytes) result.fields.push_back({{"u8", span}, static_cast<unsigned char>(source.text.at(slot))});
+        else result.fields.push_back(std::move(source.fields.at(slot)));
+    }
     return result;
 }
 

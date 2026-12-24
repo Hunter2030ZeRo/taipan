@@ -56,7 +56,7 @@ std::string_view hint(std::string_view message) {
     if (message.ends_with("conflicts with a live Task capture"))
         return "A running task can still access this value. Call `task.join()` before changing or transferring it.";
     if (message.starts_with("cannot return a Slice borrowing a function-local"))
-        return "The backing storage ends when this function returns. Consider taking a `Slice[T]` from the caller and returning a subslice.";
+        return "Return owned storage or borrow a caller-provided `Slice[T]`, `Buffer` or eligible `Vec[T]`.";
     if (message.ends_with("requires unsafe"))
         return "Use a safe wrapper when available. For low-level access, verify the operation's safety before using an `unsafe:` block.";
     if (message.starts_with("expected bool, got "))

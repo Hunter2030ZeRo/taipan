@@ -31,7 +31,9 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
     native = base / "native.o"
     run(clang, "-c", base / "native.c", "-o", native)
     libs = ["-pthread", "-licuuc", "-licudata", "-lm", "-o", binary]
+    example = root / "examples/storage-contracts.tp"
     for fixture, expected in [
+        (example, "42\n97\n98\n0\n"),
         ("native-loans.tp", "11\n42\n11\n2\n24\n60\n42\n11\n11\n0\n"),
         ("native-nested-loans.tp", "43\n40\n5\n42\n5\n8\n15\n47\n12\n12\n12\n4\n4\n0\n"),
         ("native-guard-loans.tp", "42\n42\n2\n7\n40\n42\n42\n42\n40\n5\n9\n8\n8\n0\n"),
@@ -47,6 +49,14 @@ with tempfile.TemporaryDirectory(prefix="record loans ", dir=work) as directory:
                     assert stats["ownership_hits"] and not stats["ownership_misses"] and stats["slice_hits"], stats
                 assert run(binary).stdout == expected
         run(compiler, source, "--emit-llvm", "-o", ir)
+        if fixture == example:
+            report = json.loads(run(compiler, source, "--explain-memory=json").stdout)
+            contracts = {f["name"]: f["memory_contract"] for f in report["functions"]}
+            assert contracts["tail"]["outputs"] == [{
+                "target": "result", "kind": "view", "fields": [], "parameter": 0, "parameter_fields": [0]}]
+            assert contracts["tail"]["accesses"] == [{"parameter": 0, "fields": [0]}]
+            assert not contracts["tail"]["writes"]
+            assert contracts["Packet.reset"]["writes"] == [{"parameter": 0, "fields": [1]}]
         if fixture == "native-lock-aliases.tp":
             report = json.loads(run(compiler, source, "--explain-memory=json").stdout)
             loans = {f["name"]: f["lock_borrows"] for f in report["functions"]}
@@ -182,7 +192,89 @@ def get(lock: Mutex[Vec[View]]) -> i32:
     lock: auto = Mutex[Vec[View]](Vec[View]())
 """
     aliases = (root / "tests/native-lock-aliases.tp").read_text()
+    library = example.read_text()
+    # Import the same types from a normal source module. The returned field
+    # may borrow either input, including a version replaced by the caller.
+    (base / "window.tp").write_text(library.split("def main()")[0] + """
+struct Selection:
+    data: Slice[u8]
+
+def select(a: Packet, b: Packet, flag: bool) -> Selection:
+    if flag:
+        return Selection(tail(a))
+    return Selection(tail(b))
+
+def recurse(packet: Packet, n: i32) -> Slice[u8]:
+    if n == 0:
+        return tail(packet)
+    return recurse(packet, n - 1)
+""")
+    client = """from window import Packet, select, recurse
+from std.sync import Mutex
+
+def main() -> None:
+    a: auto = Packet(Buffer(3), Buffer(1))
+    b: auto = Packet(Buffer(3), Buffer(1))
+    a.data.write(2, 99)
+    b.data.write(2, 10)
+    chosen: auto = select(a, b, False)
+    a.reset()
+    b = Packet(Buffer(3), Buffer(1))
+    print(chosen.data[0])
+    print(recurse(a, 5)[0])
+    m: auto = Mutex[Buffer](Buffer(3))
+    with m.lock() as data:
+        data.write(1, 255)
+        s: auto = data[::-1]
+        print(s[1])
+"""
+    source.write_text(client)
+    run(compiler, source, "--emit-llvm", "-o", ir)
+    run(clang, "-O3", ir, runtime, *libs)
+    assert run(binary).stdout == "10\n99\n255\n"
     invalid = [
+        (client.replace("    a.reset()", "    a.data.write(0, 0)"), "live aggregate"),
+        (client.replace("    a.reset()", "    b.data.write(0, 0)"), "live aggregate"),
+        (library.replace("    values = List(Vec[i32]())", "    values.push(9)"), "live aggregate"),
+        (library.replace("    packet.reset()", "    alias: auto = packet\n    alias.data.write(0, 0)"), "live aggregate"),
+        (library.replace("    return packet.payload()[1:]", "    return Packet(Buffer(3), Buffer(1)).payload()"), "cannot return a Slice"),
+        (library + """
+def local(flag: bool, packet: Packet) -> Slice[u8]:
+    if flag:
+        return tail(packet)
+    return Buffer(3)[:]""", "cannot return a Slice"),
+        (library + """
+def reuse() -> None:
+    keep: auto = tail(Packet(Buffer(3), Buffer(1)))
+    for i in range(3):
+        current: auto = tail(Packet(Buffer(3), Buffer(1)))
+        print(keep[0])
+        keep = current
+    print(keep[0])""", "loop iteration"),
+        ("""from std.sync import Mutex
+
+def escape(m: Mutex[Buffer]) -> Slice[u8]:
+    with m.lock() as data:
+        return data[:]""", "cannot return a Slice"),
+        ("""from std.concurrent import Executor, Task
+
+struct Chunk:
+    data: Slice[u8]
+
+def consume(s: Vec[Chunk]) -> None:
+    print(s[0].data[0])
+
+def view(b: Buffer) -> Slice[u8]:
+    return b[:]
+
+def run() -> None:
+    b: auto = Buffer(1)
+    data: auto = Vec[Chunk]()
+    data.append(Chunk(view(b)))
+    e: auto = Executor(mode="thread")
+    job: auto = Task(consume, data, executor=e)
+    b.write(0, 7)
+    job.join()""", "live Task"),
         (aliases.replace("    print(get(alias))", "    xs.append(2)\n    print(get(alias))"), "live aggregate"),
         (aliases.replace("    print(get(new))", "    ys.append(2)\n    print(get(new))"), "live aggregate"),
         (aliases.replace("group(obj, obj, xs[:])", "group(same, same, xs[:])"), "live Task"),

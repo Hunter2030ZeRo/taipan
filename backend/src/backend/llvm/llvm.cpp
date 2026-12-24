@@ -1082,6 +1082,10 @@ std::string emit_llvm(const Tir& tir, const MemoryPlan& plan, bool object, std::
                         data = builder.CreateInBoundsGEP(source->getType(), storage, {builder.getInt64(0), builder.getInt64(0)});
                         length = builder.getInt64(*tir.types.get(source_type).array_length);
                         stride = builder.getInt64(1);
+                    } else if (source_type == tir.types.buffer()) {
+                        data = builder.CreateExtractValue(source, 0);
+                        length = builder.CreateExtractValue(source, 1);
+                        stride = builder.getInt64(1);
                     } else if (tir.types.is_vec(source_type)) {
                         for (const auto index : slice->indices) {
                             const auto index_type = function.values[index.value].type;

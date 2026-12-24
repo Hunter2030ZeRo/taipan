@@ -642,6 +642,13 @@ def forward(box: Box) -> Buffer:
     return borrow(box)
 def touch(box: Box) -> None:
     box.data.write(0, 1)
+def window(box: Box) -> Slice[u8]:
+    return box.data[:]
+def relay_window(box: Box) -> Slice[u8]:
+    return window(box)[1:]
+def read_window() -> u8:
+    data: auto = relay_window(Box(Buffer(2)))
+    return data[0]
 def choose(box: Box, flag: bool) -> Buffer:
     current: auto = forward(box)
     if flag:
@@ -689,6 +696,21 @@ def loop(box: Box, n: i64) -> Buffer:
         changed_certificate->summary.writes[0].clear();
         incomplete_managed.functions[touch].managed_identity = changed_certificate;
         require(!verify_managed_identities(managed_tir, incomplete_managed), "missing field write summary accepted");
+        const auto relay = find_function("relay_window");
+        const auto read_window = find_function("read_window");
+        require(managed_plan.functions[relay].managed_identity->summary.outputs.at({false, {}})
+            .contains(managed::Dependency{true, 0, {0}, {}}), "missing transitive owner-to-view relationship");
+        incomplete_managed = managed_plan;
+        changed_certificate = std::make_shared<managed::Certificate>(*managed_plan.functions[relay].managed_identity);
+        changed_certificate->summary.outputs.clear();
+        incomplete_managed.functions[relay].managed_identity = changed_certificate;
+        require(!verify_managed_identities(managed_tir, incomplete_managed), "missing view origin accepted");
+        incomplete_managed = managed_plan;
+        changed_certificate = std::make_shared<managed::Certificate>(*managed_plan.functions[read_window].managed_identity);
+        require(!changed_certificate->boxes.pins.empty(), "temporary backing not pinned");
+        changed_certificate->boxes.pins.clear();
+        incomplete_managed.functions[read_window].managed_identity = changed_certificate;
+        require(!verify_managed_identities(managed_tir, incomplete_managed), "unprotected temporary backing accepted");
         const auto choose = find_function("choose");
         incomplete_managed = managed_plan;
         changed_certificate = std::make_shared<managed::Certificate>(*managed_plan.functions[choose].managed_identity);

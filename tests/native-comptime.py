@@ -272,6 +272,7 @@ comptime Wrapped: auto = wrap(42)
 comptime Records: auto = items()
 comptime View: Slice[Box[Item]] = Records[::-1]
 comptime Byte: auto = Seed.read(1)
+comptime Bytes: auto = Seed[::-1]
 comptime Number: auto = *Wrapped
 comptime Mark: auto = (*View[0]).mark
 
@@ -281,6 +282,7 @@ def main() -> None:
     print(Byte)
     print(Number)
     print(Seed.read(2))
+    assert(Bytes[0] == 0 and Bytes[1] == 128 and Bytes[2] == 255)
     a: auto = Seed
     b: auto = Seed
     a.write(1, 5)

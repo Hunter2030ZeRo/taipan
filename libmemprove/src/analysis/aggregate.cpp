@@ -138,10 +138,11 @@ bool array_operation(const TirValue& v) {
         || std::holds_alternative<TirArrayUpdate>(v.kind);
 }
 bool vector_store(const TirBuiltinCall& op) {
-    return op.builtin == BuiltinId::VecAppend || op.builtin == BuiltinId::VecWrite;
+    return storage_action(op.builtin) == StorageAction::StoreElement;
 }
 bool vector_load(const TirBuiltinCall& op) {
-    return op.builtin == BuiltinId::VecRead || op.builtin == BuiltinId::VecPop;
+    const auto action = storage_action(op.builtin);
+    return action == StorageAction::LoadElement || action == StorageAction::TakeElement;
 }
 // A nested vector with native descendants is itself the indivisible
 // resource. The record walk still clones ordinary fields separately.
@@ -150,7 +151,7 @@ bool native_leaf(const TypeStore& types, TypeId id) {
 }
 std::optional<ValueId> indexed_source(const TirValue& value) {
     if (const auto* item = std::get_if<TirSliceIndex>(&value.kind)) return item->object;
-    if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && op->builtin == BuiltinId::VecRead)
+    if (const auto* op = std::get_if<TirBuiltinCall>(&value.kind); op && storage_action(op->builtin) == StorageAction::LoadElement)
         return op->arguments.front();
     return {};
 }
@@ -264,7 +265,7 @@ struct AliasFlow {
     std::optional<std::size_t> readonly_box;
     // Follow views of every version protected by the current guard, even
     // after the binding moves on to a different allocation.
-    std::optional<std::size_t> protected_vec;
+    std::optional<std::size_t> protected_storage;
     std::vector<Aliases> incoming;
 };
 void fresh(Aliases& state, std::size_t destination) {
@@ -420,12 +421,12 @@ void transition(const Tir& tir, const TirFunction& function, const TirInstructio
             for (std::size_t i = 0; i < construct->arguments.size(); ++i) if (prefix(path, construct->fields[i])) roots = source(construct->arguments[i], Path(path.begin() + 1, path.end()));
         } else if (const auto* load = std::get_if<TirLoad>(&value.kind)) roots = source(load->pointer, {});
         if (roots.empty()) fresh(state, destination); else reference(state, destination, roots);
-        if (flow.protected_vec && tir.types.is_vec(value.type)) {
+        if (flow.protected_storage && tir.types.is_view_storage(value.type)) {
             const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
             if (op && (op->builtin == BuiltinId::SyncRead || op->builtin == BuiltinId::SyncWrite
                        || op->builtin == BuiltinId::SyncReplace)) {
-                state[destination].insert(*flow.protected_vec);
-                state[*flow.protected_vec].insert(destination);
+                state[destination].insert(*flow.protected_storage);
+                state[*flow.protected_storage].insert(destination);
             }
         }
     }
@@ -481,7 +482,7 @@ AliasFlow aliases(const Tir& tir, const TirFunction& function, const std::vector
         for (const auto& [path, kind] : shapes.get(place.type))
             if (tir.types.is_box(kind)) result.readonly_box = count;
     count += result.readonly_box.has_value();
-    if (retain_all) result.protected_vec = count++;
+    if (retain_all) result.protected_storage = count++;
     Aliases empty(count);
     for (std::size_t i = 0; i < empty.size(); ++i) empty[i].insert(i);
     result.incoming.resize(function.blocks.size(), empty);
@@ -594,7 +595,12 @@ Flow origins(const Tir& tir, const TirFunction& function, const std::vector<Summ
                     if (tir.types.is_buffer_array(function.values[source].type)) {
                         for (const auto& [key, roots] : result.values[source]) merge(data[{}], roots);
                     } else data = result.values[source];
-                    if (tir.types.get(function.values[source].type).kind != TypeKind::Slice)
+                    const auto type = function.values[source].type;
+                    // A parameter's external allocation survives the callee.
+                    // Inline arrays still refer to a frame-local snapshot.
+                    if (tir.types.get(type).kind != TypeKind::Slice
+                        && (!tir.types.is_view_storage(type)
+                            || std::ranges::any_of(at(data, {}), [](const Origin& root) { return !root.input; })))
                         data[{}].insert({false, id->value, {}, {}, value.type});
                 } else if (const auto* projection = std::get_if<TirEnumField>(&value.kind)) {
                     data = field(result.values[projection->object.value], projection->index);
@@ -1162,7 +1168,7 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
                     const bool unlock = std::get<TirBuiltinCall>(value.kind).builtin == BuiltinId::SyncUnlock;
                     auto& moved = transfers[id->value];
                     for (const auto& [slot, index] : alias.ids) {
-                        const bool guarded = unlock && relations[index].contains(*alias.protected_vec);
+                        const bool guarded = unlock && relations[index].contains(*alias.protected_storage);
                         if (!links.contains(index) && !guarded) continue;
                         const auto& demand = slot.value ? after.values : after.places;
                         const bool needed = demand[slot.index].contains(slot.path);
@@ -1174,7 +1180,7 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
                                 "borrowed native resource cannot escape its with block", value.span);
                         if (escapes && tir.types.get(leaf).kind == TypeKind::Slice)
                             throw DiagnosticError(DiagnosticKind::Semantic,
-                                "cannot return a Slice of a protected Vec or let it escape its with block", value.span);
+                                "cannot return a Slice of a protected Vec or Buffer or let it escape its with block", value.span);
                         if (!links.contains(index)) continue;
                         if (needed)
                             throw DiagnosticError(DiagnosticKind::Semantic,
@@ -1195,11 +1201,53 @@ LockTransfers lock_transfers(const Tir& tir, const TirFunction& function, const 
 // A Box owns a disjoint tree. Loading the payload borrows its leaves unless
 // the result escapes through a return. Such a load must consume a local owner.
 // The same transfer check admits creation from a last-use payload.
+// A descriptor passed by value may be the last carrier of a returned
+// view's allocation. Keep that exact argument version, including temporaries.
+// Forwarded Slice arguments already have a backing in their own caller.
+using ViewPins = std::map<std::size_t, Demand>;
+ViewPins view_pins(const TirFunction& f, const std::vector<Summary>& summaries, Shapes& shapes) {
+    ViewPins pins;
+    for (const auto& value : f.values) {
+        const auto* call = std::get_if<TirCall>(&value.kind);
+        if (!call) continue;
+        for (const auto& [output, deps] : summaries.at(call->function.value).outputs) {
+            const auto type = output.receiver ? f.values.at(call->arguments.at(0).value).type : value.type;
+            if (shapes.types.get(shapes.get(type).at(output.path)).kind != TypeKind::Slice) continue;
+            for (const auto& dep : deps) if (dep.input) {
+                const auto arg = call->arguments.at(dep.parameter).value;
+                const auto source = shapes.get(f.values[arg].type).at(dep.path);
+                if (shapes.types.is_view_storage(source)) pins[arg].insert(dep.path);
+            }
+        }
+    }
+    return pins;
+}
+
+// An argument slot can be populated again on a loop back edge. The old
+// version must no longer support a demanded view or an unjoined Task.
+void check_view_reuse(const TirFunction& f, Shapes& shapes, const AliasFlow& alias, const Aliases& state,
+                      const Live& after, ValueId id, const Demand& paths) {
+    for (const auto& path : paths) {
+        const auto& links = state.at(alias.ids.at({true, id.value, path}));
+        for (const auto& [task, marker] : alias.readers)
+            if (links.contains(marker)) throw DiagnosticError(DiagnosticKind::Semantic,
+                "Slice backing would be overwritten while a Task is still reading it", f.values[id.value].span);
+        for (const auto& [slot, index] : alias.ids) {
+            if (!links.contains(index) || !(slot.value ? after.values : after.places)[slot.index].contains(slot.path)) continue;
+            const auto type = slot.value ? f.values[slot.index].type : f.places[slot.index].type;
+            if (shapes.types.get(shapes.get(type).at(slot.path)).kind == TypeKind::Slice)
+                throw DiagnosticError(DiagnosticKind::Semantic,
+                    "Slice backing would be overwritten by a later loop iteration while an earlier view is still live", f.values[id.value].span);
+        }
+    }
+}
+
 BoxPlan box_plan(const Tir& tir, const TirFunction& f, const Flow& flow,
-                 const std::vector<Summary>& summaries, Shapes& shapes) {
+                 const std::vector<Summary>& summaries, Shapes& shapes, const ViewPins& views) {
     const auto& types = tir.types;
     const auto& values = f.values;
     BoxPlan plan;
+    for (const auto& [id, paths] : views) plan.pins.insert(id);
     auto operation = [&](std::size_t i, BuiltinId op) {
         const auto* call = std::get_if<TirBuiltinCall>(&values[i].kind);
         return call && call->builtin == op && types.is_resource(values[call->arguments.at(0).value].type)
@@ -1498,6 +1546,7 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
         const auto* claimed = certificate ? certificate->functions[function.id.value].managed_identity.get() : nullptr;
         auto flow = origins(tir, function, summaries, shapes, claimed ? &claimed->flow : nullptr);
         auto live = liveness(tir, function, summaries, shapes, claimed ? &claimed->live_in : nullptr);
+        const auto views = view_pins(function, summaries, shapes);
         auto alias = aliases(tir, function, summaries, shapes, claimed ? &claimed->alias_in : nullptr);
         if (claimed) {
             auto required = empty_summary(function);
@@ -1609,6 +1658,8 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
                 } else {
                     const auto id = std::get<ValueId>(instruction);
                     const auto& value = function.values[id.value];
+                    if (const auto found = views.find(id.value); found != views.end())
+                        check_view_reuse(function, shapes, alias, relations, live.after[block.value][i], id, found->second);
                     // Check places and previously evaluated operands. A
                     // matching explicit or scope join removes both markers.
                     if (!alias.exclusive.empty()) {
@@ -1687,13 +1738,13 @@ void run_aggregates(const Tir& tir, Analysis& analysis, const MemoryPlan* certif
             const auto* op = std::get_if<TirBuiltinCall>(&value.kind);
             if (std::holds_alternative<TirSliceIndex>(value.kind)
                 && (tir.types.has_native(value.type) || tir.types.native_vector(value.type))) return true;
-            if (op && (vector_store(*op) || op->builtin == BuiltinId::VecRead)
+            if (op && (vector_store(*op) || storage_action(op->builtin) == StorageAction::LoadElement)
                 && tir.types.restricted_vector(function.values[op->arguments.front().value].type)) return true;
             return op && (op->builtin == BuiltinId::BoxCreate || op->builtin == BuiltinId::BoxGet)
                 && tir.types.is_resource(value.type);
         });
-        auto boxes = check_boxes ? box_plan(tir, function, origins(tir, function, summaries, shapes), summaries, shapes)
-                                 : box_plan(tir, function, flow, summaries, shapes);
+        auto boxes = check_boxes ? box_plan(tir, function, origins(tir, function, summaries, shapes), summaries, shapes, views)
+                                 : box_plan(tir, function, flow, summaries, shapes, views);
         auto transfers = lock_transfers(tir, function, flow, summaries, shapes, boxes.pins);
         if (claimed) check(claimed->lock_transfers == transfers && claimed->boxes == boxes);
         else {

@@ -65,10 +65,33 @@ inline constexpr bool is_statistic(BuiltinId op) {
   }
 }
 
-inline bool writes_storage(BuiltinId op) {
-  return op == BuiltinId::MapWrite || op == BuiltinId::SetAdd || op == BuiltinId::CollectionRemove
-      || op == BuiltinId::BufferWrite || op == BuiltinId::VecAppend
-      || op == BuiltinId::VecWrite || op == BuiltinId::VecPop || op == BuiltinId::BoxSet;
+// Primitive contracts seed inference. User functions and methods compose
+// these operations through their actual parameter and result field paths.
+enum class StorageAction { None, Read, Write, LoadElement, StoreElement, TakeElement, Create };
+
+inline constexpr StorageAction storage_action(BuiltinId op) {
+  switch (op) {
+  case BuiltinId::BufferCreate: case BuiltinId::BoxCreate:
+  case BuiltinId::VecCreate: case BuiltinId::CollectionCreate:
+  case BuiltinId::StringSplit: case BuiltinId::StringRSplit: case BuiltinId::StringSplitLines:
+    return StorageAction::Create;
+  case BuiltinId::BufferRead: case BuiltinId::BufferLength: case BuiltinId::VecLength:
+  case BuiltinId::BoxGet: case BuiltinId::CollectionLength: case BuiltinId::CollectionContains:
+  case BuiltinId::MapRead: case BuiltinId::MapGet:
+    return StorageAction::Read;
+  case BuiltinId::BufferWrite: case BuiltinId::BoxSet: case BuiltinId::MapWrite:
+  case BuiltinId::SetAdd: case BuiltinId::CollectionRemove:
+    return StorageAction::Write;
+  case BuiltinId::VecRead: return StorageAction::LoadElement;
+  case BuiltinId::VecAppend: case BuiltinId::VecWrite: return StorageAction::StoreElement;
+  case BuiltinId::VecPop: return StorageAction::TakeElement;
+  default: return StorageAction::None;
+  }
+}
+
+inline constexpr bool writes_storage(BuiltinId op) {
+  const auto action = storage_action(op);
+  return action == StorageAction::Write || action == StorageAction::StoreElement || action == StorageAction::TakeElement;
 }
 
 inline std::optional<BuiltinId> find_builtin(std::string_view name) {

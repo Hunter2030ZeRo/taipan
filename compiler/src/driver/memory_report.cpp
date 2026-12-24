@@ -46,6 +46,43 @@ Object releases(const FunctionMemoryPlan& plan, bool storage) {
     return Object{{"status", "certified"}, {"direct", direct}, {"skipped", skip}, {"guarded", guarded}};
 }
 
+Array field_path(const managed::Path& path) {
+    Array fields;
+    for (auto index : path) fields.push_back(index);
+    return fields;
+}
+
+Object memory_contract(const TypeStore& types, const TirFunction& function, const FunctionMemoryPlan& plan) {
+    Object contract;
+    if (!plan.managed_identity) return contract;
+    const auto& summary = plan.managed_identity->summary;
+    auto inputs = [](const std::vector<managed::Demand>& effects) {
+        Array paths;
+        for (std::size_t i = 0; i < effects.size(); ++i)
+            for (const auto& path : effects[i])
+                paths.push_back(Object{{"parameter", i}, {"fields", field_path(path)}});
+        return paths;
+    };
+    contract["accesses"] = inputs(summary.accesses);
+    contract["writes"] = inputs(summary.writes);
+    Array outputs;
+    for (const auto& [out, deps] : summary.outputs) {
+        const auto type = out.receiver ? function.parameters.front() : function.return_type;
+        const bool view = types.get(managed::leaf_type(types, type, out.path)).kind == TypeKind::Slice;
+        for (const auto& dep : deps) {
+            Object edge{{"target", out.receiver ? "receiver" : "result"}, {"fields", field_path(out.path)},
+                        {"kind", !dep.input ? "fresh" : view ? "view" : "alias"}};
+            if (dep.input) {
+                edge["parameter"] = dep.parameter;
+                edge["parameter_fields"] = field_path(dep.path);
+            }
+            outputs.push_back(std::move(edge));
+        }
+    }
+    contract["outputs"] = std::move(outputs);
+    return contract;
+}
+
 Array decisions(const SourceMap& sources, const TirFunction& function,
                 const FunctionMemoryPlan& memory, const MemoryPlan& plan) {
     Array events;
@@ -155,6 +192,7 @@ std::string memory_report_json(const FrontendResult& frontend, const Tir& tir,
             {"foreign", function.foreign.has_value()}, {"may_allocate", facts.effects.may_allocate},
             {"may_spawn", facts.effects.may_spawn}, {"may_suspend", facts.effects.may_suspend},
             {"bindings", std::move(bindings)}, {"cleanup_points", cleanups},
+            {"memory_contract", memory_contract(tir.types, function, memory)},
             {"dependencies", std::move(dependencies)}, {"lock_borrows", std::move(lock_borrows)},
             {"writes_checked", facts.buffer_writes_checked}, {"releases", releases(memory, storage)},
             {"decisions", decisions(frontend.sources, function, memory, plan)}});

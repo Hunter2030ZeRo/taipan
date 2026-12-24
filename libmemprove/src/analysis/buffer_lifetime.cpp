@@ -176,6 +176,7 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
                 // and bindings. A prior explicit join leaves inactive slots.
                 for (auto id : point.tasks) if (!join(id)) return false;
                 for (auto id : point.values) {
+                    if (plan.managed_identity && plan.managed_identity->boxes.pins.contains(id.value)) continue;
                     if (value_slot(id) == absent) return false;
                     events.push_back({Kind::Drop, {value_slot(id)}});
                 }
@@ -269,10 +270,8 @@ std::optional<Flow> project(const Tir& tir, const TirFunction& f, const Function
             if (target == absent) continue;
             const auto* construct = std::get_if<TirConstruct>(&kind);
             const auto* builtin = std::get_if<TirBuiltinCall>(&kind);
-            if ((builtin && builtin->builtin == BuiltinId::BufferCreate && value.type == types.buffer())
-                || (builtin && builtin->builtin == BuiltinId::CollectionCreate && types.is_collection(value.type))
+            if ((builtin && storage_action(builtin->builtin) == StorageAction::Create && types.is_storage(value.type))
                 || (builtin && builtin->builtin == BuiltinId::FsReadBytes)
-                || (builtin && builtin->builtin == BuiltinId::BoxCreate && types.is_box(value.type))
                 || (builtin && builtin->builtin == BuiltinId::SyncCreate && types.is_lock(value.type))
                 // An incoming payload is isolated by the checked move. The
                 // final version returns to the lock. Old versions follow RAII
