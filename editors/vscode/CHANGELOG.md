@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Find references and rename resolved Taipan symbols across workspace files.
+- Highlight semantic tokens alongside the existing TextMate grammar.
+- Show libmemprove annotations and verify individual contracts through CodeLens.
+
 ## 0.3.0
 
 - Start Hiss and taipan-fang in trusted file workspaces.

@@ -1,4 +1,5 @@
-#include "document.hpp"
+#include "index.hpp"
+#include "taipan/syntax/lexer.hpp"
 #include "taipan/tools.hpp"
 #include <algorithm>
 #include <cctype>
@@ -75,7 +76,10 @@ struct Lookup {
             auto* f = file(span);
             if (!f || name.empty()) return;
             auto at = f->text.find(name, span.start - f->base);
-            if (at == std::string::npos || at + f->base >= span.end) return;
+            while (at != std::string::npos && at + f->base < span.end &&
+                   word(f->text, at) != Span{at, at + name.size()})
+                at = f->text.find(name, at + 1);
+            if (at == std::string::npos || at + f->base + name.size() > span.end) return;
             at += f->base;
             locals.emplace(info.symbol,
                            Symbol{name, name + ": " + type(info.type), {at, at + name.size()}, 6, info.type});
@@ -95,8 +99,17 @@ struct Lookup {
         }
         for (const auto& [id, arms] : model.matches)
             for (const auto& arm : arms)
-                for (const auto& p : arm.bindings)
-                    bind(p.variable, p.name, p.span);
+                for (const auto& p : arm.bindings) {
+                    auto span = p.span;
+                    if (p.field) {
+                        if (auto* f = file(span)) {
+                            auto start = f->text.find('(', span.start - f->base);
+                            if (start != std::string::npos && start + f->base < span.end)
+                                span.start = start + f->base + 1;
+                        }
+                    }
+                    bind(p.variable, p.name, span);
+                }
     }
 
     std::optional<Symbol> resolve(Span at) const {
@@ -171,6 +184,319 @@ struct Lookup {
     }
 };
 } // namespace
+
+Index index_document(const Document& doc) {
+    Index index;
+    if (!doc.analysis) return index;
+    Lookup lookup{*doc.analysis};
+    lookup.bindings();
+    const auto& model = lookup.model;
+    const auto& ast = lookup.ast;
+    const auto& text = doc.text;
+    const auto& path = lookup.sources.files.front().path;
+    std::map<size_t, Token> tokens;
+    try {
+        for (const auto& t : Lexer(text).lex())
+            if (t.kind != TokenKind::Indent && t.kind != TokenKind::Dedent)
+                tokens.insert_or_assign(t.span.start, t);
+    } catch (const DiagnosticError&) {
+        return {};
+    }
+
+    // Only real identifier tokens can become edits. Desugaring creates
+    // synthetic symbols, and some expressions cover a whole qualified path.
+    auto put = [&](Span span, Occurrence occ) {
+        auto it = tokens.find(span.start);
+        if (it == tokens.end() || it->second.kind != TokenKind::Identifier || it->second.span != span) return;
+        if (occ.target.name.end && occ.target.path == path && span == occ.target.name) occ.declaration = true;
+        if (!occ.target.name.end && index.contains(span)) return;
+        index[span] = std::move(occ);
+    };
+    auto occurrence = [&](const Symbol& symbol, Role role) -> Occurrence {
+        auto* f = lookup.file(symbol.definition);
+        if (!f || symbol.name.empty()) return {{}, role};
+        return {{f->path, {symbol.definition.start - f->base, symbol.definition.end - f->base}}, role};
+    };
+    auto use = [&](Span span, Occurrence occ) {
+        if (span.end > text.size() || span.end == 0 || !occ.target.name.end) return;
+        // A specialised callee can cover the full f[T] spelling.
+        if (text[span.end - 1] == ']') {
+            auto it = tokens.lower_bound(span.end);
+            int depth = 0;
+            while (it != tokens.begin()) {
+                const auto& t = (--it)->second;
+                if (t.span.start < span.start) return;
+                if (t.kind == TokenKind::RBracket) ++depth;
+                if (t.kind == TokenKind::LBracket && !--depth) {
+                    if (it == tokens.begin()) return;
+                    span.end = std::prev(it)->second.span.end;
+                    break;
+                }
+            }
+        }
+        auto name = word(text, span.end);
+        if (name.end != span.end || name.start < span.start) return;
+        put(name, occ);
+    };
+    std::map<SymbolId, Occurrence> locals;
+    std::set<SymbolId> parameters;
+    for (const auto& f : model.functions)
+        for (const auto& p : f.parameters)
+            parameters.insert(p.symbol);
+    for (const auto& [id, local] : lookup.locals) {
+        auto occ = occurrence(local, parameters.contains(id) ? Parameter : Variable);
+        locals[id] = occ;
+        if (occ.target.path == path) put(occ.target.name, occ);
+    }
+    std::map<std::string, Occurrence> nominal;
+    std::map<std::pair<std::string, std::string>, Occurrence> exports;
+    auto declare = [&](const Symbol& sym, Role role, bool exported) {
+        auto occ = occurrence(sym, role);
+        if (occ.target.name.end) {
+            if (occ.target.path == path) put(occ.target.name, occ);
+            if (exported) exports[{occ.target.path, sym.name}] = occ;
+        }
+        return occ;
+    };
+    for (const auto& f : model.functions) {
+        const auto& fn = ast.function(f.id);
+        declare(lookup.function(f.id), fn.owner ? Method : Function, !fn.owner);
+    }
+    auto field = [&](const auto& f) { return Symbol{f.name, {}, {f.span.start, f.span.start + f.name.size()}, 5}; };
+    for (const auto& s : ast.structures()) {
+        nominal[s.name] = declare(lookup.declaration(s.span, "struct", 22), Structure, true);
+        for (const auto& f : s.fields)
+            declare(field(f), Field, false);
+    }
+    for (const auto& e : ast.enums()) {
+        nominal[e.name] = declare(lookup.declaration(e.span, "enum", 13), Enum, true);
+        for (const auto& v : e.variants)
+            declare(field(v), EnumMember, false);
+    }
+    for (const auto& p : ast.protocols())
+        nominal[p.name] = declare(lookup.declaration(p.span, "proto", 8), Interface, true);
+
+    // Use the pre-specialisation tree for annotations. A T in the source
+    // must not become a reference to whatever type was instantiated last.
+    const auto& original = ast.generic_source() ? *ast.generic_source() : ast;
+    for (const auto& fn : original.functions())
+        if (!fn.generics.empty())
+            declare(lookup.declaration(fn.span, "def", 3), fn.owner ? Method : Function, !fn.owner);
+    for (const auto& s : original.structures())
+        if (!s.generics.empty())
+            nominal[s.name] = declare(lookup.declaration(s.span, "struct", 22), Structure, true);
+    for (const auto& e : original.enums())
+        if (!e.generics.empty()) nominal[e.name] = declare(lookup.declaration(e.span, "enum", 13), Enum, true);
+    for (const auto& p : original.protocols())
+        if (!p.generics.empty()) nominal[p.name] = declare(lookup.declaration(p.span, "proto", 8), Interface, true);
+
+    std::map<std::string, Target> aliases;
+    std::map<std::string, Occurrence> namespaces;
+    for (const auto& imp : ast.module_imports) {
+        if (!lookup.sources.primary(imp.span) || !doc.imports.contains(imp.module)) continue;
+        if (!imp.alias.empty()) {
+            for (auto it = tokens.lower_bound(imp.span.start); it != tokens.end() && it->first < imp.span.end;
+                 ++it) {
+                if (it->second.text != imp.alias || it == tokens.begin() ||
+                    std::prev(it)->second.kind != TokenKind::As)
+                    continue;
+                Occurrence ns{{path, it->second.span}, Namespace};
+                namespaces[imp.alias] = ns;
+                put(it->second.span, ns);
+                break;
+            }
+        }
+        for (const auto& n : imp.names) {
+            auto it = exports.find({doc.imports.at(imp.module), n.name});
+            if (it == exports.end()) continue;
+            put({n.span.start, n.span.start + n.name.size()}, it->second);
+            if (n.span.end > n.span.start + n.name.size()) {
+                auto alias = it->second;
+                alias.alias = true;
+                aliases[n.alias] = alias.target;
+                put({n.span.end - n.alias.size(), n.span.end}, alias);
+            }
+        }
+    }
+
+    auto type_use = [&](auto&& self, const AstNamedType& t) -> void {
+        if (!lookup.sources.primary(t.span)) return;
+        // The span can also include generic arguments or pointer suffixes.
+        auto it = tokens.find(t.span.start);
+        while (it != tokens.end() && it->second.span.end <= t.span.end) {
+            const auto& tok = it->second;
+            if (tok.kind == TokenKind::Identifier && std::next(it) != tokens.end() &&
+                std::next(it)->second.kind == TokenKind::Dot)
+                put(tok.span, {{}, Namespace});
+            else if (tok.kind == TokenKind::Identifier) {
+                if (nominal.contains(t.name))
+                    put(tok.span, nominal.at(t.name));
+                else if (!index.contains(tok.span))
+                    put(tok.span, {{}, TypeName, false, false, true});
+            }
+            if (++it == tokens.end() || it->second.kind != TokenKind::Dot) break;
+            ++it;
+        }
+        for (const auto& arg : t.arguments)
+            self(self, arg);
+    };
+    auto bounds = [&](const auto& decl) {
+        for (const auto& p : decl.generics)
+            if (p.bound) type_use(type_use, *p.bound);
+    };
+    auto signature = [&](const AstFunction& fn) {
+        bounds(fn);
+        for (const auto& p : fn.parameters)
+            if (p.name != "self") type_use(type_use, p.type);
+        type_use(type_use, fn.return_type);
+    };
+    for (const auto& fn : original.functions())
+        signature(fn);
+    for (const auto& p : original.protocols()) {
+        // The prelude protocols carry offsets into a separate embedded source.
+        if (lookup.declaration(p.span, "proto", 8).name != p.name) continue;
+        bounds(p);
+        for (const auto& fn : p.requirements)
+            signature(fn);
+    }
+    for (const auto& s : original.structures()) {
+        bounds(s);
+        for (const auto& f : s.fields)
+            type_use(type_use, f.type);
+        for (const auto& attr : s.attributes) {
+            if (attr.name != "follows" && attr.name != "resource") continue;
+            for (auto id : attr.arguments) {
+                const auto& expr = original.expr(id);
+                if (!lookup.sources.primary(expr.span)) continue;
+                auto* applied = std::get_if<AstTypeApplyExpr>(&expr.kind);
+                const auto& base = applied ? original.expr(applied->object) : expr;
+                auto* name = std::get_if<AstNameExpr>(&base.kind);
+                if (!name) continue;
+                if (attr.name == "follows" && nominal.contains(name->name)) use(base.span, nominal.at(name->name));
+                if (attr.name == "resource") {
+                    for (const auto& f : model.functions)
+                        if (ast.function(f.id).name == name->name)
+                            use(base.span, occurrence(lookup.function(f.id), Function));
+                }
+            }
+        }
+    }
+    for (const auto& e : original.enums()) {
+        bounds(e);
+        for (const auto& v : e.variants)
+            for (const auto& f : v.fields)
+                type_use(type_use, f.type);
+    }
+    for (const auto& stmt : original.statements())
+        if (auto* v = std::get_if<AstVariableStmt>(&stmt.kind)) type_use(type_use, v->type);
+    for (const auto& e : original.expressions())
+        if (auto* apply = std::get_if<AstTypeApplyExpr>(&e.kind))
+            for (const auto& t : apply->arguments)
+                type_use(type_use, t);
+
+    // Constructors and match arms share the enum's semantic variant tag.
+    auto variant = [&](TypeId type, uint32_t tag, Span span) {
+        if (!lookup.sources.primary(span) || span.end > text.size()) return;
+        for (const auto& info : model.enums) {
+            if (info.type != type || info.standard_result) continue;
+            const auto& e = ast.enums().at(info.id.value);
+            const auto& v = e.variants.at(tag);
+            for (auto it = tokens.lower_bound(span.start); it != tokens.end() && it->second.span.end <= span.end;
+                 ++it) {
+                if (it->second.kind == TokenKind::LParen) break;
+                if (it->second.kind != TokenKind::Identifier || it->second.text != v.name || it == tokens.begin())
+                    continue;
+                auto dot = std::prev(it);
+                if (dot->second.kind != TokenKind::Dot || dot == tokens.begin()) continue;
+                use({span.start, dot->second.span.start}, nominal.at(e.name));
+                put(it->second.span, occurrence(field(v), EnumMember));
+                return;
+            }
+        }
+    };
+    for (const auto& [id, ctor] : model.enum_constructors)
+        variant(ctor.type, ctor.variant, ast.expr(id).span);
+    for (const auto& [id, arms] : model.matches) {
+        const auto& match = std::get<AstMatchStmt>(ast.stmt(id).kind);
+        for (size_t i = 0; i < arms.size(); ++i) {
+            const auto& pattern = match.arms.at(i).pattern;
+            if (pattern.kind == AstPattern::Kind::Variant && arms[i].tag)
+                variant(model.expressions.at(match.value).type, *arms[i].tag, pattern.span);
+        }
+    }
+
+    for (const auto& [id, info] : model.expressions) {
+        const auto& e = ast.expr(id);
+        if (!lookup.sources.primary(e.span) || e.span.end > text.size()) continue;
+        if (info.symbol && locals.contains(*info.symbol))
+            use(e.span, locals.at(*info.symbol));
+        else if (info.function) {
+            auto sym = lookup.function(*info.function);
+            use(e.span, occurrence(sym, sym.kind == 2 ? Method : Function));
+        } else if (info.constructor) {
+            const auto& s = ast.structure(*info.constructor);
+            use(e.span, nominal.at(s.name));
+        } else if (info.builtin &&
+                   (std::holds_alternative<AstNameExpr>(e.kind) || std::holds_alternative<AstMemberExpr>(e.kind))) {
+            put(word(text, e.span.end), {{}, info.receiver_call ? Method : Function, false, false, true});
+        } else if (auto* m = std::get_if<AstMemberExpr>(&e.kind); m && info.field) {
+            auto object = model.expressions.find(m->object);
+            for (const auto& s : model.structures) {
+                if (object != model.expressions.end() && s.type == object->second.type &&
+                    *info.field < s.fields.size())
+                    use(e.span, occurrence(field(s.fields[*info.field]), Field));
+            }
+        }
+    }
+    for (const auto& [id, info] : model.assignments) {
+        const auto span = ast.stmt(id).span;
+        if (!lookup.sources.primary(span) || !locals.contains(info.symbol)) continue;
+        auto occ = locals.at(info.symbol);
+        occ.write = true;
+        put(word(text, span.start), occ);
+    }
+    for (const auto& [id, info] : model.field_assignments) {
+        const auto& stmt = std::get<AstFieldAssignStmt>(ast.stmt(id).kind);
+        auto span = ast.expr(stmt.target).span;
+        if (span.end <= text.size()) {
+            if (auto it = index.find(word(text, span.end)); it != index.end()) it->second.write = true;
+        }
+    }
+    // Named constructor labels belong to the field, not to a local with the same spelling.
+    for (const auto& [id, ctor] : model.constructors) {
+        const auto& e = ast.expr(id);
+        auto* call = std::get_if<AstCallExpr>(&e.kind);
+        if (!call || !lookup.sources.primary(e.span)) continue;
+        const auto& s = ast.structure(ctor.structure);
+        for (size_t i = 0; i < call->argument_names.size(); ++i) {
+            if (call->argument_names[i].empty() || i >= ctor.fields.size()) continue;
+            auto it = tokens.lower_bound(ast.expr(call->arguments.at(i)).span.start);
+            if (it == tokens.begin() || (--it)->second.kind != TokenKind::Equal || it == tokens.begin()) continue;
+            const auto& label = (--it)->second;
+            if (label.text == call->argument_names[i])
+                put(label.span, occurrence(field(s.fields.at(ctor.fields[i])), Field));
+        }
+    }
+    // The module resolver collapses a qualified call to one name. Recover an
+    // explicit namespace alias only on the left of a resolved module access.
+    for (auto it = tokens.begin(); it != tokens.end(); ++it) {
+        const auto& t = it->second;
+        if (!namespaces.contains(t.text) || (it != tokens.begin() && std::prev(it)->second.kind == TokenKind::Dot))
+            continue;
+        auto dot = std::next(it);
+        if (dot == tokens.end() || dot->second.kind != TokenKind::Dot || ++dot == tokens.end()) continue;
+        auto member = index.find(dot->second.span);
+        if (member != index.end() && !member->second.target.path.empty() && member->second.target.path != path)
+            put(t.span, namespaces.at(t.text));
+    }
+    for (auto& [span, occ] : index) {
+        auto spelling = text.substr(span.start, span.end - span.start);
+        if (auto found = aliases.find(spelling); found != aliases.end() && found->second == occ.target &&
+                                                 (span.start == 0 || text[span.start - 1] != '.'))
+            occ.alias = true;
+    }
+    return index;
+}
 
 Json Document::query(const std::string& method, const Json& params) const {
     if (method == "textDocument/formatting") {

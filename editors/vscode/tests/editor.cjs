@@ -30,6 +30,25 @@ exports.run = async function () {
       formatted.slice(doc.offsetAt(edit.range.end));
   }
   assert.match(formatted, /answer: auto = i32/);
+  const references = await run("ReferenceProvider", pos);
+  assert.deepEqual(references.map(item => item.range.start.line).sort(), [1, 2]);
+  const rename = await run("DocumentRenameProvider", pos, "new_answer");
+  assert.deepEqual(rename.get(uri).map(edit => edit.newText), ["new_answer", "new_answer"]);
+  const tokens = await vscode.commands.executeCommand("vscode.provideDocumentSemanticTokens", uri);
+  assert.ok(tokens.data.length >= 15);
+  const lenses = async () => (await run("CodeLensProvider", 10))
+    .map(lens => lens.command).filter(command => command?.command === "taipan.verifyContract");
+  const commands = await lenses();
+  assert.equal(commands.length, 2);
+  for (const command of commands) {
+    const result = await vscode.commands.executeCommand(command.command, ...command.arguments);
+    assert.equal(result.status, result.name === "identity" ? "PROVED" : "FAILED");
+  }
+  const titles = (await lenses()).map(command => command.title);
+  assert.ok(titles.some(title => title.includes("PROVED")), titles);
+  assert.ok(titles.some(title => title.includes("FAILED · [")), titles);
+  assert.ok(await vscode.commands.executeCommand("taipan.explainMemory") >= 4);
+  await vscode.commands.executeCommand("taipan.clearMemory");
   const change = new vscode.WorkspaceEdit();
   change.replace(uri, doc.getWordRangeAtPosition(pos), "missing_name");
   assert.ok(await vscode.workspace.applyEdit(change));
@@ -37,6 +56,7 @@ exports.run = async function () {
     const errors = vscode.languages.getDiagnostics(uri);
     if (errors.some(d => d.source === "taipan-fang" && d.message.includes("missing_name"))) {
       await vscode.commands.executeCommand("workbench.action.files.revert");
+      assert.ok((await lenses()).every(command => command.title === "Verify contract"));
       console.log("FANG_EDITOR_OK", vscode.env.appName);
       return;
     }

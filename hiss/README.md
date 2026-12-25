@@ -171,7 +171,13 @@ PATH 순서로 찾는다. json-c CMake 패키지가 없거나 `TAIPAN_BUILD_FANG
 
 실시간 검사는 프런트엔드의 구문·타입 오류와 lint 경고를 제공한다. 오류가 있으면
 첫 오류를 보고하고 해당 줄을 제외한 임시 분석을 한 번 시도한다. 불완전한 코드에서
-탐색과 완성은 제한될 수 있다. 메모리 분석과 정적 계약 증명은 터미널의 `hiss explain`,
+탐색과 완성은 제한될 수 있다. Fang은 작업 공간의 참조 찾기, 이름 변경과 의미 강조를
+지원한다. 이름 변경은 선언 파일과 소스 위치로 대상을 구분하고 변경안을 다시 분석한다.
+열린 파일은 문서 버전을 포함한 편집을 지원한다. 분석할 수 없는 선언과 합성된 코드는
+탐색에서 빠질 수 있다. 프로토콜 요구사항과 모든 구현 메서드를 일괄 변경하지는 않는다.
+
+VS Code와 VSCodium에서 계약이 있는 함수의 CodeLens를 누르거나 메모리 표시 명령을 실행하면
+확장이 저장한 소스로 전체 컴파일러를 호출한다. 터미널에서는 `hiss explain`,
 `hiss verify`를 사용한다.
 
 ## 메모리 분석 읽기
@@ -361,6 +367,7 @@ hiss test examples/properties.tp --function append_pop --replay '[[1,-2],42]'
 hiss test examples/contracts.tp --cases 100 --seed 9
 hiss verify examples/contracts.tp
 hiss verify examples/contracts.tp --function midpoint
+hiss verify --json examples/contracts.tp --function midpoint
 taipanc --verify=midpoint examples/contracts.tp
 ```
 
@@ -368,6 +375,11 @@ taipanc --verify=midpoint examples/contracts.tp
 `hiss test --property`가 발견한다. 실행할 때 사전조건을 만족하는 입력만 `--cases`에 센다.
 버린 입력이 100개와 요청 수의 10배 중 큰 값에 이르면 입력 부족으로 실패한다.
 반례 축소 중에도 같은 사전조건을 적용한다. 재현 입력이 사전조건을 위반하면 이유를 출력한다.
+
+JSON 모드는 소스별 보고서 배열을 출력한다. 각 보고서에 version 1, source, contracts를 담는다.
+계약마다 name, status, message, path, line, column과 반례가 있으면 counterexample을 제공한다.
+반례는 큰 정수를 정확히 보존하는 JSON 문자열이다. FAILED, EMPTY, UNKNOWN도 보고서를 출력하며
+종료 코드는 1이다. 컴파일 오류나 일치하는 계약이 없으면 표준 오류를 확인한다.
 
 `hiss verify`는 선택한 소스의 계약을 실행 파일 생성 없이 검사한다. CMake가 Z3의
 `z3::libz3` 타깃을 찾으면 정적 검증을 빌드한다. Z3 없이도 실행 테스트는 쓸 수 있다.

@@ -18,6 +18,8 @@ struct CompileOptions : ImportOptions {
     unsigned threads{}; // zero: automatically bounded by available hardware
     bool thin_lto{};
     bool time_report{};
+    // Optional structured results, including counterexamples on proof failure.
+    std::string* verification_json{};
     std::optional<bool> incremental; // unset selects adaptive executable code generation
 };
 [[nodiscard]] std::string compile(std::string_view source, OutputKind output,

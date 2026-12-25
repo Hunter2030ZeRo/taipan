@@ -7,11 +7,11 @@ VSCodium에 설치할 수 있으며 Marketplace나 Open VSX에 게시할 필요�
 ## 설치
 
 두 편집기의 Extensions 메뉴에서 **Install from VSIX...**를 선택해
-`taipan-0.3.0.vsix`를 설치한다. 또는 다음 중 사용하는 편집기의 명령을 실행한다.
+`taipan-0.4.0.vsix`를 설치한다. 또는 다음 중 사용하는 편집기의 명령을 실행한다.
 
 ```sh
-code --install-extension taipan-0.3.0.vsix
-codium --install-extension taipan-0.3.0.vsix
+code --install-extension taipan-0.4.0.vsix
+codium --install-extension taipan-0.4.0.vsix
 ```
 
 확장 ID는 기존과 같은 `taipan-lang.taipan`이다. `.tp` 파일을 열면 언어가
@@ -31,12 +31,37 @@ codium --install-extension taipan-0.3.0.vsix
 - 신뢰하지 않은 작업 공간에서는 서버를 실행하지 않는다. 구문 강조와 스니펫은 계속 동작한다.
   여러 폴더를 한 창에서 열면 첫 폴더를 Hiss 프로젝트 탐색 기준으로 사용한다.
 
+## 참조와 이름 변경
+
+- **Shift+F12**로 참조를 찾고 **F2**로 이름을 변경한다. Fang은 열려 있는 문서의
+  최신 내용과 작업 폴더 및 Hiss 프로젝트의 .tp 파일을 분석한다. 숨김 폴더와
+  build, node_modules, target은 탐색하지 않는다.
+- 같은 이름이어도 선언 위치가 다르면 따로 취급한다. 원본 함수명을 바꿀 때
+  from 모듈의 명시적 별칭은 보존한다. 별칭에서 F2를 누르면 해당 파일에서만 바뀐다.
+  변경안을 재분석해서 기존 참조가 다른 선언으로 연결되거나 타입 오류가 나면 중단한다.
+- 테마에서 의미 강조를 지원하면 선언과 변경, 함수와 메서드, 매개변수와 필드 등이 구별된다.
+  설정에서 `editor.semanticHighlighting.enabled`를 켜서 사용할 수도 있다.
+
+## 메모리와 계약
+
+전체 도구 체인이 필요하다. Taipan 파일과 Hiss.toml을 저장한 다음 실행한다.
+편집하면 표시된 결과를 지운다. 새 결과가 필요할 때 명령을 다시 실행한다.
+
+- 편집기 상단의 **Taipan: Explain Memory**는 현재 파일에 libmemprove 분석을 표시한다.
+  함수의 할당 가능성과 정리 지점, 변수의 변경 가능성과 저장 위치, 경계 검사 방식을
+  줄 끝에서 확인할 수 있다. 줄 위에 마우스를 올리면 별칭과 해제 계획 등 세부 사항이 보인다.
+  **Taipan: Clear Memory Annotations**로 표시를 지운다.
+- 계약이 있는 함수 위의 **Verify contract**를 클릭하면 Hiss가 해당 함수만 검증한다.
+  PROVED는 증명 성공, FAILED는 반례 발견, EMPTY는 전제조건을 만족하는 입력이 없음,
+  UNKNOWN은 판정 불가를 나타낸다. Z3 없이 빌드한 컴파일러도 UNKNOWN을 반환한다.
+  반례와 판정 사유는 **Output → Taipan**에서 확인한다. 편집기의 CodeLens를 켜야 한다.
+
 ## 편집 기능
 
 현재 Stage 0의 `struct`, `proto`, `enum`, `match/case`, `Optional[T]`, `[T]` 제네릭,
 `@follows(...)`와 메모리 계약 attribute, 모듈 import, 정수·실수·문자열·char,
 포인터와 `unsafe:` 문법을 강조한다. 주석 토글, 괄호·따옴표 짝 맞추기와
-블록 들여쓰기도 제공한다. 타입 이름 강조는 TextMate의 추정 규칙이며 심볼 분석이 아니다.
+블록 들여쓰기도 제공한다. 서버가 꺼져 있어도 TextMate 규칙으로 구문을 강조한다.
 
 Taipan 파일에서 다음 접두사를 입력한 뒤 **Insert Snippet**을 선택할 수 있다.
 Tab 키로 이름·타입·본문을 이동하며 수정한다.

@@ -31,6 +31,10 @@ struct Json {
         return json_object_get_int(raw());
     }
     std::string dump() const { return json_object_to_json_string_ext(raw(), JSON_C_TO_STRING_PLAIN); }
+    void put(const std::string& key, const Json& value) const {
+        json_object_object_add(raw(), key.c_str(), json_object_get(value.raw()));
+    }
+    bool yes() const { return is(json_type_boolean) && json_object_get_boolean(raw()); }
     void add(const Json& value) const { json_object_array_add(raw(), json_object_get(value.raw())); }
     static Json parse(const std::string& input) {
         std::unique_ptr<json_tokener, decltype(&json_tokener_free)> tok(json_tokener_new(), json_tokener_free);

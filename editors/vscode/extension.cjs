@@ -1,6 +1,8 @@
 const vscode = require("vscode");
 const { LanguageClient, RevealOutputChannelOn } = require("vscode-languageclient/node");
 
+const { analysis } = require("./analysis.cjs");
+
 let client;
 let queue = Promise.resolve();
 let stopping = false;
@@ -15,7 +17,9 @@ function activate(context) {
   const output = vscode.window.createOutputChannel("Taipan");
   const watcher = vscode.workspace.createFileSystemWatcher("**/*.tp");
   const manifest = vscode.workspace.createFileSystemWatcher("**/Hiss.toml");
+  const insights = analysis(context, output, watcher, () => client);
   const restart = () => {
+    insights.reset();
     queue = queue.then(async () => {
       await stop();
       if (stopping || !vscode.workspace.isTrusted) return;
@@ -27,6 +31,7 @@ function activate(context) {
         command, args: ["lsp"], options: { cwd: folder?.uri.fsPath, shell: false }
       }, {
         documentSelector: [{ language: "taipan", scheme: "file" }],
+        middleware: insights.middleware,
         synchronize: { fileEvents: watcher },
         outputChannel: output,
         revealOutputChannelOn: RevealOutputChannelOn.Never,

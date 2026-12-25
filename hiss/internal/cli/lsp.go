@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 )
 
 func runLSP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -37,6 +38,9 @@ func runLSP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	if err := o.loadProject(); err != nil && !errors.Is(err, errNoManifest) {
 		fmt.Fprintln(stderr, "hiss lsp:", err)
 		return 2
+	}
+	if o.manifest != "" {
+		o.foreignArgs = append(o.foreignArgs, "--workspace", filepath.Dir(o.manifest))
 	}
 	path, err := tool(*server, "HISS_FANG", "taipan-fang", "frontend")
 	if err != nil {

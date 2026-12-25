@@ -17,6 +17,8 @@ struct Document {
     int version{};
     bool dirty = true, unpublished = true;
     std::set<std::string> dependencies;
+    std::map<std::string, std::string> imports;
+    bool recovered{};
     std::optional<taipan::FrontendResult> analysis;
     Json diagnostics = array();
 
@@ -24,7 +26,10 @@ struct Document {
 };
 
 struct Workspace {
-    std::vector<std::string> roots;
+    std::vector<std::string> roots, folders;
+    bool versioned_edits = false;
+    Json references(const std::string& path, const std::string& method, const Json& params,
+                    const std::function<bool()>& cancelled);
     std::map<std::string, Document> documents;
     void invalidate(const std::string& path);
     void analyze(const std::string& path, Document& doc);

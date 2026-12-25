@@ -12,12 +12,20 @@ matchers remain line-only because CLI diagnostic columns count UTF-8 bytes.
 ## Extension host test
 
 Run `npm ci` and `npm test` here. Use a disposable trusted workspace with Hiss
-on PATH or an absolute `taipan.hiss.path` and a file named `smoke.tp` containing
+and a Z3-enabled taipanc on PATH or a full toolchain with an absolute `taipan.hiss.path` and a file named `smoke.tp` containing
 
 ```tp
 def main() -> None:
     answer:auto=i32(42)
     print(answer)
+
+@ensures(result == x)
+def identity(x: i32) -> i32:
+    return x
+
+@ensures(result > x)
+def broken(x: i32) -> i32:
+    return x
 ```
 
 ```sh
@@ -25,6 +33,7 @@ code --extensionDevelopmentPath="$PWD" --extensionTestsPath="$PWD/tests/editor.c
 codium --extensionDevelopmentPath="$PWD" --extensionTestsPath="$PWD/tests/editor.cjs" /path/to/fixture
 ```
 
-The host test checks hover, definition, completion and formatting, then makes
+The host test checks hover, definition, completion, formatting, references, rename,
+semantic tokens, memory annotations and both proof outcomes. It then makes
 and reverts an unsaved change to check diagnostics. Look for `FANG_EDITOR_OK`.
 The CTest case `hiss_lsp` covers protocol behavior independently of the editor.

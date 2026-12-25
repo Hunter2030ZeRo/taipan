@@ -1,6 +1,8 @@
 #include "driver/verify.hpp"
 #include "taipan/support/diagnostic.hpp"
 
+#include <llvm/Support/JSON.h>
+#include <llvm/Support/FormatVariadic.h>
 #include <sstream>
 #ifdef TAIPAN_HAS_Z3
 #include <z3++.h>
@@ -16,9 +18,10 @@ std::string contract_name(const TirFunction& fn) {
 }
 
 struct Verdict {
-    bool proved;
+    std::string status;
     std::string message;
     std::optional<Span> span{};
+    std::string counterexample{};
 };
 
 #ifdef TAIPAN_HAS_Z3
@@ -240,19 +243,21 @@ struct Verifier {
                     report << " (" << failure.reason << " at source byte " << failure.span.start << ")";
                     break;
                 }
-            report << " counterexample [";
+            std::ostringstream example;
+            example << "[";
             for (std::size_t i = 0; i < inputs.size(); ++i) {
-                if (i) report << ',';
+                if (i) example << ',';
                 auto val = model.eval(inputs[i], true);
                 if (val.is_bool())
-                    report << (val.is_true() ? "true" : "false");
+                    example << (val.is_true() ? "true" : "false");
                 else if (tir.types.integer_signed(fn.parameters[i]))
-                    report << std::bit_cast<int64_t>(
+                    example << std::bit_cast<int64_t>(
                         z3::sext(val, 64 - val.get_sort().bv_size()).simplify().get_numeral_uint64());
                 else
-                    report << val.get_numeral_uint64();
+                    example << val.get_numeral_uint64();
             }
-            return {false, report.str() + "]", span};
+            example << "]";
+            return {"FAILED", report.str() + " counterexample " + example.str(), span, example.str()};
         }
         // Reject vacuous success if every input was filtered out.
         solver.reset();
@@ -260,8 +265,8 @@ struct Verifier {
         solver.add(path && accepted);
         const auto domain = solver.check();
         if (domain == z3::unknown) throw Unsupported{"solver limit"};
-        if (domain == z3::unsat) return {false, "EMPTY " + name + " (unsatisfiable preconditions)"};
-        return {true, "PROVED " + name};
+        if (domain == z3::unsat) return {"EMPTY", "EMPTY " + name + " (unsatisfiable preconditions)"};
+        return {"PROVED", "PROVED " + name};
     }
 };
 #endif
@@ -271,25 +276,39 @@ Verdict verify(const Tir& tir, const TirFunction& fn) {
     try {
         return Verifier(tir).run(fn);
     } catch (const Unsupported& e) {
-        return {false, "UNKNOWN " + contract_name(fn) + " (" + e.reason + ")"};
+        return {"UNKNOWN", "UNKNOWN " + contract_name(fn) + " (" + e.reason + ")"};
     } catch (const z3::exception& e) {
-        return {false, "UNKNOWN " + contract_name(fn) + " (" + e.msg() + ")"};
+        return {"UNKNOWN", "UNKNOWN " + contract_name(fn) + " (" + e.msg() + ")"};
     }
 #else
     (void)tir;
-    return {false, "UNKNOWN " + contract_name(fn) + " (rebuild taipanc with Z3)"};
+    return {"UNKNOWN", "UNKNOWN " + contract_name(fn) + " (rebuild taipanc with Z3)"};
 #endif
 }
 } // namespace
 
-std::string verify_contracts(const Tir& tir, std::size_t count) {
+std::string verify_contracts(const Tir& tir, std::size_t count, std::string* json, const SourceMap& sources) {
+    llvm::json::Array results;
     std::ostringstream out;
     std::optional<Span> first_failure;
     for (std::size_t i = tir.functions.size() - count; i < tir.functions.size(); ++i) {
         const auto verdict = verify(tir, tir.functions[i]);
-        if (!verdict.proved && !first_failure)
+        if (json) {
+            const auto where = sources.locate(verdict.span.value_or(tir.functions[i].places.front().span));
+            llvm::json::Object record{{"name", contract_name(tir.functions[i])}, {"status", verdict.status},
+                                      {"message", verdict.message}, {"path", where.path},
+                                      {"line", where.line}, {"column", where.column}};
+            // Keep the exact JSON input as text. JavaScript numbers cannot represent all u64 values.
+            if (!verdict.counterexample.empty()) record["counterexample"] = verdict.counterexample;
+            results.push_back(std::move(record));
+        }
+        if (verdict.status != "PROVED" && !first_failure)
             first_failure = verdict.span.value_or(tir.functions[i].places.front().span);
         out << verdict.message << '\n';
+    }
+    if (json && count) {
+        llvm::json::Object report{{"version", 1}, {"source", sources.files.front().path}, {"contracts", std::move(results)}};
+        *json = llvm::formatv("{0}", llvm::json::Value(std::move(report))).str();
     }
     if (first_failure)
         throw DiagnosticError(DiagnosticKind::Semantic, "not all contracts were proved\n" + out.str(), *first_failure);

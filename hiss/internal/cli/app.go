@@ -41,7 +41,7 @@ Directories expand to .tp files for build, check, verify, explain, test, fmt and
   --cases N                test: generated inputs per property (default: 100)
   --seed N                 test: reproduce a generated sequence with this uint64 seed
   --replay JSON            test: run one input array for --function NAME
-  --json                   explain: emit structured memory reports
+  --json                   explain/verify: emit structured reports
   -o, --output PATH        build/run output (default: source without extension)
   -j, --jobs N             maximum parallel jobs (default: at most 4)
   --cache-dir PATH        build/run cache directory (default: .hiss/cache beside output)
@@ -248,8 +248,8 @@ func parse(args []string) (options, error) {
 	if o.command == "config" && len(o.files) != 0 {
 		return o, errors.New("config takes no source files; use --manifest-path FILE")
 	}
-	if (o.summary || o.json) && o.command != "explain" {
-		return o, errors.New("--summary and --json require explain")
+	if o.command != "explain" && (o.summary || (o.json && o.command != "verify")) {
+		return o, errors.New("--summary requires explain; --json requires explain or verify")
 	}
 	if o.function != "" && o.command != "explain" && o.command != "verify" && o.command != "test" {
 		return o, errors.New("--function requires explain, verify or test")
@@ -621,6 +621,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			switch o.command {
 			case "verify":
 				flag := "--verify"
+				if o.json {
+					flag = "--verify-json"
+				}
 				if o.function != "" {
 					flag += "=" + o.function
 				}
@@ -629,7 +632,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				if r.code == 3 {
 					return result{}
 				}
-				if len(files) > 1 && r.out != "" {
+				if !o.json && len(files) > 1 && r.out != "" {
 					r.out = file + ":\n" + r.out
 				}
 				return r
@@ -687,9 +690,19 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	code := 0
 	reported := false
+	var reports []json.RawMessage
 	for _, r := range parallel(ctx, o.jobs, tasks) {
+		if o.command == "verify" && o.json && r.out != "" {
+			if !json.Valid([]byte(r.out)) {
+				fmt.Fprintln(stderr, "hiss: invalid verification report")
+				code = 1
+			} else {
+				reports = append(reports, json.RawMessage(r.out))
+			}
+		} else {
+			fmt.Fprint(stdout, r.out)
+		}
 		reported = reported || r.out != ""
-		fmt.Fprint(stdout, r.out)
 		fmt.Fprint(stderr, r.err)
 		if code == 0 && r.code != 0 {
 			code = r.code
@@ -697,6 +710,12 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if ctx.Err() != nil {
 		return 130
+	}
+	if len(reports) > 0 {
+		if err := json.NewEncoder(stdout).Encode(reports); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 	}
 	if o.command == "verify" && code == 0 && !reported {
 		fmt.Fprintln(stderr, "no matching contracts found")

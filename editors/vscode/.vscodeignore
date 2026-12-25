@@ -6,4 +6,5 @@ package-lock.json
 *.vsix
 coverage/**
 extension.cjs
+analysis.cjs
 build.mjs

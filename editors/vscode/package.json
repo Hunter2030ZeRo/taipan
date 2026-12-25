@@ -2,7 +2,7 @@
   "name": "taipan",
   "displayName": "Taipan",
   "description": "Taipan syntax, snippets, Hiss tasks and language support via taipan-fang.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "taipan-lang",
   "license": "Apache-2.0",
   "repository": {
@@ -124,8 +124,28 @@
         "command": "taipan.restartServer",
         "title": "Taipan: Restart Language Server",
         "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "taipan.explainMemory",
+        "title": "Taipan: Explain Memory",
+        "icon": "$(circuit-board)",
+        "enablement": "isWorkspaceTrusted && editorLangId == taipan"
+      },
+      {
+        "command": "taipan.clearMemory",
+        "title": "Taipan: Clear Memory Annotations",
+        "enablement": "isWorkspaceTrusted"
       }
-    ]
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "taipan.explainMemory",
+          "when": "isWorkspaceTrusted && editorLangId == taipan",
+          "group": "navigation"
+        }
+      ]
+    }
   },
   "capabilities": {
     "virtualWorkspaces": true,

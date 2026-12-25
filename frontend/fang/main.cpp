@@ -1,4 +1,4 @@
-#include "document.hpp"
+#include "index.hpp"
 #include <charconv>
 #include <cctype>
 #include <condition_variable>
@@ -83,15 +83,31 @@ struct Server {
         changed.notify_one();
     }
 
-    Json handle(const std::string& method, const Json& params) {
+    Json handle(const std::string& method, const Json& params, const Json& id) {
         if (method == "initialize") {
             initialized = true;
+            workspace.versioned_edits =
+                params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"].yes();
+            auto add_folder = [&](const Json& uri) {
+                if (uri.is(json_type_string) && uri.text().starts_with("file:///")) {
+                    const auto folder = file_path(uri.text());
+                    if (folder != "/") workspace.folders.push_back(folder);
+                }
+            };
+            auto folders = params["workspaceFolders"];
+            for (size_t i = 0; i < folders.size(); ++i)
+                add_folder(folders.at(i)["uri"]);
+            if (!folders.size()) add_folder(params["rootUri"]);
             return obj({{"serverInfo", obj({{"name", "taipan-fang"}})},
                         {"capabilities",
                          obj({{"positionEncoding", "utf-16"},
                               {"textDocumentSync", obj({{"openClose", true}, {"change", 1}, {"save", true}})},
                               {"hoverProvider", true},
                               {"definitionProvider", true},
+                              {"referencesProvider", true},
+                              {"renameProvider", obj({{"prepareProvider", true}})},
+                              {"semanticTokensProvider", obj({{"legend", legend()}, {"full", true}})},
+                              {"codeLensProvider", obj({{"resolveProvider", false}})},
                               {"documentFormattingProvider", true},
                               {"completionProvider", obj({{"triggerCharacters", array({"."})}})}})}});
         }
@@ -136,6 +152,14 @@ struct Server {
             workspace.invalidate(path);
         } else {
             workspace.analyze(path, doc);
+            if (method == "textDocument/semanticTokens/full") return semantic_tokens(doc);
+            if (method == "textDocument/codeLens") return lenses(doc);
+            if (method == "textDocument/references" || method == "textDocument/rename" ||
+                method == "textDocument/prepareRename")
+                return workspace.references(path, method, params, [&] {
+                    std::lock_guard lock(mutex);
+                    return cancelled.contains(id.dump());
+                });
             return doc.query(method, params);
         }
         return Json();
@@ -164,11 +188,13 @@ struct Server {
             }
             if (request && method != "initialize" && method != "shutdown" && method != "textDocument/hover" &&
                 method != "textDocument/definition" && method != "textDocument/completion" &&
-                method != "textDocument/formatting") {
+                method != "textDocument/semanticTokens/full" && method != "textDocument/codeLens" &&
+                method != "textDocument/references" && method != "textDocument/prepareRename" &&
+                method != "textDocument/rename" && method != "textDocument/formatting") {
                 reject(id, -32601, "Method not found");
                 return;
             }
-            auto result = handle(method, msg["params"]);
+            auto result = handle(method, msg["params"], id);
             if (request) {
                 std::lock_guard lock(mutex);
                 if (cancelled.contains(id.dump()))
@@ -243,8 +269,10 @@ int main(int argc, char** argv) {
         std::string_view arg = argv[i];
         if (arg == "--module-path" && i + 1 < argc)
             server.workspace.roots.push_back(argv[++i]);
+        else if (arg == "--workspace" && i + 1 < argc)
+            server.workspace.folders.emplace_back(argv[++i]);
         else if (arg != "--stdio") {
-            std::cerr << "usage: taipan-fang [--stdio] [--module-path DIR]...\n";
+            std::cerr << "usage: taipan-fang [--stdio] [--workspace DIR] [--module-path DIR]...\n";
             return 2;
         }
     }

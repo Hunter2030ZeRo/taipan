@@ -182,7 +182,7 @@ static std::string compile_impl(std::string_view source, OutputKind output, std:
   const auto analysis = stages.analyze(tir, {stats.limit, &stats.analysis_threads});
   stats.analysis = elapsed(clock);
   const auto plan = contracts.empty() ? stages.plan(tir, analysis) : plan_memory(tir, analysis);
-  if (verifying) return verify_contracts(tir, contracts.size());
+  if (verifying) return verify_contracts(tir, contracts.size(), options.verification_json, frontend.sources);
   stats.plan = elapsed(clock);
   for (const auto span : plan.automatic_task_joins) {
     const auto location = frontend.sources.locate(span);

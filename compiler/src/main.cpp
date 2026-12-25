@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
     taipan::OutputKind output = taipan::OutputKind::Executable;
     std::string input_path;
     std::string output_path;
-    std::string test, verify_function;
+    std::string test, verify_function, verification_json;
     taipan::CompileOptions options;
     bool build_inputs = false;
     bool verify_requested = false;
@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--help") {
-            std::cout << "usage: taipanc [--verify[=name] | --check | --emit-llvm | --emit-object | --emit-executable | --explain-memory] source.tp [-o output] [--test name]\n";
+            std::cout << "usage: taipanc [--verify[=name] | --verify-json[=name] | --check | --emit-llvm | --emit-object | --emit-executable | --explain-memory] source.tp [-o output] [--test name]\n";
             std::cout << "default: executable output beside source, using its name without the extension\n";
             std::cout << "--build-inputs: report native link and compiler library inputs as JSON\n";
             std::cout << "--explain-memory=json: emit a versioned libmemprove report with source locations\n";
@@ -64,12 +64,14 @@ int main(int argc, char** argv) {
         else if (argument == "--incremental" || argument == "--no-incremental")
             options.incremental = argument == "--incremental";
         else if (argument == "--time-report") options.time_report = true;
-        else if (argument == "--verify" || argument.starts_with("--verify=")) {
+        else if (argument == "--verify" || argument.starts_with("--verify=") ||
+                 argument == "--verify-json" || argument.starts_with("--verify-json=")) {
             ++output_modes;
             verify_requested = true;
             output = taipan::OutputKind::Verify;
-            if (argument != "--verify") {
-                verify_function = argument.substr(9);
+            if (argument.starts_with("--verify-json")) options.verification_json = &verification_json;
+            if (auto equals = argument.find('='); equals != std::string::npos) {
+                verify_function = argument.substr(equals + 1);
                 if (verify_function.empty()) { std::cerr << "expected contract function name\n"; return 2; }
             }
         }
@@ -161,7 +163,8 @@ int main(int argc, char** argv) {
             std::cerr << "no matching contracts found\n";
             return 3;
         }
-        if (output_path.empty()) std::cout << result;
+        if (options.verification_json) std::cout << verification_json << '\n';
+        else if (output_path.empty()) std::cout << result;
         else {
             std::ofstream file(output_path, std::ios::binary);
             file << result;
@@ -169,7 +172,8 @@ int main(int argc, char** argv) {
         }
         return 0;
     } catch (const taipan::DiagnosticError& error) {
-        std::cerr << taipan::render_diagnostic(error, input_path, source);
+        if (!verification_json.empty()) std::cout << verification_json << '\n';
+        else std::cerr << taipan::render_diagnostic(error, input_path, source);
         return 1;
     } catch (const std::exception& error) {
         std::cerr << "internal compiler error: " << error.what() << '\n';

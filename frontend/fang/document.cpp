@@ -92,6 +92,8 @@ void Workspace::analyze(const std::string& path, Document& doc) {
     doc.unpublished = true;
     doc.analysis.reset();
     doc.dependencies.clear();
+    doc.imports.clear();
+    doc.recovered = false;
     doc.diagnostics = array();
     std::vector<ModuleLookup> trace;
     ModuleOptions modules{
@@ -99,6 +101,11 @@ void Workspace::analyze(const std::string& path, Document& doc) {
             if (auto it = documents.find(name); it != documents.end()) return it->second.text;
             return {};
         })};
+    modules.resolver = [&, resolve = std::move(modules.resolver)](const ModuleRequest& request) {
+        auto source = resolve(request);
+        if (request.importer == path) doc.imports[request.module] = source.identity;
+        return source;
+    };
     auto diagnostic = [&](Span span, int severity, std::string code, std::string message) {
         doc.diagnostics.add(obj({{"range", range(doc.text, span)},
                                  {"severity", severity},
@@ -111,6 +118,7 @@ void Workspace::analyze(const std::string& path, Document& doc) {
         for (auto& lint : lint_frontend(*doc.analysis))
             diagnostic(lint.span, 2, lint.code, lint.message);
     } catch (const DiagnosticError& e) {
+        doc.recovered = true;
         if (e.location && !e.location->path.empty() && e.location->path != path) {
             const auto& loc = *e.location;
             diagnostic({}, 1, "import",
