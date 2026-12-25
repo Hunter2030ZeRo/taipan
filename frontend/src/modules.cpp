@@ -37,15 +37,24 @@ void SourceMap::annotate(DiagnosticError& error) const {
 bool SourceMap::primary(Span span) const { return !files.empty() && span.start <= files.front().text.size(); }
 
 ModuleResolver file_module_resolver(std::string source_path, std::vector<std::string> search_paths,
-                                    std::vector<ModuleLookup>* trace) {
+                                    std::vector<ModuleLookup>* trace, ModuleOverlay overlay) {
     namespace fs = std::filesystem;
     std::vector<fs::path> roots{source_path.empty() ? fs::current_path() : fs::absolute(source_path).parent_path()};
     for (const auto& path : search_paths) roots.push_back(fs::absolute(path));
-    return [roots = std::move(roots), trace](const ModuleRequest& request) -> ModuleSource {
+    return [roots = std::move(roots), trace, overlay = std::move(overlay)](const ModuleRequest& request) -> ModuleSource {
         auto relative = request.module;
         std::replace(relative.begin(), relative.end(), '.', fs::path::preferred_separator);
         auto lookup = [&](const fs::path& path) -> std::optional<ModuleSource> {
             std::error_code error;
+            if (overlay) {
+                const auto candidate = fs::weakly_canonical(path, error);
+                if (!error) {
+                    if (auto text = overlay(candidate.string())) {
+                        if (trace) trace->push_back({request.importer, path.string(), candidate.string()});
+                        return ModuleSource{candidate.string(), std::move(*text)};
+                    }
+                }
+            }
             if (!fs::is_regular_file(path, error)) {
                 if (trace) trace->push_back({request.importer, path.string(), {}});
                 return {};

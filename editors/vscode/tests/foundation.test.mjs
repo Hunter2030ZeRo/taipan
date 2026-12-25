@@ -21,21 +21,21 @@ function diagnostic(text) {
   });
 }
 
-test("foundation keeps a declarative, editor-neutral language extension", () => {
-  assert.equal(manifest.main, undefined);
-  assert.equal(manifest.activationEvents, undefined);
+test("extension connects Taipan files to the bundled language client", () => {
+  assert.ok(existsSync(join(root, manifest.main)));
+  assert.deepEqual(manifest.activationEvents, ["onLanguage:taipan"]);
+  assert.equal(manifest.contributes.configuration.properties["taipan.lsp.enabled"].default, true);
+  assert.ok(manifest.contributes.commands.some(c => c.command === "taipan.restartServer"));
   assert.equal(manifest.dependencies, undefined);
   assert.equal(manifest.extensionDependencies, undefined);
   assert.equal(manifest.contributes.languages[0].id, "taipan");
   assert.equal(manifest.capabilities.untrustedWorkspaces.supported, true);
   assert.equal(manifest.contributes.configuration.properties["taipan.hiss.path"].default, "hiss");
   assert.equal(manifest.contributes.configuration.properties["taipan.hiss.path"].restricted, true);
-  const lock = JSON.parse(requireText("package-lock.json"));
+  const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
   assert.equal(lock.version, manifest.version);
   assert.equal(lock.packages[""].version, manifest.version);
 });
-
-function requireText(path) { return readFileSync(join(root, path), "utf8"); }
 
 test("task template uses current Hiss verbs and process arguments", () => {
   assert.equal(template.version, "2.0.0");

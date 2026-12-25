@@ -8,6 +8,8 @@
 
 namespace taipan {
 struct LintDiagnostic { std::string code; std::string message; Span span; std::optional<SourceLocation> location{}; };
+struct FrontendResult;
+[[nodiscard]] std::vector<LintDiagnostic> lint_frontend(const FrontendResult& frontend);
 struct TestParameter { std::string name, type; };
 // Test discovery distinguishes nullary unit tests from parameterized properties.
 struct TestInfo { std::string name; Span span; std::vector<TestParameter> parameters{}; };

@@ -147,6 +147,33 @@ Hiss는 LLVM을 링크하지 않는다. `taipanc`와 LLVM 없는 `taipan-tools`�
 찾고 숨김 디렉터리, `build`, `node_modules`를 건너뛴다. 심볼릭 링크를 해석해
 중복 작업을 제거한다. 프로젝트에서 찾은 외부 파일 링크는 `fmt`가 수정하지 않는다.
 
+## 언어 서버
+
+저장소 루트에서 C++23 컴파일러, CMake, Go, ICU 및 json-c 개발 패키지로 빌드한다.
+기존 전체 빌드에도 같은 타깃이 있다. 아래 명령은 LLVM과 LLD 없이 편집기 도구만 빌드한다.
+
+```sh
+cmake -S . -B build-editor -DTAIPAN_BUILD_COMPILER=OFF
+cmake --build build-editor --target hiss taipan-fang -j 4
+build-editor/hiss/hiss lsp --stdio
+```
+
+마지막 명령은 LSP 클라이언트와 표준 입출력으로 통신한다. 일반 터미널에서는 입력을 기다린다.
+다른 편집기에도 서버 명령을 `hiss`, 인자를 `["lsp"]`로 지정할 수 있다.
+`--server PATH`, `HISS_FANG`, Hiss 옆의 `taipan-fang`, 빌드 트리의 `../frontend/taipan-fang`,
+PATH 순서로 찾는다. json-c CMake 패키지가 없거나 `TAIPAN_BUILD_FANG=OFF`이면 서버 빌드를 생략한다.
+
+현재 디렉터리부터 상위로 `Hiss.toml`을 찾아 `[build].module-paths`를 읽는다.
+`--manifest-path FILE`과 반복 가능한 `--module-path DIR`도 지원한다.
+프로젝트 파일이 없어도 열려 있는 문서와 같은 디렉터리의 모듈을 분석한다.
+서버는 열린 문서의 저장 전 내용을 우선한다. 변경된 파일과 이를 가져오는 열린 문서를
+다시 분석하며 전체 텍스트 동기화와 UTF-16 위치를 사용한다.
+
+실시간 검사는 프런트엔드의 구문·타입 오류와 lint 경고를 제공한다. 오류가 있으면
+첫 오류를 보고하고 해당 줄을 제외한 임시 분석을 한 번 시도한다. 불완전한 코드에서
+탐색과 완성은 제한될 수 있다. 메모리 분석과 정적 계약 증명은 터미널의 `hiss explain`,
+`hiss verify`를 사용한다.
+
 ## 메모리 분석 읽기
 
 `hiss explain`은 `taipanc --explain-memory`를 실행하여 현재 libmemprove

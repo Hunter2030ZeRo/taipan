@@ -20,9 +20,11 @@ import (
 )
 
 const help = `usage: hiss new PATH [--name NAME]
+       hiss lsp [--stdio] [--server PATH] [--manifest-path FILE] [--module-path DIR]...
        hiss init [PATH] [--name NAME] [--entry FILE]
        hiss <build|run|check|verify|explain|test|fmt|lint|config> [options] [source.tp ...]
 
+  lsp                      start taipan-fang over stdio (HISS_FANG overrides discovery)
   new                      create a runnable project in a new directory
   init                     initialize an existing directory (default: current)
 
@@ -544,6 +546,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if len(args) == 1 && args[0] == "--version" {
 		fmt.Fprintln(stdout, "hiss 0.1.0")
 		return 0
+	}
+	if len(args) > 0 && args[0] == "lsp" {
+		return runLSP(ctx, args[1:], stdin, stdout, stderr)
 	}
 	if len(args) > 0 && (args[0] == "new" || args[0] == "init") {
 		return createProject(args, stdout, stderr)

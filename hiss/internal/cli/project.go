@@ -77,6 +77,8 @@ func (p profileSettings) validate() error {
 	return nil
 }
 
+var errNoManifest = errors.New("no Hiss.toml found. Run 'hiss init', specify a source file or use --manifest-path FILE")
+
 func findManifest() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
@@ -90,7 +92,7 @@ func findManifest() (string, error) {
 			return "", err
 		}
 		if filepath.Dir(dir) == dir {
-			return "", errors.New("no Hiss.toml found. Run 'hiss init', specify a source file or use --manifest-path FILE")
+			return "", errNoManifest
 		}
 		dir = filepath.Dir(dir)
 	}

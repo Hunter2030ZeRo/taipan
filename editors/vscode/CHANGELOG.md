@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Start Hiss and taipan-fang in trusted file workspaces.
+- Add live diagnostics, hover, go to definition, completion and document formatting.
+- Bundle the language client and retain syntax highlighting without the toolchain.
+
 ## 0.2.0
 
 - Prepare one declarative VSIX for VS Code and VSCodium.

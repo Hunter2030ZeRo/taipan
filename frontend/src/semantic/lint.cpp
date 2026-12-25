@@ -82,7 +82,10 @@ void lint_values(const FrontendResult& frontend, std::vector<LintDiagnostic>& re
 }
 
 std::vector<LintDiagnostic> lint_source(std::string_view source, const ForeignResolver& resolver, const ModuleOptions& modules) {
-    const auto frontend = analyze_source(source, resolver, modules);
+    return lint_frontend(analyze_source(source, resolver, modules));
+}
+
+std::vector<LintDiagnostic> lint_frontend(const FrontendResult& frontend) {
     std::set<SymbolId> read;
     for (const auto& [id, expression] : frontend.semantics.expressions) {
         (void)id;

@@ -64,6 +64,18 @@ target_include_directories(taipan_frontend PUBLIC
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../std
 )
 
+option(TAIPAN_BUILD_FANG "Build the Taipan language server when json-c is available" ON)
+if(TAIPAN_BUILD_FANG)
+    find_package(json-c CONFIG QUIET)
+    if(TARGET json-c::json-c)
+        find_package(Threads REQUIRED)
+        add_executable(taipan-fang fang/main.cpp fang/document.cpp fang/symbols.cpp)
+        target_link_libraries(taipan-fang PRIVATE taipan_frontend json-c::json-c Threads::Threads)
+    else()
+        message(STATUS "json-c not found; taipan-fang unavailable")
+    endif()
+endif()
+
 add_executable(taipan-tools src/tools-main.cpp)
 target_link_libraries(taipan-tools PRIVATE taipan_frontend)
 

@@ -7,15 +7,29 @@ VSCodium에 설치할 수 있으며 Marketplace나 Open VSX에 게시할 필요�
 ## 설치
 
 두 편집기의 Extensions 메뉴에서 **Install from VSIX...**를 선택해
-`taipan-0.2.0.vsix`를 설치한다. 또는 다음 중 사용하는 편집기의 명령을 실행한다.
+`taipan-0.3.0.vsix`를 설치한다. 또는 다음 중 사용하는 편집기의 명령을 실행한다.
 
 ```sh
-code --install-extension taipan-0.2.0.vsix
-codium --install-extension taipan-0.2.0.vsix
+code --install-extension taipan-0.3.0.vsix
+codium --install-extension taipan-0.3.0.vsix
 ```
 
 확장 ID는 기존과 같은 `taipan-lang.taipan`이다. `.tp` 파일을 열면 언어가
 **Taipan**으로 표시된다. 설치 파일은 로컬 배포용이며 레지스트리에 게시하지 않는다.
+
+## 언어 서버
+
+신뢰한 작업 공간에서 로컬 `.tp` 파일을 열면 확장이 `hiss lsp`를 시작한다.
+[Hiss와 taipan-fang 빌드](../../hiss/README.md#언어-서버)를 먼저 완료한다.
+편집기가 Hiss를 찾지 못하면 설정에서 `taipan.hiss.path`에 실행 파일의 절대 경로를 지정한다.
+예를 들어 `/path/to/taipan/build/hiss/hiss`처럼 인자 없이 적는다.
+
+- 저장 전 오류와 lint 경고를 Problems에 표시한다. 호버로 추론 타입과 함수 시그니처를 확인한다.
+- F12로 정의 이동, Ctrl+Space로 자동 완성, Format Document로 전체 문서 포매팅을 실행한다.
+- 명령 팔레트에서 **Taipan: Restart Language Server**로 재시작한다.
+  문제가 생기면 **Output → Taipan**을 확인한다. `taipan.lsp.enabled`로 자동 실행을 끌 수 있다.
+- 신뢰하지 않은 작업 공간에서는 서버를 실행하지 않는다. 구문 강조와 스니펫은 계속 동작한다.
+  여러 폴더를 한 창에서 열면 첫 폴더를 Hiss 프로젝트 탐색 기준으로 사용한다.
 
 ## 편집 기능
 
@@ -52,7 +66,7 @@ Tab 키로 이름·타입·본문을 이동하며 수정한다.
 
 템플릿에는 `build`, `run`, `check`, `test`, `fmt --check`, `lint`가 있다.
 `build/run`은 진입 파일을, `test`는 `@test` 함수가 있는 파일을 선택한다.
-현재 Hiss는 입력 파일이 필요하므로 프로젝트나 진입 파일을 자동으로 추측하지 않는다.
+작업 템플릿은 현재 파일을 명시적으로 전달한다.
 `fmt --check`는 변경 사항을 보여주고 파일을 수정하지 않는다. 실제 포맷을 적용할 때는
 템플릿에서 `--check`를 제거하거나 터미널에서 `hiss fmt 경로.tp`를 실행한다.
 
@@ -65,8 +79,8 @@ Hiss의 기존 규칙대로 `taipanc`와 `taipan-tools`를 탐색한다. 필요�
 
 컴파일·프런트엔드 오류와 `warning[TP1001]` 등의 lint 경고는 **Problems**에
 파일·줄·메시지로 표시한다. 현재 CLI 열 번호는 UTF-8 바이트 기준이므로 Unicode
-코드의 잘못된 열을 표시하지 않도록 줄 위치까지만 연결한다. 저장 시 자동 검사,
-자동완성, 정의 이동, 이름 변경, Test Explorer, 디버거 연결은 아직 구현하지 않았다.
+코드의 잘못된 열을 표시하지 않도록 줄 위치까지만 연결한다. LSP의 실시간 진단은 UTF-16 열까지 표시한다.
+이름 변경, Test Explorer, 디버거 연결은 아직 구현하지 않았다.
 Hiss의 실행 파일 생성은 현재 native Linux x86_64 ELF 범위다. 확장의 Windows 경로
 처리 테스트가 Windows용 Taipan 컴파일러 지원을 의미하지는 않는다.
 

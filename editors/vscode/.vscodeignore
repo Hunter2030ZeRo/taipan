@@ -5,3 +5,5 @@ package-lock.json
 .vscodeignore
 *.vsix
 coverage/**
+extension.cjs
+build.mjs

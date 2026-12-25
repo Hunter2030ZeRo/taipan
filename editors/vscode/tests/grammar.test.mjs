@@ -43,8 +43,8 @@ test("manifest registers .tp and a declarative grammar", () => {
   assert.equal(manifest.contributes.languages[0].id, "taipan");
   assert.deepEqual(manifest.contributes.languages[0].extensions, [".tp"]);
   assert.equal(manifest.contributes.grammars[0].scopeName, rawGrammar.scopeName);
-  assert.equal(manifest.main, undefined);
-  assert.equal(manifest.activationEvents, undefined);
+  assert.equal(manifest.contributes.grammars[0].language, "taipan");
+  assert.equal(manifest.contributes.grammars[0].scopeName, "source.taipan");
   assert.equal(manifest.dependencies, undefined);
 });
 
