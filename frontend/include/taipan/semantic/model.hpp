@@ -150,6 +150,8 @@ struct SemanticModel {
     std::vector<StructInfo> structures;
     std::vector<ProtoInfo> protocols;
     std::vector<ProtoConformance> conformances;
+    // Pre-specialisation member expression -> protocol requirement or method declaration.
+    std::map<Span, Span> generic_method_uses;
     // Only visible to postconditions. Parameters keep their entry values.
     std::map<AstFunctionId, SymbolId> contract_results;
     std::vector<FunctionInfo> functions;

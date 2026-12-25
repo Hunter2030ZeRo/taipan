@@ -49,6 +49,22 @@ exports.run = async function () {
   assert.ok(titles.some(title => title.includes("FAILED · [")), titles);
   assert.ok(await vscode.commands.executeCommand("taipan.explainMemory") >= 4);
   await vscode.commands.executeCommand("taipan.clearMemory");
+  const protocol = [
+    "", "proto Named:", "    def label(self) -> str", "@follows(Named)", "struct First:",
+    "    def label(self) -> str:", '        return "first"', "@follows(Named)", "struct Second:",
+    "    def label(self) -> str:", '        return "second"', "def show[T: Named](item: T) -> str:",
+    "    return item.label()", ""
+  ].join("\n");
+  const setup = new vscode.WorkspaceEdit();
+  const start = doc.getText().length;
+  setup.insert(uri, doc.positionAt(start), protocol);
+  assert.ok(await vscode.workspace.applyEdit(setup));
+  const requirement = doc.positionAt(start + protocol.indexOf("label"));
+  const family = await run("DocumentRenameProvider", requirement, "describe");
+  assert.equal(family.get(uri).length, 4);
+  assert.ok(await vscode.workspace.applyEdit(family));
+  assert.equal(doc.getText().slice(start), protocol.replaceAll("label", "describe"));
+  await vscode.commands.executeCommand("workbench.action.files.revert");
   const change = new vscode.WorkspaceEdit();
   change.replace(uri, doc.getWordRangeAtPosition(pos), "missing_name");
   assert.ok(await vscode.workspace.applyEdit(change));

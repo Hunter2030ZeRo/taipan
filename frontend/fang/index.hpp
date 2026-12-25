@@ -36,6 +36,14 @@ struct Occurrence {
 };
 using Index = std::map<Span, Occurrence>;
 Index index_document(const Document& doc);
+
+// A single implementation can witness requirements from several protocols.
+struct MethodLinks {
+    std::map<Target, std::set<Target>> edges;
+    std::set<Target> fixed;
+    void collect(const Document& doc, const std::string& spelling, const std::string& replacement);
+    std::set<Target> related(const Target& target) const;
+};
 Json legend();
 Json semantic_tokens(const Document& doc);
 Json lenses(const Document& doc);

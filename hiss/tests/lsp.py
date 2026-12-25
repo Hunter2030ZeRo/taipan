@@ -31,8 +31,8 @@ def diagnostics(uri, version):
     return params["diagnostics"]
 
 
-def query(method, line=0, character=0, *, error=False, **params):
-    send("textDocument/" + method, dict(textDocument=dict(uri=main),
+def query(method, line=0, character=0, *, uri=None, error=False, **params):
+    send("textDocument/" + method, dict(textDocument=dict(uri=uri or main),
          position=dict(line=line, character=character), options=dict(insertSpaces=True, tabSize=4), **params), "query")
     response = receive()
     assert response.get("id") == "query", response
@@ -45,12 +45,118 @@ def query(method, line=0, character=0, *, error=False, **params):
 
 def opened(uri, text):
     send("textDocument/didOpen", dict(textDocument=dict(uri=uri, version=1, languageId="taipan", text=text)))
-    assert diagnostics(uri, 1) == []
+    errors = diagnostics(uri, 1)
+    assert errors == [], errors
 
 
 def changed(uri, version, text):
     send("textDocument/didChange", dict(textDocument=dict(uri=uri, version=version),
                                           contentChanges=[dict(text=text)]))
+
+
+def protocol_renames(root):
+    library = root / "library"
+    library.mkdir(exist_ok=True)
+    contract = library / "contracts.tp"
+    models = library / "models.tp"
+    other = library / "other.tp"
+    bridge = library / "z_bridge.tp"
+    caller = root / "src/caller.tp"
+    # Both the contract and models exist only in the editor. The shared
+    # implementation is deliberately encountered after the other adopters.
+    opened(contract.as_uri(), """proto Named:
+    def label(self) -> str
+proto Display:
+    def label(self) -> str
+def render[T: Named](obj: T) -> str:
+    return obj.label()
+""")
+    opened(models.as_uri(), """from contracts import Named as N
+@follows(N)
+struct First:
+    def label(self) -> str:
+        return "label"
+struct Unrelated:
+    def label(self) -> str:
+        return "independent"
+def independent(obj: Unrelated) -> str:
+    return obj.label()
+@follows(N)
+struct Wrapper[T]:
+    item: T
+    def label(self) -> str:
+        return "wrapper"
+""")
+    other.write_text("""from contracts import Display
+@follows(Display)
+struct Second:
+    def label(self) -> str:
+        return "second"
+    def taken(self) -> str:
+        return self.label()
+""")
+    bridge.write_text("""from contracts import Named, Display
+@follows(Named, Display)
+struct Shared:
+    def label(self) -> str:
+        return "both"
+""")
+    caller.write_text("""from models import First
+def show(obj: First) -> str:
+    return obj.label()
+""")
+    def at(file, line, column, method="rename", **params):
+        return query(method, line, column, uri=file.as_uri(), **params)
+
+    assert at(contract, 1, 9, "prepareRename")["placeholder"] == "label"
+    expected = {contract.as_uri(): [1, 3, 5], models.as_uri(): [3, 13],
+                other.as_uri(): [3, 6], bridge.as_uri(): [3], caller.as_uri(): [2]}
+    changes = at(contract, 1, 9, newName="describe")["changes"]
+    assert {uri: [e["range"]["start"]["line"] for e in edits] for uri, edits in changes.items()} == expected, changes
+    for file, line, column in [(models, 3, 9), (contract, 5, 16), (contract, 3, 9)]:
+        assert at(file, line, column, newName="describe")["changes"] == changes
+    refs = at(models, 3, 9, "references", context=dict(includeDeclaration=False))
+    assert len(refs) == 3, refs
+    standalone = at(models, 6, 9, newName="independent_name")["changes"]
+    assert list(standalone) == [models.as_uri()] and len(standalone[models.as_uri()]) == 2
+    at(contract, 1, 9, newName="taken", error=True)
+    at(contract, 1, 9, newName="item", error=True)  # Would collide with Wrapper[T]'s field.
+    assert "def label(" in other.read_text() and not contract.exists()
+    for file in (models, contract):
+        send("textDocument/didClose", dict(textDocument=dict(uri=file.as_uri())))
+        assert diagnostics(file.as_uri(), 1) == []
+    for file in (other, bridge, caller):
+        file.unlink()
+
+    opened(contract.as_uri(), """proto Readable[T]:
+    def read(self) -> T
+@follows(Readable[i32])
+struct Number:
+    def read(self) -> i32:
+        return 1
+@follows(Readable[str])
+struct Text:
+    def read(self) -> str:
+        return "abc"
+def output[T: Readable[i32]](obj: T) -> i32:
+    return obj.read()
+def use() -> i32:
+    return output(Number())
+""")
+    edits = at(contract, 11, 16, newName="fetch")["changes"][contract.as_uri()]
+    assert [edit["range"]["start"]["line"] for edit in edits] == [1, 4, 8, 11]
+    changed(contract.as_uri(), 2, """proto Count:
+    def length(self) -> i64
+@follows(Sized, Count)
+struct Values:
+    def length(self) -> i64:
+        return 0
+""")
+    assert diagnostics(contract.as_uri(), 2) == []
+    assert at(contract, 1, 9, "prepareRename") is None
+    at(contract, 4, 9, newName="count", error=True)
+    send("textDocument/didClose", dict(textDocument=dict(uri=contract.as_uri())))
+    assert diagnostics(contract.as_uri(), 2) == []
 
 
 with tempfile.TemporaryDirectory(prefix="fang test ") as folder:
@@ -151,6 +257,7 @@ with tempfile.TemporaryDirectory(prefix="fang test ") as folder:
         assert diagnostics(main, 10) == []
         send("textDocument/didClose", dict(textDocument=dict(uri=main)))
         assert diagnostics(main, 10) == []
+        protocol_renames(root)
         send("shutdown", request=9)
         assert receive()["result"] is None
         send("exit")

@@ -1,6 +1,7 @@
 #include "index.hpp"
 #include "taipan/syntax/lexer.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -104,6 +105,20 @@ void validate(const Workspace& workspace, const Plan& plan, const std::string& n
 }
 } // namespace
 
+std::set<Target> MethodLinks::related(const Target& target) const {
+    std::set<Target> result{target};
+    std::vector<Target> pending{target};
+    while (!pending.empty()) {
+        auto node = pending.back();
+        pending.pop_back();
+        auto it = edges.find(node);
+        if (it == edges.end()) continue;
+        for (const auto& neighbor : it->second)
+            if (result.insert(neighbor).second) pending.push_back(neighbor);
+    }
+    return result;
+}
+
 Json Workspace::references(const std::string& path, const std::string& method, const Json& params,
                            const std::function<bool()>& cancelled) {
     auto& source = documents.at(path);
@@ -122,19 +137,26 @@ Json Workspace::references(const std::string& path, const std::string& method, c
     const auto target = symbol.target;
     const auto spelling = source.text.substr(selected->first.start, selected->first.end - selected->first.start);
     const bool local = symbol.local() || (symbol.alias && (prepare || rename));
+    const auto name = rename ? params["newName"].text() : "";
+    MethodLinks methods;
+    if (symbol.role == Method) methods.collect(source, spelling, name);
     if (rename || prepare) {
-        if (source.recovered || (spelling == "main" && symbol.role == Function) || spelling == "self" ||
+        const bool fixed = std::ranges::any_of(methods.related(target),
+                                               [&](const auto& member) { return methods.fixed.contains(member); });
+        if (source.recovered || fixed || (spelling == "main" && symbol.role == Function) || spelling == "self" ||
             (!local && target.path != path && !documents.contains(target.path) && !inside(target.path, folders))) {
             if (prepare) return Json();
             throw std::invalid_argument("Cannot rename an external, reserved or unresolved declaration");
         }
         if (prepare) return obj({{"range", range(source.text, selected->first)}, {"placeholder", spelling}});
     }
-    const auto name = rename ? params["newName"].text() : "";
     if (rename && !identifier(name)) throw std::invalid_argument("Expected a non-keyword Taipan identifier");
     const bool declarations = params["context"]["includeDeclaration"].yes();
     Json locations = array();
-    Plan plan;
+    // A later module can link two methods seen earlier. Collect the
+    // workspace relations before deciding which occurrences belong together.
+    Plan matches;
+    std::map<std::string, std::set<std::string>> incomplete;
     auto files = local ? std::set<std::string>{path} : candidates(*this, target, cancelled);
     for (const auto& file : files) {
         if (cancelled()) return Json();
@@ -152,24 +174,48 @@ Json Workspace::references(const std::string& path, const std::string& method, c
         }
         if (file != path && file != target.path && !doc.text.contains(spelling) && !symbol.alias) continue;
         analyze(file, doc);
-        if (rename && doc.recovered && (file == target.path || doc.dependencies.contains(target.path)))
-            throw std::invalid_argument("Fix errors before renaming in " + file);
+        if (rename && doc.recovered) incomplete.emplace(file, doc.dependencies);
         if (!doc.analysis) continue;
-        auto occurrences = file == path ? index : index_document(doc);
-        std::vector<Span> edits;
-        for (const auto& [span, occ] : occurrences) {
-            if (occ.target != target) continue;
+        if (symbol.role == Method && file != path) methods.collect(doc, spelling, name);
+        auto occurrences = file == path ? std::move(index) : index_document(doc);
+        const auto relevant = [&](const auto& item) {
+            const auto& [span, occ] = item;
+            if (occ.target == target) return true;
+            return symbol.role == Method && occ.role == Method &&
+                   doc.text.compare(span.start, span.end - span.start, spelling) == 0;
+        };
+        if (std::ranges::any_of(occurrences, relevant))
+            matches.emplace(file, Changes{doc.text, {}, std::move(occurrences)});
+    }
+
+    const auto targets = methods.related(target);
+    Plan plan;
+    for (auto& [file, entry] : matches) {
+        if (cancelled()) return Json();
+        const auto uri = documents.contains(file) ? documents.at(file).uri : file_uri(file);
+        for (const auto& [span, occ] : entry.before) {
+            if (!targets.contains(occ.target)) continue;
             if (!rename) {
                 if (declarations || !occ.declaration)
-                    locations.add(obj({{"uri", doc.uri}, {"range", range(doc.text, span)}}));
-            } else if (occ.alias == symbol.alias && doc.text.substr(span.start, span.end - span.start) == spelling)
-                edits.push_back(span);
+                    locations.add(obj({{"uri", uri}, {"range", range(entry.text, span)}}));
+            } else if (occ.alias == symbol.alias &&
+                       entry.text.compare(span.start, span.end - span.start, spelling) == 0)
+                entry.edits.push_back(span);
         }
-        if (!edits.empty()) plan.emplace(file, Changes{doc.text, std::move(edits), std::move(occurrences)});
+        if (!entry.edits.empty()) plan.emplace(file, std::move(entry));
     }
     if (!rename) return locations;
-    if (plan.empty() || (!symbol.alias && !plan.contains(target.path)))
-        throw std::invalid_argument("Cannot edit the original declaration");
+    if (plan.empty()) throw std::invalid_argument("Cannot edit the original declaration");
+    for (const auto& member : targets) {
+        if (methods.fixed.contains(member))
+            throw std::invalid_argument("Cannot rename a fixed protocol method or introduce a duplicate method");
+        if (!symbol.alias &&
+            (!plan.contains(member.path) || !std::ranges::binary_search(plan.at(member.path).edits, member.name)))
+            throw std::invalid_argument("Cannot edit all declarations for " + spelling);
+        for (const auto& [file, dependencies] : incomplete)
+            if (file == member.path || plan.contains(file) || dependencies.contains(member.path))
+                throw std::invalid_argument("Fix errors before renaming in " + file);
+    }
     validate(*this, plan, name, cancelled);
     Json changes = versioned_edits ? array() : obj({});
     for (const auto& [file, entry] : plan) {

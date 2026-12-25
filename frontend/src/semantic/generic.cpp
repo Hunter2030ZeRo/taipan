@@ -339,7 +339,7 @@ void GenericContext::instantiate_lambda(AstExprId callee, AstFunction function, 
     throw GenericRestart{};
 }
 
-void GenericContext::validate_contracts() const {
+void GenericContext::validate_contracts() {
     auto validate = [&](const auto& declaration) {
         for (const auto& parameter : declaration.generics) {
             if (parameter.comptime) {
@@ -418,6 +418,8 @@ void GenericContext::validate_contracts() const {
                     if (!parameter->bound) fail("generic member access requires a proto bound on " + owner, value.span);
                     for (const auto& proto : source_.protocols()) if (proto.name == parameter->bound->name)
                         for (const auto& requirement : proto.requirements) if (requirement.name == member->name) {
+                            // Retain the abstract target even when no concrete call instantiates this body.
+                            if (!standard_protocol(proto.name)) method_uses_[value.span] = requirement.span;
                             std::map<std::string, AstNamedType> bindings{{"Self", {owner, value.span}}};
                             for (std::size_t i = 0; i < proto.generics.size(); ++i) bindings.emplace(proto.generics[i].name, parameter->bound->arguments[i]);
                             return token(substitute(requirement.return_type, bindings));
@@ -436,7 +438,10 @@ void GenericContext::validate_contracts() const {
                             bindings.emplace(structure.generics[i].name, owner_type.arguments[i]);
                         for (const auto& field : structure.fields) if (field.name == member->name) return token(substitute(field.type, bindings));
                         for (const auto method : structure.methods)
-                            if (source_.function(method).name == member->name) return token(substitute(source_.function(method).return_type, bindings));
+                            if (source_.function(method).name == member->name) {
+                                method_uses_[value.span] = source_.function(method).span;
+                                return token(substitute(source_.function(method).return_type, bindings));
+                            }
                     }
                 }
                 return {};

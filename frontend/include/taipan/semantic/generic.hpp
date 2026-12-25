@@ -35,6 +35,7 @@ public:
     static AstNamedType substitute(AstNamedType type, const std::map<std::string, AstNamedType>& bindings);
     static std::string spelling(const AstNamedType& type);
     const Ast& source() const { return source_; }
+    const std::map<Span, Span>& method_uses() const { return method_uses_; }
     bool standard_protocol(const std::string& name) const { return standard_protocols_.contains(name); }
     bool computed_index(AstExprId id) const { return computed_indices_.contains(id); }
     void project_index(AstExprId id, std::string field);
@@ -57,6 +58,7 @@ private:
     AstExprId expression(AstExprId id, const std::map<std::string, AstNamedType>& bindings);
     std::vector<AstStmtId> body(const std::vector<AstStmtId>& source, const std::map<std::string, AstNamedType>& bindings);
     AstFunction clone(AstFunction function, const std::map<std::string, AstNamedType>& bindings);
-    void validate_contracts() const;
+    std::map<Span, Span> method_uses_;
+    void validate_contracts();
 };
 }

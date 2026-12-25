@@ -57,6 +57,19 @@ struct Lookup {
         return {name, keyword + " " + name, {start + f->base, at.end + f->base}, kind};
     }
 
+    Target target(const Symbol& symbol) const {
+        auto* f = file(symbol.definition);
+        if (!f || symbol.name.empty()) return {};
+        return {f->path, {symbol.definition.start - f->base, symbol.definition.end - f->base}};
+    }
+
+    bool source_protocol(const AstProto& proto) const {
+        // Embedded prelude spans refer to a different source. An imported
+        // protocol can have a module prefix and a concrete type suffix.
+        auto base = proto.name.substr(0, proto.name.find('['));
+        return declaration(proto.span, "proto", 8).name == base.substr(base.rfind('.') + 1);
+    }
+
     Symbol function(AstFunctionId id) const {
         const auto& fn = ast.function(id);
         const auto& info = model.functions.at(id.value);
@@ -185,6 +198,71 @@ struct Lookup {
 };
 } // namespace
 
+void MethodLinks::collect(const Document& doc, const std::string& spelling, const std::string& replacement) {
+    Lookup lookup{*doc.analysis};
+    const auto& model = lookup.model;
+    const auto& ast = lookup.ast;
+    auto method = [&](Span span) { return lookup.target(lookup.declaration(span, "def", 2)); };
+    auto link = [&](const AstProto& proto, const Target& implementation) {
+        for (const auto& requirement : proto.requirements) {
+            if (requirement.name != spelling) continue;
+            if (!lookup.source_protocol(proto)) {
+                fixed.insert(implementation);
+                continue;
+            }
+            const auto declaration = method(requirement.span);
+            edges[declaration].insert(implementation);
+            edges[implementation].insert(declaration);
+        }
+    };
+
+    // Only the frontend's checked conformance connects concrete declarations.
+    std::map<TypeId, const StructInfo*> structures;
+    for (const auto& s : model.structures)
+        structures[s.type] = &s;
+    for (const auto& conformance : model.conformances) {
+        const auto& methods = structures.at(conformance.type)->methods;
+        const auto it = methods.find(spelling);
+        if (it == methods.end()) continue;
+        const auto& proto = model.protocols.at(conformance.proto.value);
+        link(ast.protocol(proto.id), method(ast.function(it->second).span));
+    }
+
+    // Uninstantiated generic structures have no concrete type yet. Their
+    // module-resolved @follows arguments still identify the source protocol.
+    const auto& original = ast.generic_source() ? *ast.generic_source() : ast;
+    for (const auto& s : original.structures()) {
+        if (s.generics.empty()) continue;
+        for (auto id : s.methods) {
+            const auto& fn = original.function(id);
+            if (fn.name != spelling) continue;
+            const auto implementation = method(fn.span);
+            for (auto other : s.methods)
+                if (id != other && original.function(other).name == replacement) fixed.insert(implementation);
+            for (const auto& field : s.fields)
+                if (field.name == replacement) fixed.insert(implementation);
+            for (const auto& attr : s.attributes) {
+                if (attr.name != "follows") continue;
+                for (auto arg : attr.arguments) {
+                    if (auto* apply = std::get_if<AstTypeApplyExpr>(&original.expr(arg).kind)) arg = apply->object;
+                    auto* name = std::get_if<AstNameExpr>(&original.expr(arg).kind);
+                    if (!name) continue;
+                    for (const auto& proto : original.protocols())
+                        if (proto.name == name->name) link(proto, implementation);
+                }
+            }
+        }
+    }
+    if (replacement.empty() || replacement == spelling) return;
+    for (const auto& proto : original.protocols()) {
+        if (proto.generics.empty() || !lookup.source_protocol(proto)) continue;
+        if (std::ranges::none_of(proto.requirements, [&](const auto& fn) { return fn.name == replacement; }))
+            continue;
+        for (const auto& fn : proto.requirements)
+            if (fn.name == spelling) fixed.insert(method(fn.span));
+    }
+}
+
 Index index_document(const Document& doc) {
     Index index;
     if (!doc.analysis) return index;
@@ -212,11 +290,7 @@ Index index_document(const Document& doc) {
         if (!occ.target.name.end && index.contains(span)) return;
         index[span] = std::move(occ);
     };
-    auto occurrence = [&](const Symbol& symbol, Role role) -> Occurrence {
-        auto* f = lookup.file(symbol.definition);
-        if (!f || symbol.name.empty()) return {{}, role};
-        return {{f->path, {symbol.definition.start - f->base, symbol.definition.end - f->base}}, role};
-    };
+    auto occurrence = [&](const Symbol& symbol, Role role) -> Occurrence { return {lookup.target(symbol), role}; };
     auto use = [&](Span span, Occurrence occ) {
         if (span.end > text.size() || span.end == 0 || !occ.target.name.end) return;
         // A specialised callee can cover the full f[T] spelling.
@@ -274,7 +348,8 @@ Index index_document(const Document& doc) {
             declare(field(v), EnumMember, false);
     }
     for (const auto& p : ast.protocols())
-        nominal[p.name] = declare(lookup.declaration(p.span, "proto", 8), Interface, true);
+        if (lookup.source_protocol(p))
+            nominal[p.name] = declare(lookup.declaration(p.span, "proto", 8), Interface, true);
 
     // Use the pre-specialisation tree for annotations. A T in the source
     // must not become a reference to whatever type was instantiated last.
@@ -288,7 +363,8 @@ Index index_document(const Document& doc) {
     for (const auto& e : original.enums())
         if (!e.generics.empty()) nominal[e.name] = declare(lookup.declaration(e.span, "enum", 13), Enum, true);
     for (const auto& p : original.protocols())
-        if (!p.generics.empty()) nominal[p.name] = declare(lookup.declaration(p.span, "proto", 8), Interface, true);
+        if (!p.generics.empty() && lookup.source_protocol(p))
+            nominal[p.name] = declare(lookup.declaration(p.span, "proto", 8), Interface, true);
 
     std::map<std::string, Target> aliases;
     std::map<std::string, Occurrence> namespaces;
@@ -353,14 +429,18 @@ Index index_document(const Document& doc) {
     for (const auto& fn : original.functions())
         signature(fn);
     for (const auto& p : original.protocols()) {
-        // The prelude protocols carry offsets into a separate embedded source.
-        if (lookup.declaration(p.span, "proto", 8).name != p.name) continue;
+        if (!lookup.source_protocol(p)) continue;
         bounds(p);
-        for (const auto& fn : p.requirements)
+        for (const auto& fn : p.requirements) {
+            declare(lookup.declaration(fn.span, "def", 2), Method, false);
             signature(fn);
+        }
     }
     for (const auto& s : original.structures()) {
         bounds(s);
+        if (!s.generics.empty())
+            for (auto id : s.methods)
+                declare(lookup.declaration(original.function(id).span, "def", 2), Method, false);
         for (const auto& f : s.fields)
             type_use(type_use, f.type);
         for (const auto& attr : s.attributes) {
@@ -448,6 +528,12 @@ Index index_document(const Document& doc) {
             }
         }
     }
+    // A generic body can be instantiated with different receivers in different
+    // analysis roots. Its source call always belongs to the original bound.
+    for (const auto& [member, declaration] : model.generic_method_uses)
+        if (lookup.sources.primary(member))
+            use(member, occurrence(lookup.declaration(declaration, "def", 2), Method));
+
     for (const auto& [id, info] : model.assignments) {
         const auto span = ast.stmt(id).span;
         if (!lookup.sources.primary(span) || !locals.contains(info.symbol)) continue;

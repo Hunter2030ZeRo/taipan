@@ -1620,6 +1620,7 @@ SemanticModel Semantic::analyze(const BodyReplay& replay) {
     }
   }
   task_access();
+  if (generics_) model_.generic_method_uses = generics_->method_uses();
   return std::move(model_);
 }
 
